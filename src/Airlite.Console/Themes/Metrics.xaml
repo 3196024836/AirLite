@@ -7,6 +7,9 @@
     <FontFamily x:Key="FontMono">Cascadia Mono, Consolas, Microsoft YaHei UI</FontFamily>
     <FontFamily x:Key="FontIcon">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
 
+    <!-- 页面内容最大宽度：所有页共用，切页时左边缘不跳；超宽屏时居中 -->
+    <sys:Double x:Key="PageWidth">1120</sys:Double>
+
     <!-- 字号：说明 / 次要 / 正文 / 小标题 / 页标题 / 大标题 -->
     <sys:Double x:Key="FsCap">12</sys:Double>
     <sys:Double x:Key="FsSub">13</sys:Double>

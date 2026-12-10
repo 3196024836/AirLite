@@ -20,6 +20,10 @@ GATE_MUTANTS = [
     ("只开线路当成浏览器检测中", 'session.B("lineOnly") ? Gate.Line : Gate.Checking', "Gate.Checking", None, None),
     ("浏览器没起来都当线路在用", 'session.B("lineOnly") ? Gate.Line : Gate.Checking', "Gate.Line", None, None),
     ("待确认的断开当已锁定", "? Gate.Fused : Gate.Locked", "? Gate.Locked : Gate.Locked", None, None),
+    ("没就绪也能开总开关", "!busy && hasRelay && (on || IsReady(health))", "!busy && hasRelay", None, None),
+    ("开着也不能关", "!busy && hasRelay && (on || IsReady(health))", "!busy && hasRelay && IsReady(health)", None, None),
+    ("没就绪也说正常", ': "还没准备好",', ': "环境正常",', None, None),
+    ("不看 Guard 的 ready", 'if (relay.O("ready")?.B("ready") != true)', 'if (relay.O("ready") is null)', None, None),
 ]
 # (名字, 相对文件, 原文, 改成) —— 改控制台源码副本，测 lint / 主题一致 / 编号
 DIR_MUTANTS = [
@@ -29,7 +33,11 @@ DIR_MUTANTS = [
     ("浅色主题少一个键", "Themes/Tokens.Light.xaml", 'x:Key="HoverBrush"', 'x:Key="HoverBrushX"'),
     ("丢了环境状态编号", "MainWindow.xaml", '"pillEnv"', '"pillEnvX"'),
     ("外壳和页面编号重名", "MainWindow.xaml", '"txtPageTitle"', '"btnCheckUpdate"'),
-    ("开关用错样式（运行时才崩）", "Pages/AccountsPage.cs", 'FindResource("SwitchCheck")', 'FindResource("SwitchButton")'),
+    ("开关用错样式（运行时才崩）", "Pages/EnvPage.cs", 'FindResource("SwitchCheck")', 'FindResource("SwitchButton")'),
+    ("代码里用零碎间距", "Pages/LinesPage.xaml.cs", "Margin = new Thickness(32, 8, 0, 0)", "Margin = new Thickness(30, 8, 0, 0)"),
+    ("XAML 用零碎字号", "Pages/LinesPage.xaml", 'Text="{Binding QualifiedText}" FontSize="12"', 'Text="{Binding QualifiedText}" FontSize="11"'),
+    ("某页自己写页宽", "Pages/LinesPage.xaml", '<StackPanel MaxWidth="{StaticResource PageWidth}">', '<StackPanel MaxWidth="920">'),
+    ("卡片只挂鼠标事件", "Pages/AccountsPage.cs", "open.Click += (_, _) =>", "card.MouseLeftButtonUp += (_, _) =>"),
     ("XAML 控件用错样式", "Pages/SettingsPage.xaml", 'x:Name="ChkAutostart" DockPanel.Dock="Right" Style="{StaticResource SwitchCheck}"', 'x:Name="ChkAutostart" DockPanel.Dock="Right" Style="{StaticResource PlainButton}"'),
 ]
 

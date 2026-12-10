@@ -40,6 +40,7 @@ internal static class Program
         Autostart.EnsureDefault();
         ThemeManager.Start();
         Motion.Start();
+        Interact.Start();
         MainWindow window = new(); // 主窗口
         instance.Listen(
             () => window.Dispatcher.BeginInvoke(window.ShowFromTray),

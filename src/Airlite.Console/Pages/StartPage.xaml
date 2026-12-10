@@ -15,28 +15,29 @@
             <Setter Property="Margin" Value="0,0,0,14" />
         </Style>
     </UserControl.Resources>
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24">
-        <StackPanel MaxWidth="760">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24,32,32">
+        <!-- 外层和其他页同宽，向导表单窄一些靠左：切页时左边缘不跳 -->
+        <Grid MaxWidth="{StaticResource PageWidth}">
+        <StackPanel MaxWidth="760" HorizontalAlignment="Left">
             <!-- 标题 + 右上角迁移入口 -->
-            <DockPanel Margin="0,0,0,22">
+            <DockPanel Margin="0,0,0,24">
                 <Border DockPanel.Dock="Right" VerticalAlignment="Center"
                         AutomationProperties.AutomationId="cardAirLock" AutomationProperties.Name="AirLock 迁移">
                     <Button Style="{StaticResource GhostButton}" Margin="0" Click="OnOpenMigrate"
                             ToolTip="已有 AirLock：预览后把订阅、节点、账号搬过来，AirLock 本身不动"
                             AutomationProperties.AutomationId="btnOpenMigrate" AutomationProperties.Name="打开迁移向导">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                            <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                             <TextBlock Text="从 AirLock 迁移" />
                         </StackPanel>
                     </Button>
                 </Border>
-                <TextBlock Text="添加账号" Style="{StaticResource PageTitle}" Margin="0" VerticalAlignment="Center" />
             </DockPanel>
 
             <!-- 步骤条：代码画（圆圈 + 名字 + 连线） -->
-            <Grid x:Name="Stepper" Margin="0,0,0,18" AutomationProperties.AutomationId="startStepper" AutomationProperties.Name="新建步骤" />
+            <Grid x:Name="Stepper" Margin="0,0,0,16" AutomationProperties.AutomationId="startStepper" AutomationProperties.Name="新建步骤" />
 
-            <Border Style="{StaticResource Card}" Margin="0" Padding="24,22">
+            <Border Style="{StaticResource Card}" Margin="0" Padding="24,24">
                 <Grid>
                     <!-- 第 1 步：起名配色 -->
                     <StackPanel x:Name="Page1">
@@ -65,39 +66,39 @@
                     <!-- 第 2 步：线路与出口 -->
                     <StackPanel x:Name="Page2" Visibility="Collapsed">
                         <TextBlock Style="{StaticResource FieldLabel}" Text="选节点" Margin="0,0,0,8" />
-                        <ListBox x:Name="CmbNode" Style="{StaticResource ChoiceList}" Margin="0,0,-10,8"
+                        <ListBox x:Name="CmbNode" Style="{StaticResource ChoiceList}" Margin="0,0,-8,8"
                                  AutomationProperties.AutomationId="cmbNewNode" AutomationProperties.Name="节点" />
-                        <TextBlock x:Name="TxtNoNode" Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,0,0,14"
+                        <TextBlock x:Name="TxtNoNode" Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,0,0,16"
                                    Text="还没有节点，先到“线路”页导入订阅" />
                         <TextBlock Style="{StaticResource FieldLabel}" Text="出口策略" Margin="0,4,0,8" />
-                        <ListBox x:Name="CmbPolicy" Style="{StaticResource ChoiceList}" Margin="0,0,-10,-10"
+                        <ListBox x:Name="CmbPolicy" Style="{StaticResource ChoiceList}" Margin="0,0,-8,-8"
                                  AutomationProperties.AutomationId="cmbNewPolicy" AutomationProperties.Name="出口策略" />
                     </StackPanel>
 
                     <!-- 第 3 步：创建并验收 -->
                     <StackPanel x:Name="Page3" Visibility="Collapsed">
-                        <DockPanel Margin="0,0,0,18">
-                            <ContentControl x:Name="SummaryAvatar" Margin="0,0,14,0" VerticalAlignment="Center" />
+                        <DockPanel Margin="0,0,0,16">
+                            <ContentControl x:Name="SummaryAvatar" Margin="0,0,16,0" VerticalAlignment="Center" />
                             <StackPanel VerticalAlignment="Center">
                                 <TextBlock x:Name="TxtSummaryName" FontSize="{DynamicResource FsLead}" FontWeight="SemiBold" Foreground="{DynamicResource InkBrush}" />
-                                <TextBlock x:Name="TxtSummary" Style="{StaticResource Hint}" Margin="0,3,0,0" />
+                                <TextBlock x:Name="TxtSummary" Style="{StaticResource Hint}" Margin="0,4,0,0" />
                             </StackPanel>
                         </DockPanel>
                         <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,0,0,16" />
-                        <TextBlock x:Name="TxtStepTarget" Style="{StaticResource FieldLabel}" Margin="0,0,0,10" Text="点“创建并打开”后在这里看进度" />
+                        <TextBlock x:Name="TxtStepTarget" Style="{StaticResource FieldLabel}" Margin="0,0,0,8" Text="点“创建并打开”后在这里看进度" />
                         <StackPanel x:Name="Steps" />
-                        <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                            <Button x:Name="BtnCreate" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0" Click="OnCreate"
+                        <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
+                            <Button x:Name="BtnCreate" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnCreate"
                                     AutomationProperties.AutomationId="btnCreateOpen" AutomationProperties.Name="创建并打开">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE768;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE768;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="创建并打开" />
                                 </StackPanel>
                             </Button>
                             <Button x:Name="BtnAckBind" Style="{StaticResource PrimaryButton}" Margin="0" Visibility="Collapsed" Click="OnAckBind"
                                     AutomationProperties.AutomationId="btnAckBind" AutomationProperties.Name="确认绑定这个出口">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE73E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE73E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="确认绑定这个出口" />
                                 </StackPanel>
                             </Button>
@@ -111,7 +112,7 @@
                 <Button x:Name="BtnPrev" Style="{StaticResource PlainButton}" Margin="0" Click="OnPrev"
                         AutomationProperties.AutomationId="btnStartPrev" AutomationProperties.Name="上一步">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE72B;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                        <TextBlock Text="&#xE72B;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                         <TextBlock Text="上一步" />
                     </StackPanel>
                 </Button>
@@ -119,10 +120,11 @@
                         AutomationProperties.AutomationId="btnStartNext" AutomationProperties.Name="下一步">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="下一步" />
-                        <TextBlock Text="&#xE72A;" Style="{StaticResource Icon}" FontSize="13" Margin="7,0,0,0" />
+                        <TextBlock Text="&#xE72A;" Style="{StaticResource Icon}" FontSize="13" Margin="8,0,0,0" />
                     </StackPanel>
                 </Button>
             </DockPanel>
         </StackPanel>
+        </Grid>
     </ScrollViewer>
 </UserControl>

@@ -130,6 +130,107 @@ internal static class GateLogic
     }
 }
 
+/// <summary>首页结论（整台机器能不能开反代）：六种，Guard 的就绪裁决说了算，界面只翻译。</summary>
+internal enum Health
+{
+    /// <summary>还没连上 Guard。</summary>
+    Connecting,
+
+    /// <summary>本机环境检测中。</summary>
+    Checking,
+
+    /// <summary>本机环境没过，已锁死。</summary>
+    Locked,
+
+    /// <summary>环境过了，但就绪五步还有没过的。</summary>
+    NotReady,
+
+    /// <summary>全部就绪，反代没开。</summary>
+    Ready,
+
+    /// <summary>全部就绪，反代已开。</summary>
+    Running,
+}
+
+/// <summary>首页结论的纯逻辑（单元测试直接测）。</summary>
+internal static class HealthLogic
+{
+    /// <summary>算首页结论。</summary>
+    /// <param name="status">Guard status 的 data。</param>
+    /// <param name="relay">relay.status 的 data（含 ready）。</param>
+    /// <param name="connected">连着 Guard。</param>
+    /// <returns>结论。</returns>
+    public static Health Of(JsonObject? status, JsonObject? relay, bool connected)
+    {
+        if (!connected || status is null)
+        {
+            return Health.Connecting;
+        }
+
+        string env = status.O("env").S("state"); // 环境闸门
+        if (env == "fail")
+        {
+            return Health.Locked;
+        }
+
+        if (env != "pass")
+        {
+            return Health.Checking;
+        }
+
+        if (relay.O("ready")?.B("ready") != true)
+        {
+            return Health.NotReady;
+        }
+
+        return relay.B("enabled") ? Health.Running : Health.Ready;
+    }
+
+    /// <summary>没过的步数。</summary>
+    /// <param name="relay">relay.status 的 data。</param>
+    /// <returns>步数。</returns>
+    public static int Missing(JsonObject? relay) => relay.O("ready").Arr("steps").Count(s => !s.B("ok"));
+
+    /// <summary>一句结论（首页大标题、顶栏胶囊、托盘提示共用）。只有就绪时才出现“正常”“就绪”。</summary>
+    /// <param name="health">结论。</param>
+    /// <param name="missing">没过的步数。</param>
+    /// <returns>文字。</returns>
+    public static string Headline(Health health, int missing) => health switch
+    {
+        Health.Connecting => "正在连接 Guard",
+        Health.Checking => "正在检测环境",
+        Health.Locked => "环境异常 · 已锁死",
+        Health.NotReady => missing > 0 ? $"还没准备好 · 差 {missing} 步" : "还没准备好",
+        Health.Ready => "全部就绪 · 可以开反代",
+        _ => "全部就绪 · 反代已开",
+    };
+
+    /// <summary>就绪（可以开反代或已开）。</summary>
+    /// <param name="health">结论。</param>
+    /// <returns>就绪返回 true。</returns>
+    public static bool IsReady(Health health) => health is Health.Ready or Health.Running;
+
+    /// <summary>总开关能不能点：开着时永远能关；关着时只有就绪才能开。忙或没连上 Guard 都不能点。</summary>
+    /// <param name="health">结论。</param>
+    /// <param name="on">反代开着。</param>
+    /// <param name="busy">正在执行别的操作。</param>
+    /// <param name="hasRelay">拿到了 relay.status。</param>
+    /// <returns>能点返回 true。</returns>
+    public static bool CanToggle(Health health, bool on, bool busy, bool hasRelay) => !busy && hasRelay && (on || IsReady(health));
+
+    /// <summary>托盘颜色：锁死红；检测中、没准备好黄；就绪后看各账号闸门（至少绿）。</summary>
+    /// <param name="health">结论。</param>
+    /// <param name="gates">各账号闸门。</param>
+    /// <returns>托盘状态。</returns>
+    public static TrayState Tray(Health health, IEnumerable<Gate> gates) => health switch
+    {
+        Health.Connecting => TrayState.Idle,
+        Health.Locked => TrayState.Bad,
+        Health.Checking or Health.NotReady => GateLogic.TrayOf(gates) == TrayState.Bad ? TrayState.Bad : TrayState.Warn,
+        _ => GateLogic.TrayOf(gates) is TrayState.Bad or TrayState.Warn ? GateLogic.TrayOf(gates) : TrayState.Ok,
+    };
+}
+
 /// <summary>
 /// 进入页的放行开关：浏览器画面只在“已放行 + 进入页在眼前 + 这次放行以来用户点过「进入浏览器」”时显示。
 /// 状态一离开已放行、或换了账号，立刻作废那次点击（要重新检测、重新点）。纯逻辑，单元测试直接测。

@@ -116,7 +116,7 @@ public partial class StartPage : UserControl, IPage
         head.TextTrimming = TextTrimming.CharacterEllipsis;
         body.Children.Add(head);
         TextBlock sub = Ui.Text(detail, 12, Tone.Muted); // 第二行
-        sub.Margin = new Thickness(0, 3, 0, 0);
+        sub.Margin = new Thickness(0, 4, 0, 0);
         sub.TextTrimming = TextTrimming.CharacterEllipsis;
         if (isNode)
         {
@@ -314,7 +314,7 @@ public partial class StartPage : UserControl, IPage
         if (problem.Length > 0)
         {
             TextBlock why = Ui.Text(problem, 12, Tone.Bad); // 卡住原因
-            why.Margin = new Thickness(38, 2, 0, 0);
+            why.Margin = new Thickness(Kit.StepCircleSize + 12, 4, 0, 0); // 和步骤文字左端对齐
             why.TextWrapping = TextWrapping.Wrap;
             Steps.Children.Add(why);
         }

@@ -1,5 +1,6 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
 
 namespace AirLite.Gui;
@@ -91,6 +92,15 @@ internal static class Motion
 
     /// <summary>砸门后的红闪 900ms。</summary>
     public const int Flash = 900;
+
+    /// <summary>用量条长到读数 640ms。</summary>
+    public const int Fill = 640;
+
+    /// <summary>列表逐行错峰 40ms。</summary>
+    public const int Stagger = 40;
+
+    /// <summary>转圈一周 1100ms。</summary>
+    public const int Spin = 1100;
 
     /// <summary>ease-out。</summary>
     public static readonly Bezier Out = new(.2, .7, .2, 1);
@@ -186,7 +196,8 @@ internal static class Motion
     /// <param name="ease">曲线。</param>
     /// <param name="from">起始值；null 从当前值开始。</param>
     /// <param name="done">播完（或直接设值后）回调；被新动画打断时不保证回调，调用方自己用代号判断。</param>
-    public static void To(IAnimatable target, DependencyProperty property, double to, int ms, IEasingFunction ease, double? from = null, Action? done = null)
+    /// <param name="delay">延迟毫秒（错峰用）；延迟期间停在 from。</param>
+    public static void To(IAnimatable target, DependencyProperty property, double to, int ms, IEasingFunction ease, double? from = null, Action? done = null, int delay = 0)
     {
         if (Reduced || ms <= 0)
         {
@@ -196,13 +207,66 @@ internal static class Motion
             return;
         }
 
-        DoubleAnimation animation = new(to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease, From = from }; // 动画
+        DoubleAnimation animation = new(to, TimeSpan.FromMilliseconds(ms)) // 动画
+        {
+            EasingFunction = ease, From = from, BeginTime = TimeSpan.FromMilliseconds(delay),
+        };
+        if (from is not null && delay > 0)
+        {
+            // 延迟期间先停在起点，免得闪一下终值
+            target.BeginAnimation(property, null);
+            ((DependencyObject)target).SetValue(property, from.Value);
+        }
+
         if (done is not null)
         {
             animation.Completed += (_, _) => done();
         }
 
         target.BeginAnimation(property, animation, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    /// <summary>把画刷颜色过渡到目标色；减少动效时直接换色。</summary>
+    /// <param name="brush">自己持有的可变画刷（不能是令牌字典里冻结的那支）。</param>
+    /// <param name="to">目标颜色（从令牌取）。</param>
+    /// <param name="ms">时长。</param>
+    /// <param name="done">播完（或直接换色后）回调。</param>
+    public static void ColorTo(SolidColorBrush brush, Color to, int ms, Action? done = null)
+    {
+        if (Reduced || ms <= 0)
+        {
+            brush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+            brush.Color = to;
+            done?.Invoke();
+            return;
+        }
+
+        ColorAnimation animation = new(to, TimeSpan.FromMilliseconds(ms)) { EasingFunction = Out }; // 颜色动画
+        if (done is not null)
+        {
+            animation.Completed += (_, _) => done();
+        }
+
+        brush.BeginAnimation(SolidColorBrush.ColorProperty, animation, HandoffBehavior.SnapshotAndReplace);
+    }
+
+    /// <summary>水平抖动（“拒绝”手势）；减少动效时不抖。</summary>
+    /// <param name="move">要抖的平移变换。</param>
+    public static void Shake(TranslateTransform move)
+    {
+        if (Reduced)
+        {
+            return;
+        }
+
+        DoubleAnimationUsingKeyFrames shake = new() { Duration = TimeSpan.FromMilliseconds(260) }; // 关键帧
+        double[] xs = [0, -7, 6, -4, 2, 0]; // 振幅逐次衰减
+        for (int i = 0; i < xs.Length; i++)
+        {
+            shake.KeyFrames.Add(new LinearDoubleKeyFrame(xs[i], KeyTime.FromPercent(i / (double)(xs.Length - 1))));
+        }
+
+        move.BeginAnimation(TranslateTransform.XProperty, shake);
     }
 
     /// <summary>不带动画地设值（先摘掉正在跑的动画）。</summary>

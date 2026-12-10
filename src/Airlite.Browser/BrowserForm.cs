@@ -31,6 +31,7 @@ internal sealed partial class BrowserForm : Form
     private DateTime stateSince = DateTime.Now; // 当前状态开始时间
     private bool polling; // 上一次轮询还没结束
     private readonly IntPtr parent; // 嵌入的容器窗口（0 = 顶层窗口）
+    private readonly bool hidden; // 只做 Claude 检测（首页重新检测）：后台无窗口，不进任务栏、不抢焦点、不弹框
     private readonly System.Windows.Forms.Timer fit = new() { Interval = 200 }; // 嵌入模式：跟随容器大小、发现容器消失
     private BrowserTab? checkTab; // 显示 Claude 检测页的标签
     private bool checkSent; // 本轮检测读数已交
@@ -42,12 +43,23 @@ internal sealed partial class BrowserForm : Form
     /// <param name="guard">Guard 客户端。</param>
     /// <param name="workspace">工作区 id。</param>
     /// <param name="parentHwnd">控制台容器窗口句柄；0 为顶层窗口。</param>
-    public BrowserForm(SessionInfo session, GuardClient guard, string workspace, long parentHwnd = 0)
+    /// <param name="hidden">后台无窗口（只做 Claude 检测）。</param>
+    public BrowserForm(SessionInfo session, GuardClient guard, string workspace, long parentHwnd = 0, bool hidden = false)
     {
         this.session = session;
         this.guard = guard;
         this.workspace = workspace;
+        this.hidden = hidden;
         parent = new IntPtr(parentHwnd);
+        if (hidden)
+        {
+            // 窗口放在屏幕外：内核照常加载、执行检测页脚本（隐藏窗口里 WebView2 不渲染，Show 之前也建不起来）
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(-20000, -20000);
+        }
+
         if (parent != IntPtr.Zero)
         {
             // 不当顶层窗体：顶层窗体会被 WinForms 设所有者（GWL_HWNDPARENT），子窗口因此被挂回它自己的隐藏窗口下
@@ -186,6 +198,10 @@ internal sealed partial class BrowserForm : Form
                 cp.Style = (int)((cp.Style | WsChild | WsClipChildren) & ~(WsPopup | WsCaption | WsThickFrame));
                 cp.ExStyle &= ~WsExAppWindow;
             }
+            else if (hidden)
+            {
+                cp.ExStyle = (cp.ExStyle | WsExToolWindow | WsExNoActivate) & ~WsExAppWindow; // 不进任务栏和 Alt+Tab、不抢焦点
+            }
 
             return cp;
         }
@@ -244,6 +260,11 @@ internal sealed partial class BrowserForm : Form
     private const long WsThickFrame = 0x00040000L;
     private const long WsClipChildren = 0x02000000L;
     private const int WsExAppWindow = 0x00040000;
+    private const int WsExToolWindow = 0x00000080;
+    private const int WsExNoActivate = 0x08000000;
+
+    /// <summary>后台检测窗口显示时不抢焦点。</summary>
+    protected override bool ShowWithoutActivation => hidden;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
 
@@ -303,8 +324,12 @@ internal sealed partial class BrowserForm : Form
         }
         catch (Exception error)
         {
-            MessageBox.Show("浏览器内核启动失败：" + error.Message, "AirLite", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            Close();
+            if (!hidden)
+            {
+                MessageBox.Show("浏览器内核启动失败：" + error.Message, "AirLite", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            Close(); // 后台检测：不弹框，Guard 到点按无法判定记下
             return;
         }
 
@@ -338,7 +363,8 @@ internal sealed partial class BrowserForm : Form
             "--disable-sync",
             "--disable-domain-reliability",
             "--no-pings",
-            "--disable-features=DnsOverHttps");
+            "--disable-features=DnsOverHttps",
+            hidden ? "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding" : string.Empty); // 屏幕外的检测窗口不降速
     }
 
     /// <summary>当前标签的浏览器核心。</summary>

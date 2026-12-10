@@ -18,7 +18,7 @@ try
     return command switch
     {
         "service" => RunService(policyPath),
-        "console" => RunConsole(policyPath, !args.Contains("--no-wfp"), Option(args, "--pipe")),
+        "console" => RunConsole(policyPath, !args.Contains("--no-wfp"), Option(args, "--pipe"), Option(args, "--usage-url")),
         "install-rules" => InstallRules(policyPath),
         "uninstall-rules" => UninstallRules(policyPath),
         "rules" => ShowRules(policyPath),
@@ -55,8 +55,9 @@ static int RunService(string path)
 /// <param name="path">策略文件。</param>
 /// <param name="wfp">是否管理 WFP（关掉时不需要管理员，用于验证 Job、租约、管道）。</param>
 /// <param name="pipeName">管道名（默认 AirLite.Guard.dev）。</param>
+/// <param name="usageUrl">开发用的假用量接口（只认 --no-wfp 下的本机 http 地址）。</param>
 /// <returns>退出码。</returns>
-static int RunConsole(string path, bool wfp, string? pipeName)
+static int RunConsole(string path, bool wfp, string? pipeName, string? usageUrl)
 {
     // 开发机上一直装着正式版：开发实例不许用正式管道名，装了正式版时也不许碰 WFP（提供者/子层键和正式版是同一组）。
     pipeName ??= PipeServer.DefaultName + ".dev";
@@ -75,7 +76,13 @@ static int RunConsole(string path, bool wfp, string? pipeName)
     GuardPolicy policy = GuardPolicy.Load(path); // 策略
     PortPlan ports = PortPlan.For(policy, service: false); // 开发端口段；碰到正式版端口直接拒绝
     Log.Init(Path.Combine(policy.DataDir, "logs"));
-    using GuardCore core = new(policy, wfp, launchAsConsoleUser: false, ports); // 核心
+    if (usageUrl is not null && !RelayHost.UsageUrlAllowed(usageUrl, wfp))
+    {
+        Console.Error.WriteLine("--usage-url 只给开发实例用：要加 --no-wfp，地址必须是本机（127.0.0.1）");
+        return 2;
+    }
+
+    using GuardCore core = new(policy, wfp, launchAsConsoleUser: false, ports, usageUrl ?? RelayHost.DefaultUsageUrl); // 核心
     core.PipeName = pipeName;
     core.Start();
     using PipeServer pipe = new(core, policy, core.PipeName, devMode: !wfp); // 管道

@@ -29,21 +29,20 @@
         </Style>
     </UserControl.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24">
-        <StackPanel MaxWidth="1120">
+        <StackPanel MaxWidth="{StaticResource PageWidth}">
             <!-- 标题 + “只读预览”胶囊 -->
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,20">
-                <TextBlock Text="从 AirLock 迁移" Style="{StaticResource PageTitle}" Margin="0" VerticalAlignment="Center" />
-                <Border CornerRadius="11" Padding="10,3" Margin="14,0,0,0" VerticalAlignment="Center" Background="{DynamicResource OkSoftBrush}"
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,24">
+                <Border CornerRadius="11" Padding="8,4" VerticalAlignment="Center" Background="{DynamicResource OkSoftBrush}"
                         ToolTip="AirLock 只读。先预览，确认后才写入，写完读回核对">
                     <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="6" Height="6" Fill="{DynamicResource OkBrush}" VerticalAlignment="Center" Margin="0,0,7,0" />
+                        <Ellipse Width="6" Height="6" Fill="{DynamicResource OkBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
                         <TextBlock Text="只读预览，确认前不写入" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource OkBrush}" />
                     </StackPanel>
                 </Border>
             </StackPanel>
 
             <!-- 迁移进度：选来源 → 预览 → 确认写入 → 核对 → 清理（代码画） -->
-            <Grid x:Name="Stepper" Margin="0,0,0,18" AutomationProperties.AutomationId="migrateStepper" AutomationProperties.Name="迁移步骤" />
+            <Grid x:Name="Stepper" Margin="0,0,0,16" AutomationProperties.AutomationId="migrateStepper" AutomationProperties.Name="迁移步骤" />
 
             <Grid>
                 <Grid.ColumnDefinitions>
@@ -63,14 +62,14 @@
                         </StackPanel>
                         <TextBox x:Name="TxtDir" gui:Field.Hint="AirLock 数据目录" ToolTip="AirLock 数据目录"
                                  AutomationProperties.AutomationId="txtAirLockDir" AutomationProperties.Name="AirLock 数据目录" />
-                        <TextBox x:Name="TxtBackup" gui:Field.Hint="或选备份 .zip（空 = 最新）" Margin="0,10,0,0"
+                        <TextBox x:Name="TxtBackup" gui:Field.Hint="或选备份 .zip（空 = 最新）" Margin="0,8,0,0"
                                  ToolTip="留空就用 backups 目录里最新的 vm-*.zip"
                                  AutomationProperties.AutomationId="txtAirLockBackup" AutomationProperties.Name="备份 zip" />
                         <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
                             <Button x:Name="BtnPreview" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnPreview"
                                     AutomationProperties.AutomationId="btnMigratePreview" AutomationProperties.Name="预览（只读）">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE7B3;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE7B3;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="预览" />
                                 </StackPanel>
                             </Button>
@@ -98,14 +97,14 @@
                                    Text="Cookie、存储、书签、历史打成加密包搬进账号；先关 Edge 和目标账号的浏览器" />
                         <TextBox x:Name="TxtProfileDir" gui:Field.Hint="Edge 资料目录（User Data）" ToolTip="Edge 的 User Data 目录"
                                  AutomationProperties.AutomationId="txtProfileDir" AutomationProperties.Name="Edge 资料目录" />
-                        <ComboBox x:Name="CmbWorkspace" Margin="0,10,0,0" ToolTip="目标账号"
+                        <ComboBox x:Name="CmbWorkspace" Margin="0,8,0,0" ToolTip="目标账号"
                                   AutomationProperties.AutomationId="cmbProfileWorkspace" AutomationProperties.Name="目标账号" />
-                        <TextBox x:Name="TxtOrigins" gui:Field.Hint="额外核对站点（可不填）" Margin="0,10,0,0" ToolTip="空格分隔，如 https://claude.ai"
+                        <TextBox x:Name="TxtOrigins" gui:Field.Hint="额外核对站点（可不填）" Margin="0,8,0,0" ToolTip="空格分隔，如 https://claude.ai"
                                  AutomationProperties.AutomationId="txtProfileOrigins" AutomationProperties.Name="额外核对的站点" />
                         <Button x:Name="BtnProfile" Style="{StaticResource PlainButton}" Margin="0,16,0,0" HorizontalAlignment="Left" Click="OnProfile"
                                 AutomationProperties.AutomationId="btnProfileImport" AutomationProperties.Name="导出并写入">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                 <TextBlock Text="搬过来" />
                             </StackPanel>
                         </Button>
@@ -115,7 +114,7 @@
                 <!-- 3 反代切换 -->
                 <Border Grid.Column="4" Style="{StaticResource Card}" Margin="0" AutomationProperties.AutomationId="cardRelay" AutomationProperties.Name="反代切换与回退">
                     <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
                             <Border Style="{StaticResource NumBadge}"><TextBlock Style="{StaticResource NumText}" Text="3" /></Border>
                             <TextBlock Style="{StaticResource CardHead}" Text="反代切换" />
                         </StackPanel>
@@ -125,13 +124,13 @@
                                       AutomationProperties.AutomationId="chkCutoverClientKey" AutomationProperties.Name="同时迁入客户端 key" />
                             <TextBlock Text="同时迁入客户端 Key" FontSize="13" Foreground="{DynamicResource InkBrush}" VerticalAlignment="Center" />
                         </DockPanel>
-                        <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,0,0,14" />
+                        <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,0,0,16" />
                         <StackPanel Orientation="Horizontal">
                             <Button x:Name="BtnCutover" Style="{StaticResource PlainButton}" Margin="0,0,8,0" Click="OnCutover"
                                     ToolTip="用 AirLock 的新备份切换反代（同一份令牌不能两边同时用）"
                                     AutomationProperties.AutomationId="btnRelayCutover" AutomationProperties.Name="用新备份切换反代">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="切换" />
                                 </StackPanel>
                             </Button>
@@ -139,7 +138,7 @@
                                     ToolTip="把 AirLite 当前的令牌按 AirLock 格式导出成回退包"
                                     AutomationProperties.AutomationId="btnRelayRollback" AutomationProperties.Name="导出回 AirLock 格式">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE7A7;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE7A7;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="回滚" />
                                 </StackPanel>
                             </Button>
@@ -151,7 +150,7 @@
             </Grid>
 
             <!-- 结果区：预览差异、写入结果、资料搬家结果、反代切换结果（有内容才显示） -->
-            <StackPanel x:Name="PreviewPanel" Margin="0,18,0,0" />
+            <StackPanel x:Name="PreviewPanel" Margin="0,16,0,0" />
             <StackPanel x:Name="ResultPanel" Margin="0,8,0,0" />
             <StackPanel x:Name="ProfilePanel" Margin="0,8,0,0" />
             <StackPanel x:Name="RelayPanel" Margin="0,8,0,0" />

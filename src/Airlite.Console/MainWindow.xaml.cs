@@ -20,7 +20,7 @@ internal interface IPage
 }
 
 /// <summary>
-/// 主窗口外壳：左栏导航（环境检测 / 账号与反代 / 订阅与节点 / 设置）+ 顶栏（页面标题、环境胶囊、全部停止）+ 横幅 + 内容区 + 状态栏。
+/// 主窗口外壳：左栏导航（首页 / 账号 / 订阅 / 反代 / 设置）+ 顶栏（页面标题、环境胶囊、全部停止）+ 横幅 + 内容区 + 状态栏。
 /// 进入页（<see cref="EnterView"/>）常驻在内容区，浏览器容器挂在它的浏览器框里；别的页面放在页面区。
 /// 环境闸门在 Guard 里：环境没通过时 Guard 拒绝打开浏览器、拒绝开反代，界面只负责把状态讲清楚。
 /// 后台任务每秒轮询 status、workspace.list、relay.status，绝不在界面线程上等管道；错误一律显示在横幅里，不弹消息框。
@@ -35,7 +35,7 @@ public partial class MainWindow : Window
     private readonly List<(string Key, string Title, string Glyph, UserControl Page, bool InNav)> pages = []; // 页面表
 
     /// <summary>隐藏页面高亮哪个导航。</summary>
-    private static readonly Dictionary<string, string> NavOf = new() { ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings" }; // 隐藏页归属
+    private static readonly Dictionary<string, string> NavOf = new() { ["account"] = "accounts", ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings" }; // 隐藏页归属
 
     /// <summary>进入页（检测卡 + 浏览器框，常驻）。</summary>
     private readonly EnterView enter; // 进入页
@@ -111,10 +111,12 @@ public partial class MainWindow : Window
         Closing += OnClosingToTray;
         enter = new EnterView();
         ContentArea.Children.Insert(0, enter);
-        pages.Add(("env", "环境检测", "", new EnvPage(), true));
-        pages.Add(("accounts", "账号与反代", "", new AccountsPage(), true));
-        pages.Add(("subs", "订阅与节点", "", new LinesPage(), true));
-        pages.Add(("settings", "设置", "", new SettingsPage(), true));
+        pages.Add(("env", "首页", "\ue80f", new EnvPage(), true));
+        pages.Add(("accounts", "账号", "\ue716", new AccountsPage(), true));
+        pages.Add(("subs", "订阅", "\ue968", new LinesPage(), true));
+        pages.Add(("relay", "反代", "\ue71b", new SettingsPage(true), true));
+        pages.Add(("settings", "设置", "\ue713", new SettingsPage(false), true));
+        pages.Add(("account", "账号详情", "", new AccountPage(), false));
         pages.Add(("enter", "浏览器", "", enter, false));
         pages.Add(("new", "添加账号", "", new StartPage(), false));
         pages.Add(("migrate", "从 AirLock 导入", "", new MigratePage(), false));
@@ -179,13 +181,51 @@ public partial class MainWindow : Window
     /// <summary>环境闸门是否通过（没连上 Guard 也算没通过）。</summary>
     internal bool EnvPassed => latest?.Status.O("env").S("state") == "pass";
 
+    /// <summary>首页结论（Guard 就绪裁决的翻译）。</summary>
+    internal Health Health => HealthLogic.Of(latest?.Status, latest?.Relay, latest is not null && pollError is null);
+
+    /// <summary>等快照满足条件的挂起请求（每轮轮询应用后检查，不另开计时器）。</summary>
+    private readonly List<(Func<Snapshot, bool> Test, TaskCompletionSource<Snapshot?> Done)> waits = []; // 挂起的等待
+
+    /// <summary>等到某个快照满足条件；超时返回 null。条件在每轮轮询结果到达时检查。</summary>
+    /// <param name="test">条件。</param>
+    /// <param name="timeout">最长等多久。</param>
+    /// <returns>满足条件的快照；超时为 null。</returns>
+    internal async Task<Snapshot?> WaitSnapshotAsync(Func<Snapshot, bool> test, TimeSpan timeout)
+    {
+        if (latest is not null && test(latest))
+        {
+            return latest;
+        }
+
+        TaskCompletionSource<Snapshot?> done = new(); // 结果
+        (Func<Snapshot, bool>, TaskCompletionSource<Snapshot?>) wait = (test, done); // 这次等待
+        waits.Add(wait);
+        using CancellationTokenSource timer = new(timeout); // 超时
+        using CancellationTokenRegistration _ = timer.Token.Register(() => done.TrySetResult(null));
+        Snapshot? result = await done.Task; // 结果
+        waits.Remove(wait);
+        return result;
+    }
+
+    /// <summary>打开某个账号的详情页。</summary>
+    /// <param name="id">工作区 id。</param>
+    internal void OpenAccount(string id)
+    {
+        Select(id);
+        Navigate("account");
+    }
+
+    /// <summary>到期提醒提前几天（设置里的“通知”）。</summary>
+    internal int RenewWarnDays => notifier.RenewWarnDays;
+
     /// <summary>节点名；不知道就返回 id 本身（空 id 返回空串）。</summary>
     /// <param name="nodeId">节点 id。</param>
     /// <returns>名字。</returns>
     internal string NodeName(string nodeId) => nodeNames.GetValueOrDefault(nodeId, nodeId);
 
     /// <summary>切换页面（也会把明文密钥全部打码）。进入页常驻，切走时只隐藏（浏览器框先由进入页藏好）。</summary>
-    /// <param name="key">页面键：env/accounts/subs/settings/enter/new/migrate。</param>
+    /// <param name="key">页面键：env/accounts/subs/relay/settings，隐藏页 account/enter/new/migrate。</param>
     internal void Navigate(string key)
     {
         SecretView.MaskAll();
@@ -255,7 +295,7 @@ public partial class MainWindow : Window
     private void PaintThemeButton()
     {
         StackPanel content = new() { Orientation = Orientation.Horizontal }; // 图标 + 文字
-        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "" : "", FontSize = 16, Width = 22, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }
+        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "\ue706" : "\ue708", FontSize = 16, Width = 22, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }
             .Paint(TextBlock.FontFamilyProperty, "FontIcon"));
         content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "切到浅色" : "切到深色", VerticalAlignment = VerticalAlignment.Center });
         btnTheme.Content = content;
@@ -325,7 +365,7 @@ public partial class MainWindow : Window
             Info("浏览器已关闭，专属线路已断开");
             if (currentKey == "enter")
             {
-                Navigate("accounts");
+                Navigate("account");
             }
         }
     }
@@ -364,8 +404,7 @@ public partial class MainWindow : Window
     /// <summary>刷新外壳：环境胶囊、状态栏、托盘。</summary>
     private void UpdateChrome()
     {
-        JsonObject? env = latest?.Status.O("env"); // 环境闸门
-        (string envText, Tone envTone) = EnvSummary(env, latest is null);
+        (string envText, Tone envTone) = HealthSummary();
         EnvText.Text = envText;
         EnvDot.Paint(Shape.FillProperty, envTone.Ink);
         System.Windows.Automation.AutomationProperties.SetName(EnvPill, envText);
@@ -393,30 +432,31 @@ public partial class MainWindow : Window
 
         JsonObject? relay = latest.Relay; // 反代
         StatusRelay.Text = RelaySummary(relay);
-        int open = latest.Sessions.Count; // 开着的浏览器
+        int open = latest.BrowserCount; // 开着的浏览器（只开线路的不算）
         StatusBrowsers.Text = $"浏览器 {open} 个开着";
-        tray.SetRelay(relay?.B("enabled") == true, EnvPassed || relay?.B("enabled") == true);
-        UpdateTray(configs, env, envText);
+        tray.SetRelay(relay?.B("enabled") == true, HealthLogic.IsReady(Health) || relay?.B("enabled") == true);
+        UpdateTray(configs, envText);
     }
 
-    /// <summary>环境闸门的一句话状态。</summary>
-    /// <param name="env">status.env。</param>
-    /// <param name="disconnected">还没连上 Guard。</param>
+    /// <summary>首页结论的一句话和色调（顶栏胶囊、状态栏、托盘、首页共用；没就绪绝不说“正常”）。</summary>
     /// <returns>(文字, 色调)。</returns>
-    internal static (string Text, Tone Tone) EnvSummary(JsonObject? env, bool disconnected)
+    internal (string Text, Tone Tone) HealthSummary()
     {
-        if (disconnected || env is null)
-        {
-            return ("正在连接 Guard", Tone.Idle);
-        }
-
-        return env.S("state") switch
-        {
-            "pass" => ("环境正常", Tone.Ok),
-            "fail" => ("环境异常 · 已锁死", Tone.Bad),
-            _ => ("正在检测环境", Tone.Warn),
-        };
+        Health health = Health; // 结论
+        string text = HealthLogic.Headline(health, HealthLogic.Missing(latest?.Relay)); // 文字
+        return (text, ToneOf(health));
     }
+
+    /// <summary>结论的色调。</summary>
+    /// <param name="health">结论。</param>
+    /// <returns>色调。</returns>
+    internal static Tone ToneOf(Health health) => health switch
+    {
+        Health.Connecting => Tone.Idle,
+        Health.Locked => Tone.Bad,
+        Health.Checking or Health.NotReady => Tone.Warn,
+        _ => Tone.Ok,
+    };
 
     /// <summary>反代的一句话状态。</summary>
     /// <param name="relay">relay.status。</param>
@@ -438,7 +478,7 @@ public partial class MainWindow : Window
             return "反代 已关";
         }
 
-        return relay.B("running") ? $"反代 运行中 · 端口 {relay.I("port")}" : "反代 已开 · 等账号浏览器打开";
+        return relay.B("running") ? $"反代 运行中 · 端口 {relay.I("port")}" : "反代 已开 · 等账号线路连上";
     }
 
     /// <summary>拉 lines.list 的节点名。</summary>
@@ -473,12 +513,34 @@ public partial class MainWindow : Window
     internal async Task<JsonNode?> RecheckAsync()
     {
         JsonNode? data = await CallAsync(new JsonObject { ["cmd"] = "check.run" }); // 响应
-        if (data is not null)
+        if (data is null)
         {
-            Info(data.O("env").S("state") == "pass" ? "环境检测通过" : $"环境检测没通过：{data.O("env").S("reason")}");
+            return null;
         }
 
+        if (data.O("env").S("state") != "pass")
+        {
+            Info($"环境检测没通过：{data.O("env").S("reason")}");
+            return data;
+        }
+
+        await ClaudeRecheckAsync("环境检测通过");
         return data;
+    }
+
+    /// <summary>首页的 Claude 检测（claude.recheck）：Guard 给每个确认过出口的账号走它自己的订阅线路，后台无窗口地测一遍；结果随快照逐项显示。</summary>
+    /// <param name="prefix">提示前缀（可空）。</param>
+    /// <returns>异步任务。</returns>
+    internal async Task ClaudeRecheckAsync(string? prefix = null)
+    {
+        JsonNode? claude = await CallAsync(new JsonObject { ["cmd"] = "claude.recheck" }); // 响应
+        if (claude is null)
+        {
+            return;
+        }
+
+        string note = RecheckWords.Note(claude); // 说明
+        Info(prefix is null ? note : $"{prefix}，{note}");
     }
 
     /// <summary>开关反代（托盘菜单）：环境没过时 Guard 会拒绝开。</summary>
@@ -562,31 +624,20 @@ public partial class MainWindow : Window
         Close();
     }
 
-    /// <summary>托盘颜色和悬停文字：环境优先，其次是各账号里最要紧的状态。</summary>
+    /// <summary>托盘颜色和悬停文字：首页结论优先（锁死红、没就绪黄），就绪后看各账号里最要紧的状态。</summary>
     /// <param name="configs">在用的账号配置。</param>
-    /// <param name="env">status.env。</param>
-    /// <param name="envText">环境一句话。</param>
-    private void UpdateTray(List<JsonObject> configs, JsonObject? env, string envText)
+    /// <param name="healthText">首页结论一句话。</param>
+    private void UpdateTray(List<JsonObject> configs, string healthText)
     {
-        string envState = env.S("state"); // 环境状态
-        if (envState != "pass")
-        {
-            tray.Show(envState == "fail" ? TrayState.Bad : TrayState.Warn, $"AirLite · {envText}");
-            return;
-        }
-
         List<Gate> gates = configs.Select(c => GateLogic.Decide(latest?.Status, c.S("id"), true)).ToList(); // 各账号状态
-        TrayState state = GateLogic.TrayOf(gates); // 托盘状态
-        int open = gates.Count(g => g == Gate.Open); // 已放行数
-        string text = state switch // 悬停文字
+        TrayState state = HealthLogic.Tray(Health, gates); // 托盘状态
+        string text = GateLogic.TrayOf(gates) switch // 账号补充
         {
-            TrayState.Bad => "有账号要处理",
-            TrayState.Warn => "账号检测中",
-            TrayState.Ok when open == 0 => "反代线路在用",
-            TrayState.Ok => $"{open} 个浏览器已放行",
-            _ => "环境正常",
+            TrayState.Bad => " · 有账号要处理",
+            TrayState.Warn => " · 账号检测中",
+            _ => "",
         };
-        tray.Show(state == TrayState.Idle ? TrayState.Ok : state, $"AirLite · {text} · {RelaySummary(latest?.Relay)}");
+        tray.Show(state, $"AirLite · {healthText}{text} · {RelaySummary(latest?.Relay)}");
     }
 
     /// <summary>发命令给 Guard（后台线程跑，不卡界面）。失败时在横幅显示错误并返回 null。</summary>
@@ -685,6 +736,14 @@ public partial class MainWindow : Window
                 if (pages.FirstOrDefault(p => p.Key == currentKey).Page is IPage page && currentKey != "enter")
                 {
                     page.OnSnapshot(snapshot);
+                }
+            }
+
+            foreach ((Func<Snapshot, bool> test, TaskCompletionSource<Snapshot?> done) in waits.ToList())
+            {
+                if (test(snapshot))
+                {
+                    done.TrySetResult(snapshot);
                 }
             }
 

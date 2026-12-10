@@ -32,6 +32,16 @@ internal static class UsageParser
         };
     }
 
+    /// <summary>查不到额度时给卡片看的一句话（原始状态码另放 errorDetail，只进悬停提示）。</summary>
+    /// <param name="status">上游状态码；0 = 没连上。</param>
+    /// <returns>简短说明。</returns>
+    public static string Explain(int status) => status switch
+    {
+        401 or 403 => "登录过期了，到账号详情重新登录",
+        429 => "查得太勤，过一会儿自动再查",
+        _ => "暂时没连上 Claude，稍后自动再查",
+    };
+
     /// <summary>解析一个时间窗。</summary>
     /// <param name="node">窗口节点。</param>
     /// <returns>{ percent, resetsAt } 或 null。</returns>

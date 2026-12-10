@@ -37,14 +37,16 @@ internal sealed class EnterView : UserControl, IPage
     private readonly EnterGate enterGate = new(); // 放行开关（点过进入才显示画面）
     private readonly Grid checkLayer = new(); // 检测卡那一层
     private readonly DockPanel browserLayer = new() { Visibility = Visibility.Hidden }; // 浏览器那一层
-    private readonly TextBlock title = new() { FontSize = 22, FontWeight = FontWeights.SemiBold }; // 标题
+    private readonly TextBlock title = new() { FontSize = 20, FontWeight = FontWeights.SemiBold }; // 标题
     private readonly TextBlock sub = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) }; // 副标题
-    private readonly StackPanel stepList = new() { Margin = new Thickness(0, 18, 0, 0) }; // 检测项
-    private readonly StackPanel extra = new() { Margin = new Thickness(0, 14, 0, 0) }; // 按状态变化的内容
-    private readonly WrapPanel actions = new() { Margin = new Thickness(0, 20, 0, 0) }; // 按钮行
+    private readonly StackPanel stepList = new() { Margin = new Thickness(0, 16, 0, 0) }; // 检测项
+    private readonly StackPanel extra = new() { Margin = new Thickness(0, 16, 0, 0) }; // 按状态变化的内容
+    private readonly WrapPanel actions = new() { Margin = new Thickness(0, 24, 0, 0) }; // 按钮行
     private readonly TextBlock claudeCount = new() { FontSize = 12, Margin = new Thickness(0, 8, 0, 0) }; // Claude 通过数
+    private readonly TextBlock cardRelay = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) }; // 检测卡：这个账号的反代
     private readonly TextBlock barName = new() { FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }; // 浏览器顶条：账号
     private readonly TextBlock barExit = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：出口
+    private readonly TextBlock barRelay = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：这个账号的反代
     private readonly Button btnEnter; // 进入浏览器
     private readonly Button btnStart; // 开始检测
     private readonly Button btnBusy; // 检测中
@@ -63,15 +65,15 @@ internal sealed class EnterView : UserControl, IPage
     /// <summary>建页面。</summary>
     public EnterView()
     {
-        btnEnter = Kit.Button("", "进入浏览器", "btnEnter", (_, _) => Reveal(), "LargePrimaryButton");
-        btnStart = Kit.Button("", "开始检测", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
-        btnBusy = Kit.Button("", "检测中…", "btnBusy", (_, _) => { }, "LargeButton");
-        btnBind = Kit.Button("", "确认这个出口", "btnBind", async (_, _) => await Ack(), "LargePrimaryButton");
-        btnReverify = Kit.Button("", "重新检测", "btnReverify", async (_, _) => await Reverify(), "LargePrimaryButton");
-        btnRepair = Kit.Button("", "去修复", "btnRepair", (_, _) => MainWindow.Current.Navigate("env"), "LargeButton");
-        btnAckStop = Kit.Button("", "我已确认", "btnAckStop", async (_, _) => await Ack(), "LargePrimaryButton");
-        btnClose = Kit.Button("", "关闭浏览器", "btnCloseBrowser", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "LargeButton");
-        btnBack = Kit.Button("", "返回账号", "btnBackAccounts", (_, _) => MainWindow.Current.Navigate("accounts"), "LargeButton");
+        btnEnter = Kit.Button("\ue8a7", "进入浏览器", "btnEnter", (_, _) => Reveal(), "LargePrimaryButton");
+        btnStart = Kit.Button("\ue768", "开始检测", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
+        btnBusy = Kit.Button("\ue895", "检测中…", "btnBusy", (_, _) => { }, "LargeButton");
+        btnBind = Kit.Button("\ue73e", "确认这个出口", "btnBind", async (_, _) => await Ack(), "LargePrimaryButton");
+        btnReverify = Kit.Button("\ue72c", "重新检测", "btnReverify", async (_, _) => await Reverify(), "LargePrimaryButton");
+        btnRepair = Kit.Button("\ue90f", "去修复", "btnRepair", (_, _) => MainWindow.Current.Navigate("env"), "LargeButton");
+        btnAckStop = Kit.Button("\ue73e", "我已确认", "btnAckStop", async (_, _) => await Ack(), "LargePrimaryButton");
+        btnClose = Kit.Button("\ue711", "关闭浏览器", "btnCloseBrowser", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "LargeButton");
+        btnBack = Kit.Button("\ue72b", "回到账号详情", "btnBackAccount", (_, _) => MainWindow.Current.Navigate("account"), "LargeButton");
 
         // 检测卡
         StackPanel card = new() { MaxWidth = 620, Margin = new Thickness(32) }; // 卡片内容
@@ -79,30 +81,34 @@ internal sealed class EnterView : UserControl, IPage
         card.Children.Add(sub.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         card.Children.Add(stepList);
         card.Children.Add(claudeCount.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
+        card.Children.Add(cardRelay.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
+        Ui.Ids(cardRelay, "txtCardRelay", "这个账号的反代");
         card.Children.Add(extra);
         card.Children.Add(actions);
         Ui.Ids(claudeCount, "txtClaudeCount", "Claude 检测通过数");
         Border cardBox = new()
         {
-            Child = card, CornerRadius = new CornerRadius(16), BorderThickness = new Thickness(1), Margin = new Thickness(24),
+            Child = card, CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(1), Margin = new Thickness(24),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, MinWidth = 520,
         }; // 卡片
         Ui.Ids(cardBox, "gateCard", "检测卡");
         checkLayer.Children.Add(new ScrollViewer { Content = cardBox.Paint(Border.BackgroundProperty, "SurfaceBrush").Paint(Border.BorderBrushProperty, "LineBrush"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
 
         // 浏览器层：顶条（账号、出口、提醒、关闭）+ 浏览器框
-        DockPanel bar = new() { Margin = new Thickness(16, 10, 16, 10) }; // 顶条
+        DockPanel bar = new() { Margin = new Thickness(16, 8, 16, 8) }; // 顶条
         StackPanel right = new() { Orientation = Orientation.Horizontal }; // 右侧按钮
         DockPanel.SetDock(right, Dock.Right);
-        right.Children.Add(Kit.Button("", "回到账号", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("accounts")));
-        Button close = Kit.Button("", "用完了，关闭浏览器", "btnBrowserClose", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "DangerButton"); // 关闭
+        right.Children.Add(Kit.Button("\ue72b", "回到账号详情", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("account")));
+        Button close = Kit.Button("\ue711", "用完了，关闭浏览器", "btnBrowserClose", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "DangerButton"); // 关闭
         close.Margin = new Thickness(8, 0, 0, 0);
         right.Children.Add(close);
         bar.Children.Add(right);
         bar.Children.Add(new Ellipse { Width = 8, Height = 8, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center }.Paint(Shape.FillProperty, "OkBrush"));
         bar.Children.Add(barName);
         bar.Children.Add(barExit.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
-        bar.Children.Add(new TextBlock { Text = "用完记得关闭浏览器", FontSize = 12, Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }.Paint(TextBlock.ForegroundProperty, "WarnBrush"));
+        bar.Children.Add(barRelay.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
+        Ui.Ids(barRelay, "txtBarRelay", "这个账号的反代");
+        bar.Children.Add(new TextBlock { Text = "用完记得关掉", FontSize = 12, Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }.Paint(TextBlock.ForegroundProperty, "WarnBrush"));
         DockPanel.SetDock(bar, Dock.Top);
         browserLayer.Children.Add(bar);
         Border frameBox = new()
@@ -189,6 +195,9 @@ internal sealed class EnterView : UserControl, IPage
         JsonObject? exit = session.O("exit"); // 出口
         barName.Text = config.S("name");
         barExit.Text = exit is null || exit.S("ip").Length == 0 ? "出口 —" : $"出口 {exit.S("ip")} · {exit.S("country")}";
+        barRelay.Text = "· " + RelayLine(snapshot, id, config, session);
+        cardRelay.Text = "反代：" + RelayLine(snapshot, id, config, session);
+        cardRelay.Visibility = config is null ? Visibility.Collapsed : Visibility.Visible;
         FillCard(snapshot, gate, id, config, session, stop);
 
         if (visible && Frame.Visibility != Visibility.Visible)
@@ -198,6 +207,24 @@ internal sealed class EnterView : UserControl, IPage
             UiLog.Write($"浏览器画面 显示 账号={id}");
             MainWindow.Current.OnFrameChanged();
         }
+    }
+
+    /// <summary>顶条上这个账号的反代情况：开没开、几个 Claude 账号、这次浏览器带没带反代入口。</summary>
+    /// <param name="snapshot">快照。</param>
+    /// <param name="id">账号 id。</param>
+    /// <param name="config">账号配置。</param>
+    /// <param name="session">会话。</param>
+    /// <returns>一句话。</returns>
+    private static string RelayLine(Snapshot snapshot, string id, JsonObject? config, JsonObject? session)
+    {
+        if (!config.O("relay").B("enabled"))
+        {
+            return "没开（在账号详情里开）";
+        }
+
+        int count = snapshot.Relay.Arr("accounts").Count(a => a.S("workspace") == id); // Claude 账号数
+        string who = count > 0 ? $"{count} 个 Claude 账号" : "还没登录 Claude"; // 账号
+        return session.B("relay") ? $"已开 · {who}" : $"已开 · {who} · 这次浏览器没带反代入口，重开后生效";
     }
 
     /// <summary>按状态填检测卡：标题、副标题、五步、附加内容、按钮。</summary>
@@ -210,12 +237,12 @@ internal sealed class EnterView : UserControl, IPage
         (title.Text, sub.Text) = gate switch
         {
             Gate.Empty when MainWindow.Current.Latest is null => ("正在连接 Guard", "连上后才能检测"),
-            Gate.Empty => ("还没选账号", "到「账号与反代」点某个账号的「打开浏览器」"),
+            Gate.Empty => ("还没选账号", "到「账号」点一个账号，再点「打开浏览器」"),
             Gate.Locked => ($"{name}：还没检测", "打开浏览器前会先检测网络和环境，全部通过才能进入"),
             Gate.Checking => ($"{name}：正在检测", "任何一项不过都不放行"),
             Gate.Claude => ($"{name}：Claude 环境检测中", "最后一项：在专属线路里跑 Claude 环境检测"),
             Gate.Bind => ($"{name}：确认这个出口", "第一次使用这个账号，确认后出口一变就自动断开"),
-            Gate.Open => ($"{name}：全部通过", "可以进入浏览器了。用完记得点「关闭浏览器」"),
+            Gate.Open => ($"{name}：全部通过", "可以进入浏览器了。用完记得关掉"),
             Gate.Line => ($"{name}：只开着反代线路", "没开浏览器，反代经这个账号的专属线路照常服务。要用浏览器点「检测并打开浏览器」"),
             Gate.Fail when claudeFail => ($"{name}：Claude 环境检测没过", $"已通过 {ok}/{Math.Max(items.Count, 7)}，网络保持断开"),
             Gate.Fail => ($"{name}：没通过", session.S("reason").Length > 0 ? session.S("reason") : "网络保持断开"),
@@ -248,26 +275,26 @@ internal sealed class EnterView : UserControl, IPage
         {
             case Gate.Bind:
                 JsonObject? pending = session.O("pendingBind"); // 待确认出口
-                extra.Children.Add(Note("pendingBind", "", $"出口 {pending.S("ip")} · {pending.S("country")} · {pending.S("asn")}　节点 {MainWindow.Current.NodeName(config.S("nodeId"))}", Tone.Warn));
+                extra.Children.Add(Note("pendingBind", "\ue774", $"出口 {pending.S("ip")} · {pending.S("country")} · {pending.S("asn")}　节点 {MainWindow.Current.NodeName(config.S("nodeId"))}", Tone.Warn));
                 break;
             case Gate.Fail when claudeFail:
                 foreach (JsonObject item in items.Where(i => i.S("state") != "ok"))
                 {
                     bool unknown = item.S("state") == "unknown"; // 无法判定
                     string fix = unknown ? "页面没读出这一项，按无法判定处理" : Fixes.GetValueOrDefault(item.S("id"), ""); // 修法
-                    extra.Children.Add(Note("claude_" + item.S("id"), unknown ? "" : "",
+                    extra.Children.Add(Note("claude_" + item.S("id"), unknown ? "\ue9ce" : "\ue711",
                         $"{item.S("title")}　{item.S("evidence")}{(fix.Length > 0 ? "\n" + fix : "")}", unknown ? Tone.Warn : Tone.Bad));
                 }
 
                 break;
             case Gate.Fail:
-                extra.Children.Add(Note("lockReason", "", session.S("hint").Length > 0 ? session.S("hint") : "可以先去「检测与修复」修一下，再重新检测", Tone.Bad));
+                extra.Children.Add(Note("lockReason", "\ue783", session.S("hint").Length > 0 ? session.S("hint") : "可以先去「检测与修复」修一下，再重新检测", Tone.Bad));
                 break;
             case Gate.Fused:
-                extra.Children.Add(Note("lastStop", "", $"{Ui.ShortTime(stop.S("at"))} 自动断开：{stop.S("reason")}。专属线路、浏览器都已关闭；确认后可以重新检测。", Tone.Bad));
+                extra.Children.Add(Note("lastStop", "\ue7ba", $"{Ui.ShortTime(stop.S("at"))} 自动断开：{stop.S("reason")}。专属线路、浏览器都已关闭；确认后可以重新检测。", Tone.Bad));
                 break;
             case Gate.Locked when stop is not null:
-                extra.Children.Add(Note("lastStopInfo", "", $"上次断开 · {Ui.ShortTime(stop.S("at"))} · {stop.S("reason")}", Tone.Idle));
+                extra.Children.Add(Note("lastStopInfo", "\ue946", $"上次断开 · {Ui.ShortTime(stop.S("at"))} · {stop.S("reason")}", Tone.Idle));
                 break;
         }
 
@@ -288,7 +315,7 @@ internal sealed class EnterView : UserControl, IPage
             _ => new[] { btnAckStop, btnRepair },
         })
         {
-            button.Margin = new Thickness(0, 0, 10, 8);
+            button.Margin = new Thickness(0, 0, 8, 8);
             actions.Children.Add(button);
         }
 
@@ -302,11 +329,11 @@ internal sealed class EnterView : UserControl, IPage
     {
         (string glyph, Tone tone, string word) = state switch
         {
-            "ok" => ("", Tone.Ok, "通过"),
-            "running" => ("", Tone.Warn, "检测中"),
-            "fail" => ("", Tone.Bad, "没过"),
-            "undetermined" => ("", Tone.Warn, "无法判定"),
-            _ => ("", Tone.Idle, "等待"),
+            "ok" => ("\ue73e", Tone.Ok, "通过"),
+            "running" => ("\ue895", Tone.Warn, "检测中"),
+            "fail" => ("\ue711", Tone.Bad, "没过"),
+            "undetermined" => ("\ue9ce", Tone.Warn, "无法判定"),
+            _ => ("\ue91f", Tone.Idle, "等待"),
         };
         DockPanel row = new(); // 一行
         Border icon = Kit.Tile(glyph, tone, 28); // 图标
@@ -318,7 +345,7 @@ internal sealed class EnterView : UserControl, IPage
         DockPanel.SetDock(tail, Dock.Right);
         row.Children.Add(tail);
         StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 名字 + 说明
-        words.Children.Add(Ui.Text(text, 13.5, Tone.Ink_, true));
+        words.Children.Add(Ui.Text(text, 14, Tone.Ink_, true));
         if (detail.Length > 0)
         {
             TextBlock line = Ui.Text(detail, 12, Tone.Muted); // 说明
@@ -327,7 +354,7 @@ internal sealed class EnterView : UserControl, IPage
         }
 
         row.Children.Add(words);
-        Border box = new() { Child = row, Padding = new Thickness(0, 6, 0, 6) }; // 外框
+        Border box = new() { Child = row, Padding = new Thickness(0, 8, 0, 8) }; // 外框
         Ui.Ids(box, "step_" + id, $"{text}：{word}");
         return box;
     }
@@ -337,14 +364,14 @@ internal sealed class EnterView : UserControl, IPage
     {
         DockPanel dock = new(); // 布局
         TextBlock icon = Kit.Glyph(glyph, 15, tone.Ink); // 图标
-        icon.Margin = new Thickness(0, 1, 10, 0);
+        icon.Margin = new Thickness(0, 1, 8, 0);
         icon.VerticalAlignment = VerticalAlignment.Top;
         DockPanel.SetDock(icon, Dock.Left);
         dock.Children.Add(icon);
         TextBlock words = Ui.Text(text, 13, Tone.Ink_); // 文字
         words.TextWrapping = TextWrapping.Wrap;
         dock.Children.Add(words);
-        Border note = new() { CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 10, 14, 10), Margin = new Thickness(0, 0, 0, 8), Child = dock }; // 说明条
+        Border note = new() { CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 8, 16, 8), Margin = new Thickness(0, 0, 0, 8), Child = dock }; // 说明条
         Ui.Ids(note, "card_" + id, text);
         return note.Paint(Border.BackgroundProperty, tone.Soft);
     }

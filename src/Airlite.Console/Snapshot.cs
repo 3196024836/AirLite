@@ -50,6 +50,14 @@ internal sealed class Snapshot
     /// <returns>会话状态。</returns>
     public JsonObject? Session(string id) => Sessions.FirstOrDefault(s => s.S("id") == id);
 
+    /// <summary>会话有没有浏览器（只开线路的会话给反代用，没有浏览器）。</summary>
+    /// <param name="session">会话状态；null 表示没打开。</param>
+    /// <returns>有浏览器返回 true。</returns>
+    public static bool HasBrowser(JsonObject? session) => session is not null && !session.B("lineOnly");
+
+    /// <summary>开着浏览器的会话数（不算只开线路的）。</summary>
+    public int BrowserCount => Sessions.Count(HasBrowser);
+
     /// <summary>取某工作区配置。</summary>
     /// <param name="id">工作区 id。</param>
     /// <returns>配置；没有返回 null。</returns>

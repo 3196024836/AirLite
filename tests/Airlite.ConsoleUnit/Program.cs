@@ -166,6 +166,89 @@ Check("托盘：单个工作区逐项映射",
     Check("放行开关：随机 3000 条序列，画面只在本次放行点过进入后显示", violations == 0, $"{violations} 条违规，第一条：{firstViolation}");
 }
 
+// ---------- 3b. 首页结论：没全部就绪绝不说“正常/就绪”，总开关没就绪不能开 ----------
+// 规律：只有 已连上 + 环境 pass + Guard ready.ready==true 才算就绪；文字、托盘绿、开关可开三者都只在就绪时出现。
+{
+    Random random = new(20261210); // 固定种子
+    string[] envStates = ["pass", "fail", "checking", "", "unknown"]; // 环境闸门状态
+    Gate[] allGates = Enum.GetValues<Gate>(); // 全部闸门
+    int bad = 0; // 反例数
+    string firstBad = ""; // 第一个反例
+    for (int i = 0; i < 20000; i++)
+    {
+        bool connected = random.Next(5) > 0; // 连着 Guard
+        string env = envStates[random.Next(envStates.Length)]; // 环境
+        JsonObject? status = random.Next(8) == 0 ? null : new JsonObject { ["env"] = new JsonObject { ["state"] = env } }; // status
+        int stepCount = random.Next(6); // 步数
+        JsonArray steps = []; // 准备清单
+        for (int s = 0; s < stepCount; s++)
+        {
+            steps.Add(new JsonObject { ["ok"] = random.Next(3) > 0 });
+        }
+
+        JsonNode? readyFlag = random.Next(5) switch { 0 => null, 1 => "true", 2 => 1, _ => random.Next(2) == 0 }; // ready 字段（含字符串、数字）
+        JsonObject? relay = random.Next(8) == 0 ? null : new JsonObject
+        {
+            ["enabled"] = random.Next(2) == 0,
+            ["ready"] = random.Next(10) == 0 ? null : new JsonObject { ["ready"] = readyFlag, ["steps"] = steps },
+        }; // relay.status
+        bool truthReady = connected && status is not null && env == "pass" && relay?["ready"] is JsonObject && string.Equals(readyFlag?.ToString(), "true", StringComparison.OrdinalIgnoreCase); // 真就绪（与 Json.B 同口径）
+        Health health = HealthLogic.Of(status, relay, connected); // 结论
+        string text = HealthLogic.Headline(health, HealthLogic.Missing(relay)); // 文字
+        List<Gate> gates = Enumerable.Range(0, random.Next(4)).Select(_ => allGates[random.Next(allGates.Length)]).ToList(); // 各账号闸门
+        bool on = relay?.B("enabled") == true; // 开着
+        bool busy = random.Next(6) == 0; // 忙
+        List<string> wrong = []; // 本组违规
+        if (HealthLogic.IsReady(health) != truthReady)
+        {
+            wrong.Add($"IsReady={HealthLogic.IsReady(health)}");
+        }
+
+        if (!truthReady && (text.Contains("正常", StringComparison.Ordinal) || text.Contains("就绪 ·", StringComparison.Ordinal) || text.StartsWith("全部就绪", StringComparison.Ordinal)))
+        {
+            wrong.Add($"没就绪却说「{text}」");
+        }
+
+        if (text.Contains("正常", StringComparison.Ordinal))
+        {
+            wrong.Add($"出现“正常”：{text}");
+        }
+
+        if (!truthReady && HealthLogic.Tray(health, gates) == TrayState.Ok)
+        {
+            wrong.Add("没就绪托盘却是绿");
+        }
+
+        if (!truthReady && !on && HealthLogic.CanToggle(health, on, false, relay is not null))
+        {
+            wrong.Add("没就绪、关着，开关却能点");
+        }
+
+        if (on && !busy && relay is not null && !HealthLogic.CanToggle(health, on, busy, true))
+        {
+            wrong.Add("开着却不能关");
+        }
+
+        if (busy && HealthLogic.CanToggle(health, on, busy, relay is not null))
+        {
+            wrong.Add("忙时开关还能点");
+        }
+
+        if (wrong.Count > 0)
+        {
+            bad++;
+            firstBad = firstBad.Length > 0 ? firstBad : $"connected={connected} env={env} relay={relay?.ToJsonString()} → {string.Join("；", wrong)}";
+        }
+    }
+
+    Check("属性：2 万组随机状态，没全部就绪绝不说“正常/就绪”、托盘不绿、开关不能开；开着永远能关", bad == 0, $"{bad} 组反例，第一组：{firstBad}");
+    JsonObject readyRelay = new() { ["enabled"] = false, ["ready"] = new JsonObject { ["ready"] = true, ["steps"] = new JsonArray() } }; // 就绪
+    JsonObject passStatus = new() { ["env"] = new JsonObject { ["state"] = "pass" } }; // 环境通过
+    Check("就绪时开关可开、文字是「全部就绪 · 可以开反代」",
+        HealthLogic.CanToggle(HealthLogic.Of(passStatus, readyRelay, true), false, false, true)
+        && HealthLogic.Headline(HealthLogic.Of(passStatus, readyRelay, true), 0) == "全部就绪 · 可以开反代");
+}
+
 // ---------- 4. 深浅主题键一致 ----------
 XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml"; // x: 命名空间
 Dictionary<string, string> Keys(string file) => XDocument.Load(Path.Combine(consoleDir, "Themes", file)).Root!.Elements()
@@ -212,6 +295,12 @@ foreach (string file in sources.Where(f => f.EndsWith(".cs", StringComparison.Or
     string text = File.ReadAllText(file); // 源码
     uses.AddRange(Regex.Matches(text, @"(?:new (\w+)\s*(?:\(\))?|(\w+) \w+ = new\(\))\s*\{[^{}]*?FindResource\(""(\w+)""\)")
         .Select(m => (file, m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value, m.Groups[3].Value)));
+    // 字段先声明、后面再赋样式：private readonly CheckBox master = new(); … master.Style = (Style)FindResource("SwitchCheck");
+    Dictionary<string, string> fieldTypes = Regex.Matches(text, @"(\w+) (\w+) = new\(")
+        .GroupBy(m => m.Groups[2].Value).ToDictionary(g => g.Key, g => g.First().Groups[1].Value); // 变量名 → 类型
+    uses.AddRange(Regex.Matches(text, @"(\w+)\.Style = \(Style\)FindResource\(""(\w+)""\)")
+        .Where(m => fieldTypes.ContainsKey(m.Groups[1].Value))
+        .Select(m => (file, fieldTypes[m.Groups[1].Value], m.Groups[2].Value)));
 }
 
 foreach (string file in sources.Where(f => f.EndsWith(".xaml", StringComparison.Ordinal)))
@@ -244,6 +333,47 @@ foreach (string file in sources.Where(f => f.EndsWith(".xaml", StringComparison.
 
 Check("页面 XAML 不写死颜色、颜色用 DynamicResource", hardcoded.Count == 0, string.Join(", ", hardcoded));
 
+// 间距和字号只用设计档位（airlite-ui 技能）；零碎值（14/18/22、13.5…）会让各页对不齐
+HashSet<double> spaceScale = [0, 1, 2, 4, 8, 12, 16, 24, 32, 40, 48]; // 间距档位（0/1/2 用于细线和微调）
+HashSet<double> fontScale = [12, 13, 14, 16, 20, 28]; // 字号档位
+List<string> offScale = [];
+foreach (string file in sources.Where(f => !f.Contains($"{Path.DirectorySeparatorChar}Themes{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
+{
+    string[] lines = File.ReadAllLines(file); // 行
+    for (int i = 0; i < lines.Length; i++)
+    {
+        string line = lines[i]; // 当前行
+        IEnumerable<string> spaces = Regex.Matches(line, @"\b(?:Margin|Padding)=""([-\d., ]+)""").Select(m => m.Groups[1].Value)
+            .Concat(Regex.Matches(line, @"(?:Margin|Padding) = new Thickness\(([-\d., ]+)\)").Select(m => m.Groups[1].Value)); // 间距写法
+        bool bad = spaces.SelectMany(v => v.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries))
+            .Any(n => !spaceScale.Contains(Math.Abs(double.Parse(n, System.Globalization.CultureInfo.InvariantCulture))));
+        bool glyph = line.Contains("Icon", StringComparison.Ordinal) || line.Contains("Glyph", StringComparison.Ordinal) || line.Contains("\\u", StringComparison.Ordinal); // 图标字体不算正文字号
+        bad |= !glyph && Regex.Matches(line, @"FontSize(?:=""| = )([\d.]+)").Any(m => !fontScale.Contains(double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture)));
+        if (bad)
+        {
+            offScale.Add($"{Path.GetFileName(file)}:{i + 1}");
+        }
+    }
+}
+
+Check("页面间距、字号都在设计档位上", offScale.Count == 0, string.Join(", ", offScale));
+
+// 各页内容同一个最大宽度：2026-12-10 实拍首页 920、订阅 1120、向导 760，切页时左边缘跳 20~100px
+List<string> pageWidths = sources.Where(f => f.EndsWith(".xaml", StringComparison.Ordinal) && Path.GetFileName(Path.GetDirectoryName(f)) == "Pages")
+    .Select(f => (File: f, Scroll: XDocument.Load(f).Root?.Elements().FirstOrDefault(e => e.Name.LocalName == "ScrollViewer")))
+    .Where(p => p.Scroll is not null)
+    .Where(p => p.Scroll!.Elements().FirstOrDefault(e => !e.Name.LocalName.Contains('.'))?.Attribute("MaxWidth")?.Value != "{StaticResource PageWidth}")
+    .Select(p => Path.GetFileName(p.File)).ToList(); // 页宽没用共用值的页
+bool blocksShared = File.ReadAllText(Path.Combine(consoleDir, "Pages", "Blocks.cs")).Contains("SetResourceReference(FrameworkElement.MaxWidthProperty, \"PageWidth\")", StringComparison.Ordinal); // 代码页同一个页宽
+// 可点的东西必须是按钮：只挂鼠标事件的卡片键盘点不了、读屏读不出、UIA 也点不了（2026-12-10 账号卡片就是这样）
+List<string> mouseOnly = sources.Where(f => f.EndsWith(".cs", StringComparison.Ordinal))
+    .SelectMany(f => File.ReadAllLines(f).Select((line, i) => (f, line, i)))
+    .Where(x => Regex.IsMatch(x.line, @"\.(?:Preview)?Mouse(?:LeftButton)?(?:Up|Down) \+="))
+    .Select(x => $"{Path.GetFileName(x.f)}:{x.i + 1}").ToList(); // 只靠鼠标事件的点击
+Check("没有只靠鼠标事件的点击（可点的都用 Button）", mouseOnly.Count == 0, string.Join(", ", mouseOnly));
+
+Check("所有页面用同一个页宽 PageWidth", pageWidths.Count == 0 && blocksShared, string.Join(", ", pageWidths) + (blocksShared ? "" : " Blocks.Page 没用 PageWidth"));
+
 // 文本框 / 密码框的文字视图自己按 Padding 缩进；模板里文字宿主（PART_ContentHost）和它的外层再套一次 Padding，
 // 文字就比占位字多缩一截、框比下拉框高一截（2026-12-09：文本框 49px，下拉框 35px）
 List<string> doubledPadding = sources.Where(f => f.EndsWith(".xaml", StringComparison.Ordinal))
@@ -262,7 +392,8 @@ string[] requiredIds =
     "txtAlert", "txtConnection", "txtError", "txtInfo", "btnEnter", "btnBind", "btnReverify", "btnAckStop", "btnBusy",
     "txtClaudeCount", "alertBanner", "gateCard", "btnTheme", "chkReduceMotion",
     "pillEnv", "txtEnvTop", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers", // v3 外壳：环境状态常驻
-    "txtEnvState", "btnRecheck", "noteEnvLocked", "bannerEnvLocked", "btnRelayToggle", "btnAddAccount", // v3 环境门
+    "txtEnvState", "btnRecheck", "noteEnvLocked", "swRelayMaster", "btnAddAccount", // v3 环境门（v4：横幅撤掉，反代开关并进首页总开关）
+    "btnBackAccounts", "btnBrowserBack", "txtBarRelay", "txtCardRelay", "btnBackAccount", "btnCopyConfig", "btnProbe", "btnSaveQuota", // v4 账号详情、浏览器顶条、反代页
     "btnTestAll", "chkAutostart", "btnCheckUpdate", "btnMigrate", // v3 订阅、设置
 ]; // 12.1 必须保留的编号
 List<string> lost = requiredIds.Where(id => !all.Contains($"\"{id}\"", StringComparison.Ordinal)).ToList(); // 丢了的
@@ -449,6 +580,84 @@ Check("界面 logo（BrandMark）是生成的、已并进 App.xaml、侧栏在�
         .Where(f => Regex.IsMatch(File.ReadAllText(f), @"CredUIPromptForWindowsCredentials|LsaLogonUser|UserConsentVerifier|test\.presence|AllowSetForegroundWindow"))
         .Select(f => Path.GetFileName(f))]; // 确认框残留
     Check("Guard 和控制台里不再有 Windows 确认框代码（CredUI、LsaLogonUser、Hello、test.presence）", leftovers.Length == 0, string.Join(", ", leftovers));
+}
+
+// —— 额度卡的重置时间：随机剩余时长，文字恒为一句“…刷新”，且档位和时长对得上 ——
+{
+    Random random = new(11); // 随机源
+    DateTime origin = new(2026, 12, 10, 9, 30, 0); // 基准时刻
+    List<string> bad = []; // 反例
+    for (int i = 0; i < 20000; i++)
+    {
+        TimeSpan left = TimeSpan.FromSeconds(random.NextDouble() * 40 * 86400 - 3600); // -1 小时 .. 40 天
+        string text = UsageWords.Reset(left, origin + left); // 文字
+        bool shape = left <= TimeSpan.Zero ? text == "马上刷新"
+            : left < TimeSpan.FromHours(1) ? text.EndsWith(" 分钟后刷新") && int.Parse(text.Split(' ')[0]) is >= 1 and <= 60
+            : left < TimeSpan.FromDays(1) ? text.EndsWith("后刷新") && int.Parse(text.Split(' ')[0]) == (int)left.TotalHours
+            : left < TimeSpan.FromDays(7) ? text.StartsWith('周') && text.EndsWith(" 刷新") && text.Contains((origin + left).ToString("HH:mm"))
+            : text.Contains('月') && text.EndsWith(" 刷新"); // 档位对
+        if (!shape || text.Contains('-') || text.Length > 16)
+        {
+            bad.Add($"{left} → {text}");
+        }
+    }
+
+    Check("额度：两万组随机剩余时长，重置文字都落在对的档位（分钟/小时/周几/日期），不出负数", bad.Count == 0, string.Join("；", bad.Take(3)));
+    Check("额度：2 小时 24 分 / 36 分钟 / 刚好 3 小时 的写法",
+        UsageWords.Reset(TimeSpan.FromMinutes(144), origin) == "2 小时 24 分后刷新"
+        && UsageWords.Reset(TimeSpan.FromMinutes(35.2), origin) == "36 分钟后刷新"
+        && UsageWords.Reset(TimeSpan.FromHours(3), origin) == "3 小时后刷新");
+}
+
+// 首页重新检测的提示：响应形状照 Guard 的 ClaudeRecheck（started 是账号名字符串数组，skipped 是 {name, why}）。
+// 不变量：有账号开始检测时，提示里的个数等于开始检测的个数，绝不说“还没有账号”。
+{
+    Random random = new(20261211); // 固定种子
+    List<string> bad = []; // 反例
+    for (int round = 0; round < 20000 && bad.Count < 3; round++)
+    {
+        int startCount = random.Next(0, 5); // 开始检测数
+        int skipCount = random.Next(0, 3); // 跳过数
+        JsonArray started = []; // 账号名
+        for (int i = 0; i < startCount; i++)
+        {
+            started.Add($"号{random.Next(1000)}");
+        }
+
+        JsonArray skipped = []; // 跳过的
+        for (int i = 0; i < skipCount; i++)
+        {
+            skipped.Add(new JsonObject { ["name"] = $"跳{i}", ["why"] = "没选节点" });
+        }
+
+        string note = RecheckWords.Note(new JsonObject { ["started"] = started, ["skipped"] = skipped }); // 提示
+        string want = startCount > 0 ? $"正在后台做 Claude 检测（{startCount} 个账号）"
+            : skipCount > 0 ? "Claude 检测没做：跳0——没选节点" : "还没有账号，Claude 检测没做"; // 期望
+        if (note != want)
+        {
+            bad.Add($"开始 {startCount}、跳过 {skipCount} → {note}");
+        }
+    }
+
+    Check("重新检测提示：两万组随机响应，开始检测的个数如实写出，有账号在测时不说“还没有账号”", bad.Count == 0, string.Join("；", bad));
+}
+
+// Arr 只收对象元素，用在字符串数组上会悄悄数成 0（实测两处：重新检测提示、首页「去处理」找账号）。
+// 规则：Guard 发的字符串数组字段一律用 Texts 读；同一个字段名不能既用 Arr 又用 Texts。
+{
+    string[] stringArrays = ["started", "problems", "logins", "qualifiedNodes"]; // Guard 发的字符串数组字段
+    Dictionary<string, HashSet<string>> shapes = []; // 字段名 → 用到的读法
+    foreach (string file in Directory.GetFiles(Path.Combine(root, "src", "Airlite.Console"), "*.cs", SearchOption.AllDirectories))
+    {
+        foreach (Match match in Regex.Matches(File.ReadAllText(file), @"\.(Arr|Texts)\(""(\w+)""\)"))
+        {
+            (shapes.TryGetValue(match.Groups[2].Value, out HashSet<string>? set) ? set : shapes[match.Groups[2].Value] = []).Add(match.Groups[1].Value);
+        }
+    }
+
+    List<string> wrong = shapes.Where(p => p.Value.Count > 1 || (p.Value.Contains("Arr") && stringArrays.Contains(p.Key)))
+        .Select(p => p.Key).ToList(); // 读法不对的字段
+    Check("字符串数组字段不用 Arr 读（会数成 0）", wrong.Count == 0, string.Join("、", wrong));
 }
 
 Console.WriteLine($"通过 {passed}，失败 {failed}");

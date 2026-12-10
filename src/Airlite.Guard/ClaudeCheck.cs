@@ -12,6 +12,20 @@ internal static class ClaudeCheck
     public const int DefaultMinScore = 80; // 默认最低纯净度分数
     public const int TimeoutMs = 45_000; // 等浏览器交读数的上限（含页面加载）
 
+    /// <summary>检测项（顺序即显示顺序）：判定和首页“还没检测”的占位共用这一份。</summary>
+    private static readonly (string Id, string Title)[] Template =
+    [
+        ("ip", "检测站看到的 IP"), ("score", "纯净度"), ("region", "地区"), ("dns", "DNS 泄露"),
+        ("webrtc", "WebRTC 泄露"), ("claude", "claude.ai 可达"), ("timezone", "时区一致"),
+    ];
+
+    /// <summary>还没检测过时的各项占位（首页照样逐项列出）。</summary>
+    /// <returns>各项，state = pending。</returns>
+    public static JsonArray Pending() => new(Template.Select(t => (JsonNode)new JsonObject
+    {
+        ["id"] = t.Id, ["title"] = t.Title, ["state"] = "pending", ["evidence"] = "还没检测",
+    }).ToArray());
+
     /// <summary>判定。</summary>
     /// <param name="readings">浏览器抓到的读数。</param>
     /// <param name="exitIp">工作区核对过的出口 IP。</param>
@@ -23,35 +37,35 @@ internal static class ClaudeCheck
         bool anyFail = false; // 有不通过
         bool anyUnknown = false; // 有读不到
 
-        void Add(string id, string title, bool? ok, string evidence)
+        void Add(string id, bool? ok, string evidence)
         {
             anyFail |= ok == false;
             anyUnknown |= ok is null;
             items.Add(new JsonObject
             {
                 ["id"] = id,
-                ["title"] = title,
+                ["title"] = Template.First(t => t.Id == id).Title,
                 ["state"] = ok switch { true => "ok", false => "fail", null => "unknown" },
                 ["evidence"] = evidence,
             });
         }
 
         string? ip = Text(readings, "ip"); // 检测站看到的 IP
-        Add("ip", "检测站看到的 IP", ip is null ? null : ip == exitIp, ip is null ? "页面没给出 IP" : ip == exitIp ? ip : $"{ip}，和出口 {exitIp} 不一致");
+        Add("ip", ip is null ? null : ip == exitIp, ip is null ? "页面没给出 IP" : ip == exitIp ? ip : $"{ip}，和出口 {exitIp} 不一致");
 
         int? score = readings["score"] is JsonValue value && value.TryGetValue(out int number) ? number : null; // 分数
-        Add("score", "纯净度", score is null ? null : score >= minScore, score is null ? "页面没给出分数" : $"{score} 分（要求 ≥ {minScore}）");
+        Add("score", score is null ? null : score >= minScore, score is null ? "页面没给出分数" : $"{score} 分（要求 ≥ {minScore}）");
 
-        Add("region", "地区", Flag(readings, "region", "ok", "restricted"), Text(readings, "region") switch
+        Add("region", Flag(readings, "region", "ok", "restricted"), Text(readings, "region") switch
         {
             "ok" => "Claude 支持的地区",
             "restricted" => "Claude 不支持的地区",
             _ => "页面没给出地区结论",
         });
-        Add("dns", "DNS 泄露", Flag(readings, "dns", "safe", "leak"), Describe(readings, "dns", "未检测到泄露", "可能泄露"));
-        Add("webrtc", "WebRTC 泄露", Flag(readings, "webrtc", "safe", "leak"), Describe(readings, "webrtc", "未检测到泄露", "可能泄露"));
-        Add("claude", "claude.ai 可达", Flag(readings, "claude", "ok", "blocked"), Describe(readings, "claude", "能访问", "不可访问"));
-        Add("timezone", "时区一致", Flag(readings, "timezone", "ok", "bad"), Describe(readings, "timezone", "浏览器时区和 IP 所在地一致", "时区不一致"));
+        Add("dns", Flag(readings, "dns", "safe", "leak"), Describe(readings, "dns", "未检测到泄露", "可能泄露"));
+        Add("webrtc", Flag(readings, "webrtc", "safe", "leak"), Describe(readings, "webrtc", "未检测到泄露", "可能泄露"));
+        Add("claude", Flag(readings, "claude", "ok", "blocked"), Describe(readings, "claude", "能访问", "不可访问"));
+        Add("timezone", Flag(readings, "timezone", "ok", "bad"), Describe(readings, "timezone", "浏览器时区和 IP 所在地一致", "时区不一致"));
 
         bool? passed = anyFail ? false : anyUnknown ? null : true; // 结论
         return (passed, items);

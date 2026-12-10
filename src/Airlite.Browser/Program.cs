@@ -6,7 +6,7 @@ namespace Airlite.Browser;
 internal static class Program
 {
     /// <summary>程序入口。</summary>
-    /// <param name="args">命令行：--workspace &lt;id&gt; --pipe &lt;管道名&gt; [--parent &lt;控制台容器窗口句柄&gt;] [--theme dark|light]；或 --import &lt;id&gt; --pipe &lt;管道名&gt;。</param>
+    /// <param name="args">命令行：--workspace &lt;id&gt; --pipe &lt;管道名&gt; [--parent &lt;控制台容器窗口句柄&gt; | --hidden] [--theme dark|light]；或 --import &lt;id&gt; --pipe &lt;管道名&gt;。</param>
     /// <returns>0 正常；2 参数或会话错误。</returns>
     [STAThread]
     private static int Main(string[] args)
@@ -23,6 +23,7 @@ internal static class Program
         }
 
         long parent = long.TryParse(Option(args, "--parent"), out long handle) ? handle : 0; // 嵌入的容器窗口
+        bool hidden = args.Contains("--hidden"); // 只做 Claude 检测：后台无窗口、不弹框
         if (string.IsNullOrEmpty(workspace))
         {
             MessageBox.Show("缺少 --workspace 参数。", "AirLite", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -37,11 +38,20 @@ internal static class Program
             JsonObject response = guard.Call(new JsonObject { ["cmd"] = "browser.session", ["workspace"] = workspace }); // 响应
             if (response["ok"]?.GetValue<bool>() != true)
             {
+                if (hidden)
+                {
+                    return 2;
+                }
+
                 MessageBox.Show(response["error"]?.GetValue<string>() ?? "Guard 拒绝了会话请求。", "AirLite", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 2;
             }
 
             session = SessionInfo.Parse(response["data"]!.AsObject());
+        }
+        catch (Exception) when (hidden)
+        {
+            return 2; // 后台检测：不弹框，Guard 到点按无法判定记下
         }
         catch (Exception error)
         {
@@ -57,7 +67,7 @@ internal static class Program
         }
 
         Chrome.Use(Option(args, "--theme") == "dark"); // 开窗前定主题，第一帧就是对的颜色；运行中切换走 browser.state 的 theme
-        Application.Run(new BrowserForm(session, guard, workspace, parent));
+        Application.Run(new BrowserForm(session, guard, workspace, parent, hidden));
         return 0;
     }
 

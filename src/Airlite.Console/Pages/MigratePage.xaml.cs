@@ -160,8 +160,8 @@ public partial class MigratePage : UserControl, IPage
             {
                 line.Children.Add(new Border
                 {
-                    CornerRadius = new CornerRadius(8), Padding = new Thickness(6, 0, 6, 0), Margin = new Thickness(6, 0, 0, 0),
-                    Child = new TextBlock { Text = flag, FontSize = 11 }.Paint(TextBlock.ForegroundProperty, Tone.Warn.Ink),
+                    CornerRadius = new CornerRadius(8), Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(8, 0, 0, 0),
+                    Child = new TextBlock { Text = flag, FontSize = 12 }.Paint(TextBlock.ForegroundProperty, Tone.Warn.Ink),
                 }.Paint(Border.BackgroundProperty, Tone.Warn.Soft));
             }
 
@@ -205,7 +205,7 @@ public partial class MigratePage : UserControl, IPage
         DockPanel head = new(); // 标题行
         Border pill = new Border
         {
-            CornerRadius = new CornerRadius(10), MinWidth = 24, Padding = new Thickness(7, 1, 7, 1),
+            CornerRadius = new CornerRadius(10), MinWidth = 24, Padding = new Thickness(8, 1, 8, 1),
             Child = new TextBlock
             {
                 Text = badge, FontSize = 12, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center,
@@ -221,7 +221,7 @@ public partial class MigratePage : UserControl, IPage
         body.Children.Add(Ui.Text(summary, 12, Tone.Muted));
         Border card = new Border
         {
-            Width = width, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 10, 12, 10),
+            Width = width, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 8, 12, 8),
             Margin = new Thickness(0, 0, 8, 8), VerticalAlignment = VerticalAlignment.Top, Child = body, ToolTip = tip,
         }.Paint(Border.BackgroundProperty, "SoftBrush").Paint(Border.BorderBrushProperty, "LineBrush"); // 卡片
         Ui.Ids(card, id, $"{title} {badge} {summary}");
@@ -632,7 +632,7 @@ public partial class MigratePage : UserControl, IPage
     private static void Add(Panel panel, string text, string id, Tone? color = null, bool bold = false)
     {
         TextBlock block = Ui.Text(text, 13, color, bold); // 文字
-        block.Margin = new Thickness(0, 3, 0, 0);
+        block.Margin = new Thickness(0, 4, 0, 0);
         Ui.Ids(block, id, text);
         // 结果区在三张卡下面，常在可视范围外：新行排好版后把整块结果区滚进视野，否则点完“写入”“切换”像没反应
         block.Loaded += ScrollPanelIntoView;

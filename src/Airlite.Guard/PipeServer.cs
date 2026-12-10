@@ -241,6 +241,8 @@ internal sealed class PipeServer : IDisposable
                 return Ok(new JsonObject { ["message"] = acked });
             case "check.run":
                 return Ok(core.RunChecks());
+            case "claude.recheck":
+                return Ok(core.ClaudeRecheck());
             case "log.tail":
                 return Ok(new JsonObject { ["items"] = Lines(Log.Tail(Limit(request, 200))) });
             case "settings.get":
@@ -251,12 +253,14 @@ internal sealed class PipeServer : IDisposable
                 core.SyncRelayLines("改了设置");
                 return Ok(saved);
             case "relay.status":
-                return Ok(core.Relay.Status());
+                JsonObject relayStatus = core.Relay.Status(); // 反代状态
+                relayStatus["ready"] = core.Readiness(); // 就绪裁决（首页五步、账号卡片的问题清单都看它）
+                return Ok(relayStatus);
             case "relay.set":
                 bool relayOn = request["enabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 enabled"); // 要开还是关
                 if (relayOn)
                 {
-                    core.RequireEnvironment(); // 环境检测没过不许开反代（关总是允许）
+                    core.RequireRelayReady(); // 环境检测没过、或就绪五步没全过，不许开反代（关总是允许）
                 }
 
                 JsonObject relayState = core.Relay.SetEnabled(relayOn); // 反代状态

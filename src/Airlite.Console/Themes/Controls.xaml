@@ -51,6 +51,28 @@
         </Setter>
     </Style>
     <Style TargetType="{x:Type Button}" BasedOn="{StaticResource PlainButton}" />
+    <!-- 整张可点的卡片：外观全由里面的卡片 Border 画，这里只给「按钮」身份（键盘 Enter/空格、读屏、UIA Invoke）和焦点环 -->
+    <Style x:Key="CardButton" TargetType="{x:Type Button}">
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Button}">
+                    <Grid>
+                        <ContentPresenter />
+                        <Border x:Name="focus" BorderBrush="{DynamicResource AccentBrush}" BorderThickness="2" Margin="-3"
+                                CornerRadius="16" Visibility="Collapsed" IsHitTestVisible="False" />
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="focus" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
     <Style x:Key="PrimaryButton" TargetType="{x:Type Button}" BasedOn="{StaticResource PlainButton}">
         <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
@@ -572,8 +594,8 @@
         <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
         <Setter Property="BorderThickness" Value="1" />
         <Setter Property="CornerRadius" Value="{DynamicResource RadiusLg}" />
-        <Setter Property="Padding" Value="18" />
-        <Setter Property="Margin" Value="0,0,14,14" />
+        <Setter Property="Padding" Value="24" />
+        <Setter Property="Margin" Value="0,0,0,16" />
     </Style>
     <!-- 提示条：强调浅底（原来的蓝色提示框） -->
     <Style x:Key="NoteBar" TargetType="{x:Type Border}">
@@ -683,7 +705,8 @@
         </Setter>
     </Style>
 
-    <!-- 开关样式的勾选框：没文字，轨道 + 圆钮；勾上时轨道变主色、圆钮滑到右边（说明文字放在同一行左边） -->
+    <!-- 开关样式的勾选框：没文字，轨道 + 圆钮；勾上时主色轨道淡入、圆钮滑到右边（说明文字放在同一行左边）。
+         滑动和淡入由 Interact 的类处理器播（Motion.Base）；下面的触发器只是处理器接手前的静态兜底，终值一致。 -->
     <Style x:Key="SwitchCheck" TargetType="{x:Type CheckBox}">
         <Setter Property="Width" Value="40" />
         <Setter Property="Height" Value="22" />
@@ -693,17 +716,23 @@
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type CheckBox}">
                     <Grid Background="Transparent">
-                        <Border x:Name="track" CornerRadius="11" Background="{DynamicResource LineStrongBrush}" BorderThickness="1" BorderBrush="Transparent" />
+                        <Border x:Name="track" CornerRadius="11" Background="{DynamicResource LineStrongBrush}" />
+                        <Border x:Name="trackOn" CornerRadius="11" Background="{DynamicResource AccentBrush}" Opacity="0" />
+                        <Border x:Name="ring" CornerRadius="11" BorderThickness="1" BorderBrush="Transparent" />
                         <Ellipse x:Name="knob" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Fill="{DynamicResource SurfaceBrush}" />
                     </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="track" Property="Background" Value="{DynamicResource AccentBrush}" />
-                            <Setter TargetName="knob" Property="HorizontalAlignment" Value="Right" />
+                            <Setter TargetName="trackOn" Property="Opacity" Value="1" />
+                            <Setter TargetName="knob" Property="RenderTransform">
+                                <Setter.Value>
+                                    <TranslateTransform X="18" />
+                                </Setter.Value>
+                            </Setter>
                             <Setter TargetName="knob" Property="Fill" Value="{DynamicResource OnAccentBrush}" />
                         </Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="track" Property="BorderBrush" Value="{DynamicResource AccentInkBrush}" />
+                            <Setter TargetName="ring" Property="BorderBrush" Value="{DynamicResource AccentInkBrush}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45" />
@@ -803,7 +832,7 @@
         <Setter Property="ItemContainerStyle">
             <Setter.Value>
                 <Style TargetType="{x:Type ListBoxItem}">
-                    <Setter Property="Margin" Value="0,0,10,10" />
+                    <Setter Property="Margin" Value="0,0,8,8" />
                     <Setter Property="Padding" Value="12,10" />
                     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
                     <Setter Property="Cursor" Value="Hand" />

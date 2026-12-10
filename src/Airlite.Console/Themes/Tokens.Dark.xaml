@@ -71,6 +71,10 @@
     <!-- 危险按钮描边 -->
     <Color x:Key="BadLineColor">#59F04461</Color>
     <SolidColorBrush x:Key="BadLineBrush" Color="{StaticResource BadLineColor}" />
+    <!-- 用量条渐变（浅 → 深，条越长越“满”） -->
+    <LinearGradientBrush x:Key="BarAccentBrush" StartPoint="0,0.5" EndPoint="1,0.5"><GradientStop Offset="0" Color="#8DB4FF" /><GradientStop Offset="1" Color="#4D8BFF" /></LinearGradientBrush>
+    <LinearGradientBrush x:Key="BarWarnBrush" StartPoint="0,0.5" EndPoint="1,0.5"><GradientStop Offset="0" Color="#FFD27A" /><GradientStop Offset="1" Color="#F5A524" /></LinearGradientBrush>
+    <LinearGradientBrush x:Key="BarBadBrush" StartPoint="0,0.5" EndPoint="1,0.5"><GradientStop Offset="0" Color="#FF8FA1" /><GradientStop Offset="1" Color="#F04461" /></LinearGradientBrush>
     <!-- 遮罩 -->
     <Color x:Key="ScrimColor">#9E05080E</Color>
     <SolidColorBrush x:Key="ScrimBrush" Color="{StaticResource ScrimColor}" />

@@ -3,14 +3,37 @@ using System.IO;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 
 namespace AirLite.Gui.Pages;
 
-/// <summary>设置页：默认值、通知、定时刷新额度、备份与恢复、保管库列表（查看/删除/修改）和添加密钥表单。</summary>
+/// <summary>
+/// 左边分组、右边一组一张卡的设置式页面，两种用法：
+/// 「反代」页（relay = true）：连接（地址、key、SDK 接法；没 key 时空状态）、额度、定时刷新、备份、密钥；
+/// 「设置」页（relay = false）：常规（含从 AirLock 导入）、通知、外观、关于与更新。
+/// </summary>
 public partial class SettingsPage : UserControl, IPage
 {
     /// <summary>最少口令长度（与 Guard 一致）。</summary>
     private const int MinPassphrase = 10; // 口令最短长度
+
+    /// <summary>是不是「反代」页。</summary>
+    private readonly bool relayMode; // 反代页
+
+    /// <summary>relay.clientConfig（hasKey、baseUrl、keyName、keyMasked）；还没拉为 null。</summary>
+    private JsonObject? client; // 客户端配置
+
+    /// <summary>正在拉客户端配置（防重复）。</summary>
+    private bool loadingClient; // 拉取中
+
+    /// <summary>「测一下」的结果文字和颜色。</summary>
+    private (string Text, Tone Tone) probe = ("", Tone.Muted); // 测试结果
+
+    /// <summary>上次画「连接」用的数据摘要（没变就不重画，免得每秒重建）。</summary>
+    private string connectKey = "\u0000"; // 连接摘要
+
+    /// <summary>上次画「额度」用的数据摘要。</summary>
+    private string quotaKey = "\u0000"; // 额度摘要
 
     /// <summary>Guard 里自动备份当前是不是开着。</summary>
     private bool autoBackupOn; // 自动备份现状
@@ -25,9 +48,28 @@ public partial class SettingsPage : UserControl, IPage
     private readonly TwiceGate putGate; // 覆盖确认
 
     /// <summary>创建页面。</summary>
-    public SettingsPage()
+    /// <param name="relay">true = 「反代」页，false = 「设置」页。</param>
+    public SettingsPage(bool relay)
     {
         InitializeComponent();
+        relayMode = relay;
+        foreach (RadioButton nav in new[] { NavConnect, NavQuota, NavSchedule, NavBackup, NavVault })
+        {
+            nav.Visibility = relay ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        foreach (RadioButton nav in new[] { NavGeneral, NavNotify, NavLook, NavAbout })
+        {
+            nav.Visibility = relay ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        // 反代页和设置页是同一个类的两个实例：分组名不同，否则同名单选组跨实例互相取消选中，进页时左边一项都不亮
+        foreach (RadioButton nav in new[] { NavConnect, NavQuota, NavSchedule, NavBackup, NavVault, NavGeneral, NavNotify, NavLook, NavAbout })
+        {
+            nav.GroupName = relay ? "relayNav" : "setNav";
+        }
+
+        (relay ? NavConnect : NavGeneral).IsChecked = true;
         putGate = new TwiceGate(text => TxtVaultPut.Text = text ?? "保存密钥");
         TxtVaultName.TextChanged += (_, _) => putGate.Reset();
         ShowPrefs();
@@ -186,13 +228,14 @@ public partial class SettingsPage : UserControl, IPage
     /// <param name="e">事件。</param>
     private void OnGroup(object sender, RoutedEventArgs e)
     {
-        if (GroupGeneral is null)
+        if (GroupAbout is null)
         {
             return; // 还在 InitializeComponent 里，右边面板没建好
         }
 
         (RadioButton nav, FrameworkElement group)[] pairs =
         [
+            (NavConnect, GroupConnect), (NavQuota, GroupQuota),
             (NavGeneral, GroupGeneral), (NavNotify, GroupNotify), (NavSchedule, GroupSchedule),
             (NavBackup, GroupBackup), (NavVault, GroupVault), (NavLook, GroupLook), (NavAbout, GroupAbout),
         ]; // 导航和面板对应
@@ -202,7 +245,10 @@ public partial class SettingsPage : UserControl, IPage
             group.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             if (show)
             {
+                TranslateTransform slide = new(); // 进场位移
+                group.RenderTransform = slide;
                 Motion.To(group, OpacityProperty, 1, Motion.Base, Motion.Out, 0);
+                Motion.To(slide, TranslateTransform.XProperty, 0, Motion.Base, Motion.Out, 12);
             }
         }
     }
@@ -218,13 +264,268 @@ public partial class SettingsPage : UserControl, IPage
         }
     }
 
-    /// <summary>页面显示时读设置和保管库。</summary>
-    public void OnShown() => _ = LoadAsync();
+    /// <summary>页面显示时读设置（反代页再读客户端配置、额度、备份和保管库）。</summary>
+    public void OnShown()
+    {
+        connectKey = quotaKey = "\u0000";
+        _ = LoadAsync();
+        if (relayMode)
+        {
+            _ = LoadClientAsync();
+            _ = RefreshQuotaAsync();
+        }
+    }
 
-    /// <summary>本页不依赖每秒快照。</summary>
+    /// <summary>快照变了：反代页按需重画「连接」和「额度」（数据没变不重画）。</summary>
     /// <param name="snapshot">快照。</param>
     void IPage.OnSnapshot(Snapshot snapshot)
     {
+        if (!relayMode)
+        {
+            return;
+        }
+
+        if (client is not null && !client.B("hasKey") && snapshot.Relay.B("enabled"))
+        {
+            _ = LoadClientAsync(); // 总开关刚打开：Guard 这时才生成 key
+        }
+
+        RenderConnect(snapshot);
+        RenderQuota(snapshot);
+    }
+
+    /// <summary>拉 relay.clientConfig（key 只给打码的）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task LoadClientAsync()
+    {
+        if (loadingClient)
+        {
+            return;
+        }
+
+        loadingClient = true;
+        try
+        {
+            if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "relay.clientConfig" }) is JsonObject data)
+            {
+                client = data;
+                if (MainWindow.Current.Latest is Snapshot snapshot)
+                {
+                    RenderConnect(snapshot);
+                }
+            }
+        }
+        finally
+        {
+            loadingClient = false;
+        }
+    }
+
+    /// <summary>画「连接」：没 key 时空状态；有 key 时状态、地址、key、复制、测一下，再一张 SDK 接法卡。</summary>
+    /// <param name="snapshot">快照。</param>
+    private void RenderConnect(Snapshot snapshot)
+    {
+        JsonObject? relay = snapshot.Relay; // 反代状态
+        bool hasKey = client.B("hasKey"); // 有 key
+        string key = $"{client is null}|{hasKey}|{client.S("baseUrl")}|{client.S("keyMasked")}|{relay.B("enabled")}|{relay.B("running")}|{relay.I("port")}|{relay.S("error")}|{probe.Text}"; // 摘要
+        if (key == connectKey)
+        {
+            return;
+        }
+
+        connectKey = key;
+        SecretView.MaskAll();
+        GroupConnect.Children.Clear();
+        if (client is null)
+        {
+            return;
+        }
+
+        if (!hasKey)
+        {
+            GroupConnect.Children.Add(EmptyConnect());
+            return;
+        }
+
+        string baseUrl = client.S("baseUrl"); // 地址
+        bool running = relay.B("running"); // 在跑
+        StackPanel body = new(); // 连接卡内容
+        string summary = MainWindow.RelaySummary(relay); // 状态
+        Border pill = Kit.Pill(summary.Replace("反代 ", "", StringComparison.Ordinal), running ? Tone.Ok : relay.B("enabled") ? Tone.Warn : Tone.Idle); // 状态胶囊
+        Ui.Ids(pill, "pillRelayState", summary);
+        body.Children.Add(Blocks.Head("连接", "本机程序用下面的地址和 key 连反代。总开关在首页。", pill));
+        if (relay.S("error").Length > 0)
+        {
+            TextBlock error = Ui.Text("出错：" + relay.S("error"), 13, Tone.Bad); // 错误
+            error.TextWrapping = TextWrapping.Wrap;
+            error.Margin = new Thickness(0, 0, 0, 16);
+            body.Children.Add(error);
+        }
+
+        TextBlock address = Blocks.Mono(baseUrl); // 地址
+        Ui.Ids(address, "txtRelayUrl", "反代地址");
+        body.Children.Add(Blocks.Field("地址", address));
+        body.Children.Add(Blocks.Field("Key", new SecretView(client.S("keyName"), client.S("keyMasked"))));
+        WrapPanel tools = new() { Margin = new Thickness(0, 8, 0, 0) }; // 操作
+        Button copy = Kit.Button("\ue8c8", "复制客户端配置", "btnCopyConfig", async (_, _) => await CopyConfigAsync(), "PrimaryButton"); // 复制
+        copy.ToolTip = "复制 ANTHROPIC_BASE_URL 和 ANTHROPIC_AUTH_TOKEN 两行；剪贴板 30 秒后自动清空";
+        copy.Margin = new Thickness(0, 0, 8, 0);
+        tools.Children.Add(copy);
+        Button test = Kit.Button("\ue9d9", "测一下", "btnProbe", async (_, _) => await ProbeAsync()); // 测试
+        test.IsEnabled = running;
+        test.ToolTip = running ? "发一个最小请求，看反代通不通" : "反代运行后才能测";
+        test.Margin = new Thickness(0, 0, 12, 0);
+        tools.Children.Add(test);
+        TextBlock result = Ui.Text(probe.Text, 12, probe.Tone); // 测试结果
+        result.VerticalAlignment = VerticalAlignment.Center;
+        Ui.Ids(result, "txtProbe", probe.Text);
+        tools.Children.Add(result);
+        body.Children.Add(tools);
+        Border card = Blocks.Card(body, "cardConnect", "连接"); // 连接卡
+        card.Margin = new Thickness(0, 0, 0, 16);
+        GroupConnect.Children.Add(card);
+        GroupConnect.Children.Add(SdkCard(baseUrl));
+    }
+
+    /// <summary>没有连接信息时的空状态（新装、还没开过反代）。</summary>
+    /// <returns>卡片。</returns>
+    private static Border EmptyConnect()
+    {
+        StackPanel body = new() { HorizontalAlignment = HorizontalAlignment.Center }; // 内容
+        (Viewbox icon, _) = Blocks.Icon("IcPlug", 40, "FaintBrush"); // 图标
+        body.Children.Add(icon);
+        TextBlock title = Ui.Text("还没有连接信息", 16, Tone.Ink_, true); // 标题
+        title.HorizontalAlignment = HorizontalAlignment.Center;
+        title.Margin = new Thickness(0, 12, 0, 4);
+        body.Children.Add(title);
+        TextBlock hint = Ui.Text("首页环境检测通过后打开反代总开关，这里会自动生成连接 key 和地址。", 13, Tone.Muted); // 说明
+        hint.HorizontalAlignment = HorizontalAlignment.Center;
+        hint.TextAlignment = TextAlignment.Center;
+        hint.TextWrapping = TextWrapping.Wrap;
+        body.Children.Add(hint);
+        Button home = Kit.Button("\ue80f", "去首页", "btnGoHome", (_, _) => MainWindow.Current.Navigate("env"), "GhostButton"); // 去首页
+        home.HorizontalAlignment = HorizontalAlignment.Center;
+        home.Margin = new Thickness(0, 16, 0, 0);
+        body.Children.Add(home);
+        Border card = Blocks.Card(body, "cardNoConnect", "还没有连接信息"); // 卡片
+        card.Padding = new Thickness(24, 40, 24, 40);
+        return card;
+    }
+
+    /// <summary>SDK 接法：环境变量、Python、Node 三种写法；key 只写占位，不出明文。</summary>
+    /// <param name="baseUrl">反代地址。</param>
+    /// <returns>卡片。</returns>
+    private static Border SdkCard(string baseUrl)
+    {
+        StackPanel body = new(); // 内容
+        body.Children.Add(Blocks.Head("接到 SDK 和工具", "把 <key> 换成上面的 key（点「复制客户端配置」最省事）。"));
+        (string Label, string Code)[] samples =
+        [
+            ("Claude Code / 环境变量", $"ANTHROPIC_BASE_URL={baseUrl}\nANTHROPIC_AUTH_TOKEN=<key>"),
+            ("Python", $"client = anthropic.Anthropic(base_url=\"{baseUrl}\", api_key=\"<key>\")"),
+            ("Node", $"const client = new Anthropic({{ baseURL: \"{baseUrl}\", apiKey: \"<key>\" }});"),
+        ]; // 写法
+        foreach ((string label, string code) in samples)
+        {
+            TextBlock name = Ui.Text(label, 12, Tone.Muted, true); // 标签
+            name.Margin = new Thickness(0, 0, 0, 4);
+            body.Children.Add(name);
+            TextBlock text = Blocks.Mono(code); // 代码
+            text.TextWrapping = TextWrapping.Wrap;
+            Border box = new() { Child = text, CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(0, 0, 0, 12) }; // 代码框
+            Ui.Ids(box, "sdk_" + label.Split(' ')[0], label);
+            body.Children.Add(box.Paint(Border.BackgroundProperty, "SoftBrush"));
+        }
+
+        return Blocks.Card(body, "cardSdk", "接到 SDK 和工具");
+    }
+
+    /// <summary>复制客户端配置：取明文 key，拼成环境变量放进剪贴板（30 秒后自动清）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task CopyConfigAsync()
+    {
+        if (client is null || await SecretView.FetchAsync(client.S("keyName")) is not string secret)
+        {
+            return;
+        }
+
+        string text = $"ANTHROPIC_BASE_URL={client.S("baseUrl")}{Environment.NewLine}ANTHROPIC_AUTH_TOKEN={secret}"; // 配置
+        MainWindow.Current.Info(await SecretClipboard.CopyAsync(text) ? "客户端配置已复制（剪贴板 30 秒后自动清空）" : "剪贴板被占用，没复制成功");
+    }
+
+    /// <summary>测一下：发一个最小请求。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task ProbeAsync()
+    {
+        probe = ("测试中…", Tone.Muted);
+        Repaint();
+        if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "relay.probe" }) is JsonObject result)
+        {
+            int code = result.I("status", 0); // 状态码
+            probe = code == 200 ? ($"通了 · {result.S("ms")} ms", Tone.Ok) : ($"没通 {code} · {result.S("body")}", Tone.Bad);
+        }
+        else
+        {
+            probe = ("", Tone.Muted);
+        }
+
+        Repaint();
+    }
+
+    /// <summary>用最新快照重画反代页的动态部分。</summary>
+    private void Repaint()
+    {
+        if (MainWindow.Current.Latest is Snapshot snapshot)
+        {
+            RenderConnect(snapshot);
+            RenderQuota(snapshot);
+        }
+    }
+
+    /// <summary>拉额度后重画「额度」。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task RefreshQuotaAsync()
+    {
+        if (await Quota.RefreshAsync())
+        {
+            quotaKey = "\u0000";
+            Repaint();
+        }
+    }
+
+    /// <summary>画「全部额度」：每个 Claude 账号一块（带所属账号名），点名字进账号详情。</summary>
+    /// <param name="snapshot">快照。</param>
+    private void RenderQuota(Snapshot snapshot)
+    {
+        List<JsonObject> accounts = snapshot.Relay.Arr("accounts"); // Claude 账号
+        string key = string.Join("|", accounts.Select(a => $"{a.S("workspace")}/{a.S("name")}/{a.B("disabled")}")); // 摘要
+        if (key == quotaKey)
+        {
+            return;
+        }
+
+        quotaKey = key;
+        QuotaList.Children.Clear();
+        if (accounts.Count == 0)
+        {
+            QuotaList.Children.Add(Ui.Text("还没有 Claude 账号。到账号详情里登录，或导入授权文件。", 13, Tone.Faint));
+            return;
+        }
+
+        foreach (JsonObject account in accounts)
+        {
+            string workspace = account.S("workspace"); // 所属账号
+            string owner = snapshot.Configs.FirstOrDefault(c => c.S("id") == workspace).S("name"); // 账号名
+            Button link = Kit.Button("\ue716", owner.Length > 0 ? owner : "未绑定账号", "btnQuotaOwner_" + account.S("name"),
+                (_, _) => MainWindow.Current.OpenAccount(workspace), "GhostButton"); // 所属
+            link.IsEnabled = owner.Length > 0;
+            link.HorizontalAlignment = HorizontalAlignment.Left;
+            link.Margin = new Thickness(0, 0, 0, 8);
+            QuotaList.Children.Add(link);
+            StackPanel block = Quota.Block(account, Quota.Of(workspace, account.S("name")), true); // 额度
+            block.Margin = new Thickness(0, 0, 0, 16);
+            QuotaList.Children.Add(block);
+        }
     }
 
     /// <summary>读 settings.get 和 vault.list。</summary>
@@ -510,9 +811,9 @@ public partial class SettingsPage : UserControl, IPage
             panel.Children.Add(Ui.Text(note, 12, Tone.Muted));
         }
 
-        StackPanel row = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) }; // 操作行
-        row.Children.Add(new SecretView(name, item.S("masked")));
-        row.Children.Add(Ui.Button("修改", "btnVaultEdit_" + name, (_, _) => Edit(name, kind, note)));
+        // 修改 / 删除靠右，值占剩下的宽度：每行的按钮都对齐，不随值长短错位
+        DockPanel row = new() { Margin = new Thickness(0, 8, 0, 0) }; // 操作行
+        Button edit = Ui.Button("修改", "btnVaultEdit_" + name, (_, _) => Edit(name, kind, note)); // 修改按钮
         Button? delete = null; // 删除按钮（下面的回调要改它的文字）
         TwiceGate deleteGate = new(text => delete!.Content = text ?? "删除"); // 删除确认
         delete = Ui.Button("删除", "btnVaultDelete_" + name, async (_, _) =>
@@ -522,11 +823,17 @@ public partial class SettingsPage : UserControl, IPage
                 await DeleteAsync(name);
             }
         }, "DangerButton");
+        DockPanel.SetDock(delete, Dock.Right);
+        DockPanel.SetDock(edit, Dock.Right);
         row.Children.Add(delete);
+        row.Children.Add(edit);
+        row.Children.Add(new SecretView(name, item.S("masked")) { HorizontalAlignment = HorizontalAlignment.Stretch });
         panel.Children.Add(row);
-        Border card = new() { Style = (Style)FindResource("Card"), Padding = new Thickness(12), Margin = new Thickness(0, 0, 0, 8), MaxWidth = 700, HorizontalAlignment = HorizontalAlignment.Left, Child = panel }; // 卡片
-        Ui.Ids(card, "vault_" + name, name);
-        return card;
+        // 同一张「已保存的密钥」卡片里一行一条，行间细线分隔（不再一条一张卡）
+        Border line = new() { Child = panel, Padding = new Thickness(0, 12, 0, 12), BorderThickness = new Thickness(0, 0, 0, 1) }; // 一行
+        line.Paint(Border.BorderBrushProperty, "LineBrush");
+        Ui.Ids(line, "vault_" + name, name);
+        return line;
     }
 
     /// <summary>修改已有记录：把名字带进表单；保存时是覆盖，要再点一次确认。</summary>
@@ -568,25 +875,28 @@ public partial class SettingsPage : UserControl, IPage
     /// <param name="e">事件。</param>
     private async void OnSave(object sender, RoutedEventArgs e)
     {
-        if (!int.TryParse(TxtStop5h.Text.Trim(), out int stop5h) || !int.TryParse(TxtStop7d.Text.Trim(), out int stop7d)
-            || !int.TryParse(TxtRefresh.Text.Trim(), out int hours)) // 解析出的数字
+        if (!int.TryParse(TxtRefresh.Text.Trim(), out int hours)) // 更新间隔
         {
-            MainWindow.Current.ReportError("阈值和更新间隔都要填整数。");
+            MainWindow.Current.ReportError("更新间隔要填整数。");
             return;
         }
 
-        JsonObject changes = new()
+        await SetAsync(new JsonObject { ["defaultExitPolicy"] = NodeChoices.Selected(CmbPolicy), ["subscriptionRefreshHours"] = hours }, "设置已保存。");
+    }
+
+    /// <summary>保存新账号默认停用线。</summary>
+    /// <param name="sender">按钮。</param>
+    /// <param name="e">事件。</param>
+    private async void OnSaveQuota(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(TxtStop5h.Text.Trim(), out int stop5h) || !int.TryParse(TxtStop7d.Text.Trim(), out int stop7d)
+            || stop5h is < 1 or > 100 || stop7d is < 1 or > 100) // 停用线
         {
-            ["defaultExitPolicy"] = NodeChoices.Selected(CmbPolicy),
-            ["defaultStop5h"] = stop5h,
-            ["defaultStop7d"] = stop7d,
-            ["subscriptionRefreshHours"] = hours,
-        }; // 要改的字段
-        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "settings.set", ["changes"] = changes }); // 响应
-        if (data is not null)
-        {
-            MainWindow.Current.Info("设置已保存。");
+            MainWindow.Current.ReportError("停用线要填 1 到 100 的整数。");
+            return;
         }
+
+        await SetAsync(new JsonObject { ["defaultStop5h"] = stop5h, ["defaultStop7d"] = stop7d }, "默认停用线已保存。");
     }
 
     /// <summary>添加或覆盖密钥；覆盖已有记录要再点一次确认（不可逆，旧值找不回）。</summary>

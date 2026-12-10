@@ -2,35 +2,34 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <!-- 原型 11：左边导入卡（分段切换 订阅 / 节点文本，下面是来源列表），右边节点表（延迟条） -->
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24">
-        <StackPanel MaxWidth="1120">
-            <DockPanel Margin="0,0,0,18">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24,32,32">
+        <StackPanel MaxWidth="{StaticResource PageWidth}">
+            <DockPanel Margin="0,0,0,24">
                 <Button DockPanel.Dock="Right" Style="{StaticResource PlainButton}" Margin="0" Click="OnTestAll" VerticalAlignment="Center"
                         AutomationProperties.AutomationId="btnTestAll" AutomationProperties.Name="全部连通检测">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE9D9;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                        <TextBlock Text="&#xE9D9;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                         <TextBlock Text="全部测一遍" />
                     </StackPanel>
                 </Button>
                 <StackPanel VerticalAlignment="Center">
-                    <TextBlock Text="线路" Style="{StaticResource PageTitle}" />
-                    <TextBlock x:Name="TxtSub" Style="{StaticResource Hint}" Margin="0,3,0,0" Text="订阅加密存进保管库，只显示打码值"
+                    <TextBlock x:Name="TxtSub" Style="{StaticResource Hint}" Text="粘贴 Clash 订阅链接就自动导入并测速"
                                ToolTip="订阅链接粘贴后加密存进 AirLite 保管库，输入框随即清空；之后只显示打码值，点查看才显示明文，30 秒后自动打码。" />
                 </StackPanel>
             </DockPanel>
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="360" />
-                    <ColumnDefinition Width="14" />
+                    <ColumnDefinition Width="16" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Border Style="{StaticResource Card}" Margin="0" VerticalAlignment="Top">
                     <StackPanel>
-                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                            <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="15" Foreground="{DynamicResource MutedBrush}" Margin="0,0,10,0" />
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
+                            <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="16" Foreground="{DynamicResource MutedBrush}" Margin="0,0,8,0" />
                             <TextBlock Text="导入" FontSize="{DynamicResource FsLead}" FontWeight="SemiBold" Foreground="{DynamicResource InkBrush}" />
                         </StackPanel>
-                        <Border Style="{StaticResource SegBar}" Margin="0,0,0,14">
+                        <Border Style="{StaticResource SegBar}" Margin="0,0,0,16">
                             <StackPanel Orientation="Horizontal">
                                 <RadioButton x:Name="SegUrl" Style="{StaticResource SegButton}" Content="订阅" IsChecked="True" GroupName="lineImport"
                                              Checked="OnSegment" AutomationProperties.AutomationId="segSubUrl" AutomationProperties.Name="订阅" />
@@ -38,42 +37,42 @@
                                              Checked="OnSegment" AutomationProperties.AutomationId="segNodeText" AutomationProperties.Name="节点文本" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Style="{StaticResource FieldLabel}" Text="来源名称" Margin="0,0,0,6" />
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="来源名称（可不填）" Margin="0,0,0,4" />
                         <TextBox x:Name="TxtSourceName" AutomationProperties.AutomationId="txtSourceName" AutomationProperties.Name="来源名称" />
                         <StackPanel x:Name="PanelUrl" Margin="0,12,0,0">
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="订阅链接" Margin="0,0,0,6" />
+                            <TextBlock Style="{StaticResource FieldLabel}" Text="订阅链接（粘贴即导入）" Margin="0,0,0,4" />
                             <PasswordBox x:Name="PwdUrl" AutomationProperties.AutomationId="pwdSubUrl" AutomationProperties.Name="订阅链接" />
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,14">
-                                <TextBlock Text="&#xE72E;" Style="{StaticResource Icon}" FontSize="11" Foreground="{DynamicResource FaintBrush}" Margin="0,0,6,0" />
-                                <TextBlock Style="{StaticResource Hint}" Text="加密保存，只显示开头" />
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,16">
+                                <TextBlock Text="&#xE72E;" Style="{StaticResource Icon}" FontSize="12" Foreground="{DynamicResource FaintBrush}" Margin="0,0,4,0" />
+                                <TextBlock Style="{StaticResource Hint}" Text="加密保存，只显示开头；导入后自动测全部节点" />
                             </StackPanel>
                             <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0" Click="OnImportUrl"
                                     AutomationProperties.AutomationId="btnImportUrl" AutomationProperties.Name="导入订阅链接">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="导入" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
                         <StackPanel x:Name="PanelText" Margin="0,12,0,0" Visibility="Collapsed">
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="节点文本（每行一个）" Margin="0,0,0,6" />
+                            <TextBlock Style="{StaticResource FieldLabel}" Text="节点文本（每行一个）" Margin="0,0,0,4" />
                             <TextBox x:Name="TxtNodeText" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="96" MaxHeight="180"
                                      VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
                                      FontFamily="{DynamicResource FontMono}" FontSize="12"
                                      AutomationProperties.AutomationId="txtNodeText" AutomationProperties.Name="节点文本" />
-                            <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,14,0,0" Click="OnImportText"
+                            <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0,16,0,0" Click="OnImportText"
                                     AutomationProperties.AutomationId="btnImportText" AutomationProperties.Name="导入节点文本">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,7,0" />
+                                    <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
                                     <TextBlock Text="导入" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
-                        <TextBlock Style="{StaticResource Hint}" Text="来源" Margin="0,22,0,8" />
+                        <TextBlock Style="{StaticResource Hint}" Text="来源" Margin="0,24,0,8" />
                         <StackPanel x:Name="SourceList" />
                     </StackPanel>
                 </Border>
-                <Border Grid.Column="2" Style="{StaticResource Card}" Margin="0" Padding="8,6" VerticalAlignment="Top">
+                <Border Grid.Column="2" Style="{StaticResource Card}" Margin="0" Padding="8" VerticalAlignment="Top">
                     <Grid>
                         <DataGrid x:Name="NodeGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
                                   HeadersVisibility="Column" GridLinesVisibility="None" Background="Transparent" BorderThickness="0"
@@ -91,14 +90,29 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="合格" Width="72">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock x:Name="mark" Text="{Binding QualifiedText}" FontSize="12" VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource FaintBrush}" ToolTip="合格 = 有账号在这个节点上过了 Claude 检测"
+                                                       AutomationProperties.Name="{Binding QualifiedText}" />
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding Qualified}" Value="True">
+                                                    <Setter TargetName="mark" Property="Foreground" Value="{DynamicResource OkBrush}" />
+                                                    <Setter TargetName="mark" Property="FontWeight" Value="SemiBold" />
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
                                 <DataGridTemplateColumn Header="延迟" Width="2*">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="{Binding Result}"
                                                         AutomationProperties.Name="{Binding Result}">
-                                                <Grid Width="90" Height="5" Margin="0,0,10,0" VerticalAlignment="Center">
-                                                    <Border Background="{DynamicResource SoftBrush}" CornerRadius="3" />
-                                                    <Border x:Name="bar" Width="{Binding BarWidth}" HorizontalAlignment="Left" CornerRadius="3"
+                                                <Grid Width="90" Height="4" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                    <Border Background="{DynamicResource SoftBrush}" CornerRadius="2" />
+                                                    <Border x:Name="bar" Width="{Binding BarWidth}" HorizontalAlignment="Left" CornerRadius="2"
                                                             Background="{DynamicResource OkBrush}" />
                                                 </Grid>
                                                 <TextBlock x:Name="ms" Text="{Binding Result}" FontFamily="{DynamicResource FontMono}" FontSize="12"
@@ -121,8 +135,8 @@
                                 </DataGridTemplateColumn>
                             </DataGrid.Columns>
                         </DataGrid>
-                        <TextBlock x:Name="TxtNoNodes" Style="{StaticResource Hint}" Margin="10,46,10,16" Visibility="Collapsed"
-                                   Text="还没有节点，先在左边导入" />
+                        <TextBlock x:Name="TxtNoNodes" Style="{StaticResource Hint}" Margin="8,48,8,16" Visibility="Collapsed"
+                                   Text="还没有节点：在左边粘贴订阅链接" />
                     </Grid>
                 </Border>
             </Grid>

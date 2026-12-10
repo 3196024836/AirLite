@@ -14,8 +14,9 @@ namespace AirLite.Gui;
 /// （只有已安装的 AirLite.exe 能要到），在只读文本框里显示 30 秒后自动打码。
 /// 打码状态下控件里根本没有明文（文本框被整个移除并清空），界面自动化也读不到。
 /// 窗口失去焦点、最小化、切换页面时调用 <see cref="MaskAll"/> 立即打码。
+/// 布局是一行三格（值 | 查看 | 复制）：位置窄时值这一格省略号截断，按钮始终完整可见。
 /// </summary>
-internal sealed class SecretView : StackPanel
+internal sealed class SecretView : Grid
 {
     /// <summary>明文显示时长。</summary>
     private static readonly TimeSpan ShowTime = TimeSpan.FromSeconds(30); // 明文显示时长
@@ -49,19 +50,26 @@ internal sealed class SecretView : StackPanel
     {
         this.vaultName = vaultName;
         suffix = vaultName.Replace(':', '_').Replace(' ', '_');
-        Orientation = Orientation.Horizontal;
+        HorizontalAlignment = HorizontalAlignment.Left; // 宽度跟内容走，只在放不下时截断值
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         maskedText = new TextBlock
         {
             Text = masked.Length == 0 ? "（空）" : masked, VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 12, 0), FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
         };
         Ui.Ids(maskedText, "txtMasked_" + suffix);
         revealButton = Ui.Button("查看", "btnReveal_" + suffix, async (_, _) => await ToggleAsync());
         Children.Add(maskedText);
+        SetColumn(revealButton, 1);
         Children.Add(revealButton);
         if (allowCopy)
         {
-            Children.Add(Ui.Button("复制", "btnCopy_" + suffix, async (_, _) => await CopyAsync()));
+            Button copy = Ui.Button("复制", "btnCopy_" + suffix, async (_, _) => await CopyAsync()); // 复制按钮
+            SetColumn(copy, 2);
+            Children.Add(copy);
         }
 
         hideTimer = new DispatcherTimer { Interval = ShowTime };
@@ -114,12 +122,12 @@ internal sealed class SecretView : StackPanel
 
         plainBox = new TextBox
         {
-            Text = value, IsReadOnly = true, MinWidth = 420, MaxWidth = 560, Margin = new Thickness(0, 0, 12, 0),
+            Text = value, IsReadOnly = true, MinWidth = 160, MaxWidth = 560, Margin = new Thickness(0, 0, 12, 0),
             FontFamily = new System.Windows.Media.FontFamily("Consolas"),
         };
         Ui.Ids(plainBox, "txtSecret_" + suffix);
         maskedText.Visibility = Visibility.Collapsed;
-        Children.Insert(0, plainBox);
+        Children.Add(plainBox); // 第 0 格，和打码文字同位置
         revealButton.Content = "隐藏";
         hideTimer.Stop();
         hideTimer.Start();

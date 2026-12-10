@@ -1,0 +1,648 @@
+﻿using System.IO;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace AirLite.Gui.Pages;
+
+/// <summary>
+/// 账号详情（从账号卡点进来）：头部（名字、节点、浏览器状态、要处理的事）→ 开始使用两步（① 登录 Claude、② 开反代）+ 打开浏览器
+/// → 额度（每个 Claude 账号的 5 小时 / 7 天、移除、导入、停用线）→ 设置（节点、续费日、放弃账号）。
+/// 反代的 key、地址、SDK 接法不在这里，统一放「反代」页。
+/// </summary>
+internal sealed class AccountPage : UserControl, IPage
+{
+    /// <summary>页面内容。</summary>
+    private readonly StackPanel page = new(); // 页面
+
+    /// <summary>额度刷新定时器（页面可见时 60 秒一次）。</summary>
+    private readonly DispatcherTimer usageTimer = new() { Interval = TimeSpan.FromSeconds(60) }; // 额度定时
+
+    /// <summary>放弃账号的二次确认。</summary>
+    private readonly TwiceGate discardGate; // 放弃确认
+
+    /// <summary>放弃按钮（二次确认时改文字）。</summary>
+    private Button? discardButton; // 放弃按钮
+
+    /// <summary>用户正在输入时到来的快照，等焦点离开再画（不打断输入）。</summary>
+    private Snapshot? pending; // 待画快照
+
+    /// <summary>节点列表（进页时拉一次）。</summary>
+    private List<JsonObject>? nodes; // 节点
+
+    /// <summary>正在走登录流程（按钮置灰，防重复点）。</summary>
+    private bool loggingIn; // 登录中
+
+    /// <summary>上次画的账号（换账号时整页错峰进场）。</summary>
+    private string shownId = ""; // 上次的账号
+
+    /// <summary>建页面。</summary>
+    public AccountPage()
+    {
+        discardGate = new TwiceGate(text =>
+        {
+            if (discardButton is not null)
+            {
+                discardButton.Content = Kit.Label("\ue74d", text ?? "放弃这个账号");
+            }
+        });
+        Content = Blocks.Page(page);
+        usageTimer.Tick += async (_, _) => await RefreshUsageAsync();
+        Loaded += (_, _) => usageTimer.Start();
+        Unloaded += (_, _) => usageTimer.Stop();
+        LostKeyboardFocus += (_, _) => FlushPending();
+    }
+
+    /// <summary>切到本页：画一次、卡片错峰进场，再拉节点和额度。</summary>
+    public async void OnShown()
+    {
+        shownId = "";
+        if (MainWindow.Current.Latest is Snapshot snapshot)
+        {
+            Render(snapshot);
+        }
+
+        nodes ??= await NodeChoices.LoadAsync();
+        await RefreshUsageAsync();
+    }
+
+    /// <summary>快照变了（正在输入时先挂起）。</summary>
+    /// <param name="snapshot">最新快照。</param>
+    public void OnSnapshot(Snapshot snapshot)
+    {
+        if (IsKeyboardFocusWithin && Keyboard.FocusedElement is TextBox or ComboBox)
+        {
+            pending = snapshot;
+            return;
+        }
+
+        Render(snapshot);
+    }
+
+    /// <summary>焦点离开后补画挂起的快照。</summary>
+    private void FlushPending()
+    {
+        if (pending is not null && !IsKeyboardFocusWithin)
+        {
+            Snapshot snapshot = pending; // 待画
+            pending = null;
+            Render(snapshot);
+        }
+    }
+
+    /// <summary>拉额度，拿到就重画（正在输入时不重画）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task RefreshUsageAsync()
+    {
+        if (await Quota.RefreshAsync() && MainWindow.Current.Latest is Snapshot snapshot)
+        {
+            OnSnapshot(snapshot);
+        }
+    }
+
+    /// <summary>画整页。</summary>
+    /// <param name="snapshot">快照。</param>
+    private void Render(Snapshot snapshot)
+    {
+        string id = MainWindow.Current.SelectedId; // 账号 id
+        JsonObject? config = snapshot.Configs.FirstOrDefault(c => c.S("id") == id && !Snapshot.IsDiscarded(c)); // 账号配置
+        page.Children.Clear();
+        Button back = Kit.Button("\ue72b", "全部账号", "btnBackAccounts", (_, _) => MainWindow.Current.Navigate("accounts"), "GhostButton"); // 返回
+        back.HorizontalAlignment = HorizontalAlignment.Left;
+        back.Margin = new Thickness(0, 0, 0, 12);
+        page.Children.Add(back);
+        if (config is null)
+        {
+            page.Children.Add(Blocks.Card(Ui.Text("这个账号已经不在了（可能已放弃）。回到「全部账号」重新选。", 14, Tone.Muted), "cardAccountGone"));
+            return;
+        }
+
+        JsonObject? ready = snapshot.Relay.O("ready").Arr("accounts").FirstOrDefault(a => a.S("id") == id); // 就绪情况
+        JsonObject? session = snapshot.Session(id); // 会话
+        List<JsonObject> bound = snapshot.Relay.Arr("accounts").Where(a => a.S("workspace") == id).ToList(); // 绑定的 Claude 账号
+        List<string> problems = ready.Texts("problems"); // 要处理的事
+        problems.AddRange(Expiry.Collect([config], MainWindow.Current.RenewWarnDays).Select(e => e.Text));
+
+        page.Children.Add(Header(config, session, problems));
+        page.Children.Add(Steps(config, ready, session, bound));
+        page.Children.Add(QuotaCard(config, bound));
+        page.Children.Add(Settings(config, session));
+        page.Children.Add(Danger(config, session, bound));
+        if (shownId != id)
+        {
+            shownId = id;
+            Blocks.Stagger(page, 1);
+        }
+    }
+
+    /// <summary>头部卡：头像、名字、节点和浏览器状态、要处理的事。</summary>
+    /// <param name="config">账号配置。</param>
+    /// <param name="session">会话（没开为 null）。</param>
+    /// <param name="problems">要处理的事。</param>
+    /// <returns>卡片。</returns>
+    private static Border Header(JsonObject config, JsonObject? session, List<string> problems)
+    {
+        string id = config.S("id"); // 账号 id
+        StackPanel body = new(); // 内容
+        DockPanel head = new(); // 头像 + 名字 + 状态
+        (string stateText, Tone stateTone) = session.B("lineOnly") ? ("反代线路开着", Tone.Ok) : Snapshot.Describe(session); // 浏览器状态
+        Border pill = Kit.Pill(session is null ? "浏览器没开" : stateText, stateTone); // 状态
+        pill.VerticalAlignment = VerticalAlignment.Center;
+        Ui.Ids(pill, "pillSession_" + id, stateText);
+        DockPanel.SetDock(pill, Dock.Right);
+        head.Children.Add(pill);
+        Border avatar = Kit.Avatar(config.S("name"), config.S("color"), 48); // 头像
+        avatar.Margin = new Thickness(0, 0, 16, 0);
+        DockPanel.SetDock(avatar, Dock.Left);
+        head.Children.Add(avatar);
+        StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 文字
+        TextBlock name = Ui.Text(config.S("name"), 20, Tone.Ink_, true); // 名字
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        Ui.Ids(name, "txtAccountName", config.S("name"));
+        words.Children.Add(name);
+        string node = config.S("nodeId"); // 节点
+        JsonObject? exit = session.O("exit") ?? config.O("boundExit"); // 出口
+        string sub = (node.Length > 0 ? "节点 " + MainWindow.Current.NodeName(node) : "还没选节点")
+            + (exit.S("ip").Length > 0 ? $" · 出口 {exit.S("ip")} {exit.S("country")}" : ""); // 节点 + 出口
+        TextBlock subLine = Ui.Text(sub, 13, Tone.Muted); // 副标题
+        subLine.TextTrimming = TextTrimming.CharacterEllipsis;
+        subLine.Margin = new Thickness(0, 4, 0, 0);
+        Ui.Ids(subLine, "txtAccountSub", sub);
+        words.Children.Add(subLine);
+        head.Children.Add(words);
+        body.Children.Add(head);
+
+        if (problems.Count > 0)
+        {
+            StackPanel list = new(); // 问题
+            list.Children.Add(Ui.Text("要处理", 13, Tone.Bad, true));
+            foreach (string problem in problems)
+            {
+                TextBlock line = Ui.Text("· " + problem, 13, Tone.Ink_); // 一条
+                line.TextWrapping = TextWrapping.Wrap;
+                line.Margin = new Thickness(0, 4, 0, 0);
+                list.Children.Add(line);
+            }
+
+            Border note = new() { Child = list, CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 12, 16, 12), Margin = new Thickness(0, 16, 0, 0) }; // 问题框
+            Ui.Ids(note, "noteProblems", "要处理：" + string.Join("；", problems));
+            body.Children.Add(note.Paint(Border.BackgroundProperty, Tone.Bad.Soft));
+        }
+
+        return Blocks.Card(body, "cardAccountHead", config.S("name"));
+    }
+
+    /// <summary>
+    /// 开始使用：① 登录 Claude（另一条路：导入授权文件）、② 开反代；下面一排三个主操作并排：登录、开反代、打开浏览器。
+    /// 主按钮只给当前该做的那一步。
+    /// </summary>
+    /// <param name="config">账号配置。</param>
+    /// <param name="ready">Guard 给的就绪情况（可空）。</param>
+    /// <param name="session">会话（可空）。</param>
+    /// <param name="bound">绑定的 Claude 账号。</param>
+    /// <returns>卡片。</returns>
+    private Border Steps(JsonObject config, JsonObject? ready, JsonObject? session, List<JsonObject> bound)
+    {
+        string id = config.S("id"); // 账号 id
+        bool loggedIn = ready?.B("loggedIn") ?? bound.Count > 0; // ① 完成
+        bool relayOn = config.O("relay").B("enabled"); // ② 完成
+        bool passed = MainWindow.Current.EnvPassed; // 环境通过
+        StackPanel body = new(); // 内容
+        body.Children.Add(Blocks.Head("开始使用", "两步做完，这个账号就能给反代供额度。登录会先检测这个账号的网络，通过后在它自己的浏览器里打开 Claude 授权页。"));
+
+        string who = string.Join("、", bound.Select(a => a.S("email").Length > 0 ? a.S("email") : a.S("name"))); // 已登录的
+        Button import = Kit.Button("\ue8b5", "导入授权文件", "btnImport_" + id, async (_, _) => await ImportAsync(id), "GhostButton"); // 登录的另一条路
+        import.HorizontalAlignment = HorizontalAlignment.Left;
+        import.Margin = new Thickness(0, 8, 0, 0);
+        import.ToolTip = "手上已有 CPA 授权文件（.json）时，不用在浏览器里登录，直接导进来";
+        string loginText = loggedIn ? "已登录：" + who
+            : "还没登录。点下面的「登录」：检测网络 → 打开浏览器 → 在授权页登录并点授权。已有授权文件也可以直接导入。"; // 说明
+        body.Children.Add(StepLine(1, "登录 Claude", loginText, loggedIn ? "done" : "active", import, "step_login"));
+        string relayText = relayOn
+            ? "已开：这个账号的额度会被反代使用。总开关在首页，key 和接法见「反代」页。"
+            : "没开：开了以后，反代才会用这个账号的额度。"; // 说明
+        body.Children.Add(StepLine(2, "开反代", relayText, relayOn ? "done" : loggedIn ? "active" : "todo", null, "step_relay"));
+
+        // 三个主操作并排：登录、开反代、打开浏览器（开着时换成回到 / 关闭）
+        Button login = Kit.Button("\ue77b", loggedIn ? "再登录一个" : loggingIn ? "正在准备…" : "登录", "btnLogin_" + id,
+            async (_, _) => await LoginAsync(id), loggedIn ? "GhostButton" : "PrimaryButton"); // 登录
+        login.IsEnabled = passed && !loggingIn;
+        login.ToolTip = passed ? null : "首页环境检测通过后才能登录";
+        Button relay = Kit.Button("\ue71b", relayOn ? "关反代" : "开反代", "btnAccountRelay_" + id,
+            async (_, _) => await SetAccountRelayAsync(id, !relayOn), relayOn ? "GhostButton" : loggedIn ? "PrimaryButton" : null); // 开反代
+        bool open = Snapshot.HasBrowser(session); // 浏览器开着
+        WrapPanel actions = new() { Margin = new Thickness(0, 16, 0, 0) }; // 主操作
+        Ui.Ids(actions, "panelAccountActions", "登录、开反代、打开浏览器");
+        actions.Children.Add(Spaced(login));
+        actions.Children.Add(Spaced(relay));
+        if (open)
+        {
+            actions.Children.Add(Spaced(Kit.Button("\ue774", "回到浏览器", "btnShow_" + id, (_, _) => MainWindow.Current.ShowBrowser(id))));
+            actions.Children.Add(Spaced(Kit.Button("\ue711", "关闭浏览器", "btnClose_" + id, async (_, _) => await MainWindow.Current.CloseBrowserAsync(id), "DangerButton")));
+        }
+        else
+        {
+            Button enter = Kit.Button("\ue774", "打开浏览器", "btnOpen_" + id, async (_, _) => await MainWindow.Current.EnterAsync(id)); // 打开
+            enter.IsEnabled = passed;
+            enter.ToolTip = passed ? "先检测这个账号的网络和环境，全部通过才放行" : "首页环境检测通过后才能打开";
+            actions.Children.Add(Spaced(enter));
+        }
+
+        body.Children.Add(actions);
+        TextBlock tip = Ui.Text(open ? "用完记得关掉浏览器。" : "浏览器走这个账号自己的专属线路，用完记得关掉。", 12, Tone.Faint); // 提示
+        tip.Margin = new Thickness(0, 8, 0, 0);
+        body.Children.Add(tip);
+        return Blocks.Card(body, "cardSteps", "开始使用");
+    }
+
+    /// <summary>一步：序号圈 + 名字 + 说明，说明下面可挂一个这一步的次要操作；步与步之间一条细线。</summary>
+    /// <param name="number">序号。</param>
+    /// <param name="title">名字。</param>
+    /// <param name="detail">说明。</param>
+    /// <param name="mark">done / active / todo。</param>
+    /// <param name="extra">说明下面的次要操作（可空）。</param>
+    /// <param name="id">自动化 id。</param>
+    /// <returns>一行。</returns>
+    private static Border StepLine(int number, string title, string detail, string mark, UIElement? extra, string id)
+    {
+        DockPanel row = new(); // 一行
+        Border circle = Kit.StepCircle(number, mark); // 序号
+        circle.VerticalAlignment = VerticalAlignment.Top;
+        circle.Margin = new Thickness(0, 0, 16, 0);
+        DockPanel.SetDock(circle, Dock.Left);
+        row.Children.Add(circle);
+        StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 文字
+        words.Children.Add(Ui.Text(title, 14, Tone.Ink_, true));
+        TextBlock sub = Ui.Text(detail, 12, mark == "done" ? Tone.Muted : Tone.Ink_); // 说明
+        sub.TextWrapping = TextWrapping.Wrap;
+        sub.Margin = new Thickness(0, 4, 0, 0);
+        words.Children.Add(sub);
+        if (extra is not null)
+        {
+            words.Children.Add(extra);
+        }
+
+        row.Children.Add(words);
+        Border box = new() { Child = row, Padding = new Thickness(0, 12, 0, 12), BorderThickness = new Thickness(0, 0, 0, 1) }; // 外框
+        Ui.Ids(box, id, $"{title}：{(mark == "done" ? "完成" : "没做")}");
+        return box.Paint(Border.BorderBrushProperty, "LineBrush");
+    }
+
+    /// <summary>额度卡：每个 Claude 账号的用量，自动停用线（导入在「开始使用」第 1 步，移除在「危险操作」）。</summary>
+    /// <param name="config">账号配置。</param>
+    /// <param name="bound">绑定的 Claude 账号。</param>
+    /// <returns>卡片。</returns>
+    private Border QuotaCard(JsonObject config, List<JsonObject> bound)
+    {
+        string id = config.S("id"); // 账号 id
+        StackPanel body = new(); // 内容
+        body.Children.Add(Blocks.Head("额度", "5 小时和 7 天两个窗口的用量。到了下面设的线，这个账号自动停止供额度，重置后自动恢复。"));
+        if (bound.Count == 0)
+        {
+            body.Children.Add(Ui.Text("还没有 Claude 账号。先在上面登录，或导入 CPA 授权文件。", 13, Tone.Faint));
+        }
+
+        foreach (JsonObject account in bound)
+        {
+            FrameworkElement block = Quota.Block(account, Quota.Of(id, account.S("name")), true); // 一个账号的用量
+            block.Margin = new Thickness(0, 0, 0, 16);
+            body.Children.Add(block);
+        }
+
+        JsonObject? relay = config.O("relay"); // 反代设置
+        TextBox stop5h = Number(relay.I("stop5h", 90), "txtStop5h_" + id); // 5 小时线
+        TextBox stop7d = Number(relay.I("stop7d", 95), "txtStop7d_" + id); // 7 天线
+        WrapPanel limits = new(); // 停用线
+        limits.Children.Add(Caption("5 小时用到"));
+        limits.Children.Add(stop5h);
+        limits.Children.Add(Caption("%，或 7 天用到"));
+        limits.Children.Add(stop7d);
+        limits.Children.Add(Caption("% 时自动停用"));
+        Button save = Kit.Button("\ue74e", "保存", "btnSaveRelay_" + id, async (_, _) => await SaveLimitsAsync(id, stop5h.Text, stop7d.Text)); // 保存
+        save.Margin = new Thickness(8, 0, 0, 0);
+        limits.Children.Add(save);
+        Border line = new() { Child = limits, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(0, 16, 0, 0) }; // 分隔
+        body.Children.Add(line.Paint(Border.BorderBrushProperty, "LineBrush"));
+        return Blocks.Card(body, "cardQuota", "额度");
+    }
+
+    /// <summary>设置卡：节点、续费日。</summary>
+    /// <param name="config">账号配置。</param>
+    /// <param name="session">会话（可空）。</param>
+    /// <returns>卡片。</returns>
+    private Border Settings(JsonObject config, JsonObject? session)
+    {
+        string id = config.S("id"); // 账号 id
+        bool open = session is not null; // 浏览器或线路开着
+        StackPanel body = new(); // 内容
+        body.Children.Add(Blocks.Head("账号设置", "改节点后要重新确认出口和 Claude 检测。"));
+
+        ComboBox combo = new() { MinWidth = 260 }; // 节点
+        Ui.Ids(combo, "cmbNode_" + id, "节点");
+        if (nodes is not null)
+        {
+            NodeChoices.Fill(combo, nodes, config.S("nodeId"));
+        }
+        else
+        {
+            combo.Items.Add(new ComboBoxItem { Content = MainWindow.Current.NodeName(config.S("nodeId")), Tag = config.S("nodeId"), IsSelected = true });
+        }
+
+        Button saveNode = Kit.Button("\ue74e", "保存", "btnSaveNode_" + id, async (_, _) =>
+        {
+            string nodeId = NodeChoices.Selected(combo); // 选中
+            if (nodeId.Length > 0 && nodeId != config.S("nodeId") && await UpdateAsync(id, new JsonObject { ["nodeId"] = nodeId }))
+            {
+                MainWindow.Current.Info("节点已保存，下次打开时重新确认出口");
+            }
+        }); // 保存节点
+        saveNode.IsEnabled = !open;
+        saveNode.ToolTip = open ? "先关闭浏览器（和这个账号的反代）再改节点" : null;
+        saveNode.Margin = new Thickness(8, 0, 0, 0);
+        StackPanel nodeRow = new() { Orientation = Orientation.Horizontal }; // 节点行
+        nodeRow.Children.Add(combo);
+        nodeRow.Children.Add(saveNode);
+        body.Children.Add(Blocks.Field("节点", nodeRow));
+
+        string renewAt = config.O("billing").S("renewAt"); // 续费日
+        StackPanel renewRow = new() { Orientation = Orientation.Horizontal }; // 续费行
+        TextBlock renewText = Ui.Text(renewAt.Length > 0 ? renewAt : "没填", 13, renewAt.Length > 0 ? Tone.Ink_ : Tone.Faint); // 日期
+        renewText.VerticalAlignment = VerticalAlignment.Center;
+        Ui.Ids(renewText, "txtRenewAt_" + id, renewAt);
+        renewRow.Children.Add(renewText);
+        if (renewAt.Length > 0)
+        {
+            Button renewed = Kit.Button("\ue73e", "已续费", "btnRenewed_" + id, async (_, _) =>
+            {
+                string next = Expiry.NextRenew(renewAt); // 下个月
+                if (await UpdateAsync(id, new JsonObject { ["billing"] = new JsonObject { ["renewAt"] = next } }))
+                {
+                    MainWindow.Current.Info($"续费日已改到 {next}");
+                }
+            }, "GhostButton"); // 已续费
+            renewed.ToolTip = "续费日往后推一个月";
+            renewed.Margin = new Thickness(12, 0, 0, 0);
+            renewRow.Children.Add(renewed);
+        }
+
+        body.Children.Add(Blocks.Field("续费日", renewRow));
+        return Blocks.Card(body, "cardAccountSet", "账号设置");
+    }
+
+    /// <summary>危险操作（页面最底下）：逐个移除 Claude 账号、放弃整个账号。每行一句后果说明 + 右边按钮。</summary>
+    /// <param name="config">账号配置。</param>
+    /// <param name="session">会话（可空）。</param>
+    /// <param name="bound">绑定的 Claude 账号。</param>
+    /// <returns>卡片。</returns>
+    private Border Danger(JsonObject config, JsonObject? session, List<JsonObject> bound)
+    {
+        string id = config.S("id"); // 账号 id
+        bool open = session is not null; // 浏览器或线路开着
+        StackPanel body = new(); // 内容
+        body.Children.Add(Blocks.Head("危险操作", "删掉的授权要重新登录才能回来，点之前想清楚。"));
+        foreach (JsonObject account in bound)
+        {
+            string name = account.S("name"); // 账号名
+            string shown = account.S("email").Length > 0 ? account.S("email") : name; // 显示名
+            Button remove = Kit.Button("\ue74d", "移除", "btnRemove_" + name, async (_, _) => await RemoveAsync(name), "DangerButton"); // 移除
+            body.Children.Add(DangerRow("移除 Claude 账号 " + shown, "删掉加密保存的授权，反代不再用它的额度。", remove));
+        }
+
+        discardButton = Kit.Button("\ue74d", "放弃这个账号", "btnDiscard_" + id, async (_, _) => await DiscardAsync(id), "DangerButton");
+        discardButton.IsEnabled = !open;
+        discardButton.ToolTip = open ? "先关闭浏览器再放弃" : null;
+        body.Children.Add(DangerRow("放弃这个账号", "不再显示、不再供额度；数据保留，可以在 Guard 里恢复。", discardButton));
+        return Blocks.Card(body, "cardDanger", "危险操作");
+    }
+
+    /// <summary>危险操作的一行：名字 + 后果说明，右边按钮；行间细线。</summary>
+    /// <param name="title">名字。</param>
+    /// <param name="detail">后果。</param>
+    /// <param name="action">按钮。</param>
+    /// <returns>一行。</returns>
+    private static Border DangerRow(string title, string detail, Button action)
+    {
+        DockPanel row = new(); // 一行
+        action.VerticalAlignment = VerticalAlignment.Center;
+        action.Margin = new Thickness(16, 0, 0, 0);
+        DockPanel.SetDock(action, Dock.Right);
+        row.Children.Add(action);
+        StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 文字
+        TextBlock name = Ui.Text(title, 14, Tone.Ink_, true); // 名字
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        words.Children.Add(name);
+        TextBlock sub = Ui.Text(detail, 12, Tone.Muted); // 后果
+        sub.TextWrapping = TextWrapping.Wrap;
+        sub.Margin = new Thickness(0, 4, 0, 0);
+        words.Children.Add(sub);
+        row.Children.Add(words);
+        Border box = new() { Child = row, Padding = new Thickness(0, 12, 0, 12), BorderThickness = new Thickness(0, 1, 0, 0) }; // 外框
+        return box.Paint(Border.BorderBrushProperty, "LineBrush");
+    }
+
+    /// <summary>
+    /// 登录 Claude：确保这个账号开了反代 → 浏览器带反代入口打开（检测全由 Guard 做）→ 等放行 → 在浏览器里开授权页。
+    /// 浏览器开着但没带反代入口（开反代之前打开的）时，先关再开。
+    /// </summary>
+    /// <param name="id">账号 id。</param>
+    /// <returns>异步任务。</returns>
+    private async Task LoginAsync(string id)
+    {
+        loggingIn = true;
+        Rerender();
+        try
+        {
+            Snapshot? snapshot = MainWindow.Current.Latest; // 快照
+            JsonObject? config = snapshot?.Configs.FirstOrDefault(c => c.S("id") == id); // 配置
+            if (snapshot is null || config is null)
+            {
+                return;
+            }
+
+            if (!config.O("relay").B("enabled") && !await UpdateAsync(id, new JsonObject { ["relay"] = new JsonObject { ["enabled"] = true } }))
+            {
+                return;
+            }
+
+            JsonObject? session = snapshot.Session(id); // 会话
+            bool browser = Snapshot.HasBrowser(session); // 浏览器开着
+            if (browser && !session.B("relay"))
+            {
+                if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.close", ["id"] = id }) is null
+                    || await MainWindow.Current.WaitSnapshotAsync(s => s.Session(id) is null, TimeSpan.FromSeconds(20)) is null)
+                {
+                    MainWindow.Current.ReportError("旧浏览器没关掉，没开始登录");
+                    return;
+                }
+
+                browser = false;
+            }
+
+            if (!browser && await MainWindow.Current.EnterAsync(id) is null)
+            {
+                return;
+            }
+
+            if (!browser)
+            {
+                Snapshot? opened = await MainWindow.Current.WaitSnapshotAsync(
+                    s => s.Session(id) is JsonObject x && x.S("state") == "Open" && !x.B("lineOnly") && x.B("relay"), TimeSpan.FromMinutes(3)); // 放行后的快照
+                if (opened is null)
+                {
+                    MainWindow.Current.ReportError("浏览器没放行（检测没过或超时），没开始登录。看浏览器页上的检测结果。");
+                    return;
+                }
+            }
+
+            if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "relay.authorize", ["workspace"] = id }) is not null)
+            {
+                MainWindow.Current.ShowBrowser(id);
+                MainWindow.Current.Info("已在浏览器里打开 Claude 授权页：登录后点授权");
+            }
+        }
+        finally
+        {
+            loggingIn = false;
+            Rerender();
+        }
+    }
+
+    /// <summary>用最新快照重画（在详情页时）。</summary>
+    private void Rerender()
+    {
+        if (IsVisible && MainWindow.Current.Latest is Snapshot snapshot)
+        {
+            Render(snapshot);
+        }
+    }
+
+    /// <summary>开关这个账号的反代。</summary>
+    /// <param name="id">账号 id。</param>
+    /// <param name="on">开还是关。</param>
+    /// <returns>异步任务。</returns>
+    private static async Task SetAccountRelayAsync(string id, bool on)
+    {
+        if (await UpdateAsync(id, new JsonObject { ["relay"] = new JsonObject { ["enabled"] = on } }))
+        {
+            MainWindow.Current.Info(on ? "这个账号的反代已开" : "这个账号的反代已关");
+        }
+    }
+
+    /// <summary>保存自动停用线。</summary>
+    /// <param name="id">账号 id。</param>
+    /// <param name="five">5 小时线文字。</param>
+    /// <param name="seven">7 天线文字。</param>
+    /// <returns>异步任务。</returns>
+    private static async Task SaveLimitsAsync(string id, string five, string seven)
+    {
+        if (!int.TryParse(five, out int a) || !int.TryParse(seven, out int b) || a is < 1 or > 100 || b is < 1 or > 100)
+        {
+            MainWindow.Current.ReportError("停用线要填 1–100 的整数");
+            return;
+        }
+
+        if (await UpdateAsync(id, new JsonObject { ["relay"] = new JsonObject { ["stop5h"] = a, ["stop7d"] = b } }))
+        {
+            MainWindow.Current.Info("停用线已保存");
+        }
+    }
+
+    /// <summary>从反代移除一个 Claude 账号（加密保存的授权一起删）。</summary>
+    /// <param name="name">账号名。</param>
+    /// <returns>异步任务。</returns>
+    private static async Task RemoveAsync(string name)
+    {
+        if (MessageBox.Show($"从反代移除 {name}？（加密保存的授权会删掉）", "AirLite", MessageBoxButton.OKCancel) == MessageBoxResult.OK
+            && await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "relay.remove", ["name"] = name }) is not null)
+        {
+            MainWindow.Current.Info($"已移除 {name}");
+        }
+    }
+
+    /// <summary>放弃账号（5 秒内再点一次才执行）。</summary>
+    /// <param name="id">账号 id。</param>
+    /// <returns>异步任务。</returns>
+    private async Task DiscardAsync(string id)
+    {
+        if (!discardGate.Confirm(id, "再点一次确认放弃"))
+        {
+            return;
+        }
+
+        if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.discard", ["id"] = id }) is not null)
+        {
+            MainWindow.Current.Info("账号已放弃");
+            MainWindow.Current.Navigate("accounts");
+        }
+    }
+
+    /// <summary>导入 Claude 授权文件（CPA 授权 JSON）到这个账号。</summary>
+    /// <param name="id">账号 id。</param>
+    /// <returns>异步任务。</returns>
+    private static async Task ImportAsync(string id)
+    {
+        OpenFileDialog dialog = new() { Filter = "授权文件 (*.json)|*.json", Title = "选择 Claude 授权文件" }; // 选文件
+        if (dialog.ShowDialog() != true)
+        {
+            return;
+        }
+
+        JsonObject auth;
+        try
+        {
+            auth = JsonNode.Parse(await File.ReadAllTextAsync(dialog.FileName)) as JsonObject ?? throw new InvalidDataException("不是 JSON 对象");
+        }
+        catch (Exception error)
+        {
+            MainWindow.Current.ReportError($"读不了这个文件：{error.Message}");
+            return;
+        }
+
+        string name = auth.S("email").Length > 0 ? auth.S("email") : Path.GetFileNameWithoutExtension(dialog.FileName); // 账号名
+        if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "relay.import", ["workspace"] = id, ["name"] = name, ["auth"] = auth }) is not null)
+        {
+            MainWindow.Current.Info($"已导入 {name}");
+        }
+    }
+
+    /// <summary>提交 workspace.update。</summary>
+    /// <param name="id">账号 id。</param>
+    /// <param name="changes">改动。</param>
+    /// <returns>成功返回 true。</returns>
+    private static async Task<bool> UpdateAsync(string id, JsonObject changes) =>
+        await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.update", ["id"] = id, ["changes"] = changes }) is not null;
+
+    /// <summary>小号说明字。</summary>
+    /// <param name="text">文字。</param>
+    /// <returns>文字块。</returns>
+    private static TextBlock Caption(string text)
+    {
+        TextBlock block = Ui.Text(text, 13, Tone.Muted); // 文字
+        block.VerticalAlignment = VerticalAlignment.Center;
+        block.Margin = new Thickness(4, 0, 4, 0);
+        return block;
+    }
+
+    /// <summary>数字输入框。</summary>
+    /// <param name="value">初值。</param>
+    /// <param name="id">自动化 id。</param>
+    /// <returns>输入框。</returns>
+    private static TextBox Number(int value, string id)
+    {
+        TextBox box = new() { Text = value.ToString(System.Globalization.CultureInfo.InvariantCulture), Width = 56 }; // 输入框
+        Ui.Ids(box, id);
+        return box;
+    }
+
+    /// <summary>按钮加右边距。</summary>
+    /// <param name="button">按钮。</param>
+    /// <returns>同一个按钮。</returns>
+    private static Button Spaced(Button button)
+    {
+        button.Margin = new Thickness(0, 0, 8, 0);
+        return button;
+    }
+}

@@ -333,16 +333,33 @@ internal sealed class WorkspaceStore
         }
     }
 
-    /// <summary>记下 Claude 检测通过时的出口 IP（只开线路模式据此沿用这一步，见 docs/09）。</summary>
+    /// <summary>记下一次 Claude 检测的结论和各项读数（claudeLast，首页逐项显示）。
+    /// 通过：记下出口 IP（claudePassed，只开线路模式据此沿用这一步，见 docs/09）；明确没通过：作废旧的通过记录；无法判定：不动它。</summary>
     /// <param name="id">工作区 id。</param>
-    /// <param name="ip">通过时的出口 IP。</param>
+    /// <param name="passed">true 通过 / false 没通过 / null 无法判定。</param>
+    /// <param name="ip">检测时的出口 IP（没核对到出口时为空）。</param>
+    /// <param name="items">各项（ClaudeCheck.Evaluate 的结果；没读到检测页时为空）。</param>
+    /// <param name="summary">结论（人话）。</param>
     /// <returns>更新后的工作区。</returns>
-    public JsonObject MarkClaudePassed(string id, string ip)
+    public JsonObject RecordClaudeCheck(string id, bool? passed, string? ip, JsonArray items, string summary)
     {
+        string now = DateTime.Now.ToString("O"); // 时间
         lock (sync)
         {
             JsonObject workspace = Get(id); // 工作区
-            workspace["claudePassed"] = new JsonObject { ["ip"] = ip, ["at"] = DateTime.Now.ToString("O") };
+            workspace["claudeLast"] = new JsonObject
+            {
+                ["passed"] = passed, ["ip"] = ip, ["at"] = now, ["summary"] = summary, ["items"] = items.DeepClone(),
+            };
+            if (passed == true && ip is not null)
+            {
+                workspace["claudePassed"] = new JsonObject { ["ip"] = ip, ["at"] = now };
+            }
+            else if (passed == false)
+            {
+                workspace.Remove("claudePassed");
+            }
+
             Save(workspace);
             return workspace;
         }

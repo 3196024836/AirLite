@@ -88,7 +88,7 @@ internal static class ServiceHost
         stopRequested.Wait();
         Report(StateStopPending, 0);
         running.Dispose();
-        Log.Write("服务正常停止");
+        Log.Write("服务已停止");
         Report(StateStopped, 0);
     }
 

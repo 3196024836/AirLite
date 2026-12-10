@@ -85,7 +85,7 @@ internal sealed class JobHost : IDisposable
     /// <param name="arguments">命令行参数（不含程序名）。</param>
     /// <param name="userToken">非空时以该令牌（控制台用户）创建；空则以当前身份创建。</param>
     /// <param name="extraEnvironment">追加的环境变量（例如 Mihomo 配置），不进命令行；可空。</param>
-    /// <param name="outputPath">非空时把标准输出和标准错误写进这个文件（只把这一个句柄交给子进程）。</param>
+    /// <param name="outputPath">非空时把标准输出和标准错误写进这个文件，空则接到 NUL（都只把这一个句柄交给子进程）。</param>
     /// <returns>新进程 PID。</returns>
     public int Launch(string path, string arguments, SafeAccessTokenHandle? userToken,
         IReadOnlyDictionary<string, string>? extraEnvironment = null, string? outputPath = null)
@@ -103,10 +103,12 @@ internal sealed class JobHost : IDisposable
         IntPtr attributes = IntPtr.Zero; // 属性列表：限定只继承输出句柄
         IntPtr handleSlot = IntPtr.Zero; // 属性列表引用的句柄数组
         bool inherit = false; // 是否继承句柄
-        if (outputPath is not null)
-        {
-            output = File.OpenHandle(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-        }
+        // 子进程的标准输出一律显式给定，没要日志就接到 NUL。不给的话，子进程继承的是本进程的句柄编号，
+        // 在子进程里这个编号可能正好是它自己的套接字，日志就写进了网络连接
+        // （实测：Mihomo 不给输出时出口核对反复报 HTTP 502，给了就不再出现，见 docs/09）。
+        output = outputPath is not null
+            ? File.OpenHandle(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)
+            : File.OpenHandle(@"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
 
         SafeFileHandle? stdout = output; // 交给子进程的输出句柄
         if (stdout is not null)

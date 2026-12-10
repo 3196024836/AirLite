@@ -137,6 +137,14 @@ internal sealed class RelayHost : IDisposable
     /// <summary>是否配置了反代程序。</summary>
     public bool Configured => policy.Programs.Any(p => p.Role == ProgramRole.Cpa);
 
+    /// <summary>
+    /// 没有反代程序的原因（配了时为空）。安装包（AirLite.Setup）全新安装一定带 CPA；
+    /// 没有只会是：开发实例的策略没登记，或从不带反代的老版本升级上来（升级只换已装的程序，不新增）。
+    /// </summary>
+    public string MissingReason => Configured ? ""
+        : wfpEnabled ? "这次安装没带反代程序：多半是从不带反代的老版本升级上来的（升级只换已装的程序，不新增）"
+        : "这是开发实例：启动它的策略文件里没有登记反代程序（CPA）。正式安装包自带 bin\\cpa\\cli-proxy-api.exe，装好后不会出现这句";
+
     /// <summary>启动：读账号库、清扫上次残留的明文（先读回令牌再删），开同步线程。</summary>
     public void Start()
     {
@@ -201,6 +209,7 @@ internal sealed class RelayHost : IDisposable
             return new JsonObject
             {
                 ["configured"] = Configured,
+                ["missing"] = MissingReason,
                 ["enabled"] = current["relayEnabled"]?.GetValue<bool>() ?? false,
                 ["running"] = job is not null,
                 ["port"] = current["relayPort"]!.GetValue<int>(),
@@ -414,7 +423,7 @@ internal sealed class RelayHost : IDisposable
     {
         if (enabled && !Configured)
         {
-            throw new InvalidOperationException("这台电脑的 AirLite 没装反代程序");
+            throw new InvalidOperationException(MissingReason);
         }
 
         settings.Set(new JsonObject { ["relayEnabled"] = enabled });
@@ -537,10 +546,16 @@ internal sealed class RelayHost : IDisposable
     /// <returns>配置。</returns>
     public JsonObject ClientConfig()
     {
-        string key = EnsureClientKey(); // 客户端 key
+        string? key = vault.Get(ClientKeyName); // 客户端 key：只读不生成（第一次开反代时才生成，新装时这里是空的）
+        if (key is not { Length: > 0 })
+        {
+            return new JsonObject { ["hasKey"] = false, ["baseUrl"] = null, ["keyName"] = ClientKeyName, ["keyMasked"] = null, ["envText"] = null };
+        }
+
         string baseUrl = $"http://127.0.0.1:{settings.Get()["relayPort"]!.GetValue<int>()}"; // 地址
         return new JsonObject
         {
+            ["hasKey"] = true,
             ["baseUrl"] = baseUrl,
             ["keyName"] = ClientKeyName,
             ["keyMasked"] = Vault.Mask(key),
@@ -665,6 +680,25 @@ internal sealed class RelayHost : IDisposable
         }
     }
 
+    /// <summary>Anthropic 用量接口（正式地址）。</summary>
+    public const string DefaultUsageUrl = "https://api.anthropic.com/api/oauth/usage";
+
+    /// <summary>
+    /// 用量接口地址。请求头里带账号令牌（CPA 替换 $TOKEN$），所以不进设置、管道改不了：
+    /// 只有开发实例（--no-wfp）启动参数 --usage-url 能换成本机假接口（见 Program.UsageUrlFor）。
+    /// </summary>
+    public string UsageUrl { get; init; } = DefaultUsageUrl;
+
+    /// <summary>
+    /// 启动参数 --usage-url 能不能用：只有开发实例（不管 WFP）且地址是本机绝对地址才行。
+    /// 正式服务一律用 <see cref="DefaultUsageUrl"/>，免得请求头里的账号令牌被引到别处。
+    /// </summary>
+    /// <param name="url">参数值。</param>
+    /// <param name="wfpEnabled">是否管理 WFP（正式服务为 true）。</param>
+    /// <returns>可以用时为 true。</returns>
+    public static bool UsageUrlAllowed(string url, bool wfpEnabled) =>
+        !wfpEnabled && Uri.TryCreate(url, UriKind.Absolute, out Uri? fake) && fake.IsLoopback && fake.Scheme is "http" or "https";
+
     /// <summary>上次刷新额度的时刻（限流用）。</summary>
     private DateTime usageAt = DateTime.MinValue; // 上次刷新额度
 
@@ -739,7 +773,7 @@ internal sealed class RelayHost : IDisposable
             {
                 ["auth_index"] = index,
                 ["method"] = "GET",
-                ["url"] = "https://api.anthropic.com/api/oauth/usage",
+                ["url"] = UsageUrl,
                 ["header"] = new JsonObject { ["Authorization"] = "Bearer $TOKEN$", ["anthropic-beta"] = "oauth-2025-04-20" },
             }.ToJsonString(), Encoding.UTF8, "application/json");
             using HttpResponseMessage response = client.Send(request);
@@ -749,7 +783,8 @@ internal sealed class RelayHost : IDisposable
             string body = reply?["body"] is JsonValue value ? value.ToString() : reply?["body"]?.ToJsonString() ?? text; // 上游正文
             if (status is < 200 or >= 300)
             {
-                result["error"] = $"查额度失败（{status}）";
+                result["error"] = UsageParser.Explain(status);
+                result["errorDetail"] = $"用量接口回了 {status}";
                 return result;
             }
 
@@ -759,7 +794,8 @@ internal sealed class RelayHost : IDisposable
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
-            result["error"] = "查额度失败：" + Log.Redact(error.Message);
+            result["error"] = UsageParser.Explain(0);
+            result["errorDetail"] = Log.Redact(error.Message);
             return result;
         }
     }

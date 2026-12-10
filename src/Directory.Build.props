@@ -1,6 +1,6 @@
 <Project>
   <!-- src 下全部程序共用的版本号。更新检查拿它和 GitHub Release 的 tag 比；发版改这一处，build-setup.ps1 -Version 也会覆盖它。 -->
   <PropertyGroup>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
   </PropertyGroup>
 </Project>

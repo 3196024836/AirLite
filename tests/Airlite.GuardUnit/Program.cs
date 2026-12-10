@@ -706,6 +706,26 @@ using (DohResolver loose = new([], allowLocal: true))
     }
 
     Check("用量：3000 组乱码输入都不抛、缺的项为 null", neverThrows && UsageParser.Parse("null")["fiveHour"] is null);
+    List<int> raw = Enumerable.Range(0, 1000).Where(s => UsageParser.Explain(s) is not { Length: > 0 and <= 20 } words || words.Any(char.IsDigit)).ToList(); // 反例
+    Check("用量：0–999 每个状态码的说明都是不带数字的短句（不给卡片看原始状态码）" + string.Join(",", raw.Take(5)), raw.Count == 0);
+    Check("用量：401/403 说重新登录，429 说过会儿再查", UsageParser.Explain(401).Contains("重新登录") && UsageParser.Explain(403).Contains("重新登录") && UsageParser.Explain(429).Contains("过一会儿"));
+}
+
+// —— --usage-url 只给开发实例的本机地址（请求头带账号令牌，不能被引到别处）——
+{
+    string[] urls = ["http://127.0.0.1:18084/api/oauth/usage", "http://localhost/x", "http://[::1]:9/u", "https://api.anthropic.com/api/oauth/usage",
+        "http://10.0.0.5/u", "http://127.0.0.1.evil.example/u", "file:///C:/x", "ftp://127.0.0.1/u", "127.0.0.1:18084", ""]; // 候选
+    bool[] want = [true, true, true, false, false, false, false, false, false, false]; // 开发实例下该不该收
+    List<string> wrong = []; // 反例
+    for (int i = 0; i < urls.Length; i++)
+    {
+        if (RelayHost.UsageUrlAllowed(urls[i], wfpEnabled: true) || RelayHost.UsageUrlAllowed(urls[i], wfpEnabled: false) != want[i])
+        {
+            wrong.Add(urls[i]);
+        }
+    }
+
+    Check("--usage-url：正式服务（管 WFP）一律不收；开发实例只收本机 http(s) 地址" + string.Join(" | ", wrong), wrong.Count == 0);
 }
 
 Console.WriteLine($"通过 {passed}，失败 {failed}");

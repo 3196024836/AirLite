@@ -4,7 +4,7 @@ using System.Windows.Controls;
 
 namespace AirLite.Gui.Pages;
 
-/// <summary>线路页：导入订阅/节点文本、来源列表（打码订阅 + 查看）、节点表和连通检测。</summary>
+/// <summary>订阅页：粘贴 Clash 订阅链接即自动导入并测全部节点；来源列表（打码订阅 + 查看）；节点表带「合格」列（有账号在它上面过了 Claude 检测）。</summary>
 public partial class LinesPage : UserControl, IPage
 {
     /// <summary>延迟条满格对应的毫秒数。</summary>
@@ -21,7 +21,9 @@ public partial class LinesPage : UserControl, IPage
     /// <param name="Result">检测结果文字。</param>
     /// <param name="BarWidth">延迟条宽度。</param>
     /// <param name="Level">颜色档：ok / warn / bad / none。</param>
-    private sealed record NodeRow(string Name, string Type, string Udp, string UdpMark, string Result, double BarWidth, string Level);
+    /// <param name="Qualified">合格：有账号在这个节点上过了 Claude 检测。</param>
+    /// <param name="QualifiedText">合格列文字。</param>
+    private sealed record NodeRow(string Name, string Type, string Udp, string UdpMark, string Result, double BarWidth, string Level, bool Qualified, string QualifiedText);
 
     /// <summary>一个节点的检测结果。</summary>
     /// <param name="Ok">通没通。</param>
@@ -35,23 +37,41 @@ public partial class LinesPage : UserControl, IPage
     /// <summary>最近读到的节点。</summary>
     private List<JsonObject> nodes = []; // 节点列表
 
+    /// <summary>合格节点 id（来自 Guard 就绪结论 qualifiedNodes）。</summary>
+    private HashSet<string> qualified = []; // 合格节点
+
+    /// <summary>已有来源个数（给没填名字的新来源起名用）。</summary>
+    private int sourceCount; // 来源数
+
     /// <summary>正在检测。</summary>
     private bool testing; // 检测中
 
-    /// <summary>创建页面。</summary>
+    /// <summary>创建页面：订阅框粘贴即导入。</summary>
     public LinesPage()
     {
         InitializeComponent();
+        DataObject.AddPastingHandler(PwdUrl, OnPasteUrl);
     }
 
     /// <summary>页面显示时读线路和保管库。</summary>
     public void OnShown() => _ = LoadAsync();
 
-    /// <summary>本页不依赖每秒快照。</summary>
+    /// <summary>快照里的合格节点变了才重画节点表。</summary>
     /// <param name="snapshot">快照。</param>
     void IPage.OnSnapshot(Snapshot snapshot)
     {
+        HashSet<string> next = Qualified(snapshot); // 最新合格节点
+        if (!next.SetEquals(qualified))
+        {
+            qualified = next;
+            RefreshGrid();
+        }
     }
+
+    /// <summary>快照里的合格节点 id。</summary>
+    /// <param name="snapshot">快照。</param>
+    /// <returns>合格节点 id 集合。</returns>
+    private static HashSet<string> Qualified(Snapshot snapshot) => snapshot.Relay.O("ready").Texts("qualifiedNodes").ToHashSet();
 
     /// <summary>读 lines.list 和 vault.list 并重画来源与节点。</summary>
     /// <returns>异步任务。</returns>
@@ -73,6 +93,7 @@ public partial class LinesPage : UserControl, IPage
 
         SourceList.Children.Clear();
         List<JsonObject> sources = lines.Arr("sources"); // 来源
+        sourceCount = sources.Count;
         if (sources.Count == 0)
         {
             SourceList.Children.Add(Ui.Text("还没有导入任何来源", 12, Tone.Faint));
@@ -84,6 +105,11 @@ public partial class LinesPage : UserControl, IPage
         }
 
         nodes = lines.Arr("nodes");
+        if (MainWindow.Current.Latest is Snapshot snapshot)
+        {
+            qualified = Qualified(snapshot);
+        }
+
         RefreshGrid();
     }
 
@@ -104,26 +130,30 @@ public partial class LinesPage : UserControl, IPage
         Border dot = Kit.Tile("", Tone.Ok, 24); // 状态小圆
         dot.CornerRadius = new CornerRadius(12);
         dot.Child = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4) }.Paint(Border.BackgroundProperty, Tone.Ok.Ink);
-        dot.Margin = new Thickness(0, 0, 10, 0);
+        dot.Margin = new Thickness(0, 0, 8, 0);
         head.Children.Add(dot);
         TextBlock title = Ui.Text($"{name} · {source.S("nodeCount")} 个节点", 13, null, true); // 名称
         title.VerticalAlignment = VerticalAlignment.Center;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         head.Children.Add(title);
-        StackPanel panel = new() { Margin = new Thickness(0, 0, 0, 10) }; // 内容
+        StackPanel panel = new() { Margin = new Thickness(0, 0, 0, 12) }; // 内容
         panel.Children.Add(head);
         if (source.S("userInfo").Length > 0)
         {
             TextBlock info = Ui.Text(source.S("userInfo"), 12, Tone.Muted); // 流量信息
-            info.Margin = new Thickness(34, 2, 0, 0);
+            info.Margin = new Thickness(32, 4, 0, 0);
             panel.Children.Add(info);
         }
 
         if (vaultName.Length > 0)
         {
-            WrapPanel row = new() { Margin = new Thickness(34, 6, 0, 0) }; // 操作行
+            // 竖排：打码链接一行（窄时截断，按钮不被挤出卡片），「立即更新」另起一行
+            StackPanel row = new() { Margin = new Thickness(32, 8, 0, 0) }; // 操作区
             row.Children.Add(new SecretView(vaultName, masked.GetValueOrDefault(vaultName, "")));
-            row.Children.Add(Ui.Button("立即更新", "btnRefresh_" + id, async (_, _) => await RefreshAsync(name)));
+            Button refresh = Ui.Button("立即更新", "btnRefresh_" + id, async (_, _) => await RefreshAsync(name)); // 更新按钮
+            refresh.HorizontalAlignment = HorizontalAlignment.Left;
+            refresh.Margin = new Thickness(0, 8, 0, 0);
+            row.Children.Add(refresh);
             panel.Children.Add(row);
         }
 
@@ -134,19 +164,21 @@ public partial class LinesPage : UserControl, IPage
     /// <summary>重画节点表：延迟条按 0–250ms 映射到 0–90 像素，&lt;150 绿、其余黄、不通红。</summary>
     private void RefreshGrid()
     {
-        NodeGrid.ItemsSource = nodes.OrderBy(n => Rank(results.GetValueOrDefault(n.S("id")))).Select(n =>
+        NodeGrid.ItemsSource = nodes.OrderBy(n => qualified.Contains(n.S("id")) ? 0 : 1).ThenBy(n => Rank(results.GetValueOrDefault(n.S("id")))).Select(n =>
         {
             bool udp = n.B("udp"); // 支持 UDP
             TestResult? r = results.GetValueOrDefault(n.S("id")); // 检测结果
             string text = r is null ? "未检测" : r.Ok ? $"{r.Ms:0} ms" : "不通 · " + r.Detail; // 文字
             double width = r is { Ok: true } ? Math.Clamp(r.Ms / BarFullMs, 0.05, 1) * BarMaxWidth : 0; // 条宽
             string level = r is null ? "none" : !r.Ok ? "bad" : r.Ms < 150 ? "ok" : "warn"; // 颜色档
-            return new NodeRow(n.S("name"), n.S("type"), udp ? "是" : "否", udp ? "\uE73E" : "\uE738", text, width, level);
+            bool ok = qualified.Contains(n.S("id")); // 合格
+            return new NodeRow(n.S("name"), n.S("type"), udp ? "是" : "否", udp ? "\uE73E" : "\uE738", text, width, level, ok, ok ? "合格" : "—");
         }).ToList();
         TxtNoNodes.Visibility = nodes.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         int usable = results.Values.Count(r => r.Ok); // 能用的个数
+        int good = nodes.Count(n => qualified.Contains(n.S("id"))); // 合格个数
         string count = results.Count == 0 ? $"{nodes.Count} 个节点" : $"{usable} 个能用 / 共 {nodes.Count} 个"; // 数量
-        TxtSub.Text = nodes.Count == 0 ? "订阅加密存进保管库，只显示打码值" : $"{count} · 订阅加密存进保管库，只显示打码值";
+        TxtSub.Text = nodes.Count == 0 ? "粘贴 Clash 订阅链接就自动导入并测速" : $"{count} · {good} 个合格";
     }
 
     /// <summary>排序键：能用的按延迟排最前，没检测的其次，不通的最后。</summary>
@@ -190,20 +222,48 @@ public partial class LinesPage : UserControl, IPage
     private static string Summary(JsonNode data) =>
         $"节点 {data.S("nodes")} 个，忽略 {(data["ignored"] as JsonArray)?.Count ?? 0} 个，拒绝 {(data["rejected"] as JsonArray)?.Count ?? 0} 个";
 
-    /// <summary>导入订阅链接（来自密码框）。</summary>
+    /// <summary>订阅框粘贴：等粘贴落进密码框后，是 http(s) 链接就直接导入。</summary>
+    /// <param name="sender">密码框。</param>
+    /// <param name="e">粘贴事件。</param>
+    private void OnPasteUrl(object sender, DataObjectPastingEventArgs e)
+    {
+        string text = e.SourceDataObject.GetData(DataFormats.UnicodeText) as string ?? ""; // 粘贴内容
+        if (IsUrl(text.Trim()))
+        {
+            Dispatcher.BeginInvoke(() => OnImportUrl(PwdUrl, new RoutedEventArgs()), System.Windows.Threading.DispatcherPriority.Input);
+        }
+    }
+
+    /// <summary>是不是一条 http(s) 订阅链接（整段无空白）。</summary>
+    /// <param name="text">文字。</param>
+    /// <returns>是链接。</returns>
+    internal static bool IsUrl(string text) =>
+        !text.Any(char.IsWhiteSpace) && Uri.TryCreate(text, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp);
+
+    /// <summary>来源名：没填就起名「订阅 N」。</summary>
+    /// <returns>来源名。</returns>
+    private string SourceName()
+    {
+        string name = TxtSourceName.Text.Trim(); // 填的名字
+        return name.Length > 0 ? name : $"订阅 {sourceCount + 1}";
+    }
+
+    /// <summary>导入订阅链接（来自密码框；粘贴链接时自动调用）。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnImportUrl(object sender, RoutedEventArgs e)
     {
-        string name = TxtSourceName.Text.Trim(); // 来源名
+        string name = SourceName(); // 来源名
         string url = PwdUrl.Password.Trim(); // 订阅链接
-        if (name.Length == 0 || url.Length == 0)
+        if (!IsUrl(url))
         {
-            MainWindow.Current.ReportError("请填来源名称，并在密码框里粘贴订阅链接。");
+            MainWindow.Current.ReportError("请在订阅链接框里粘贴 http(s) 开头的订阅链接。");
             return;
         }
 
         PwdUrl.Clear();
+        TxtSourceName.Clear();
+        MainWindow.Current.Info($"正在导入 {name}…");
         JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.import", ["name"] = name, ["url"] = url }); // 响应
         if (data is not null)
         {
@@ -218,11 +278,11 @@ public partial class LinesPage : UserControl, IPage
     /// <param name="e">事件。</param>
     private async void OnImportText(object sender, RoutedEventArgs e)
     {
-        string name = TxtSourceName.Text.Trim(); // 来源名
+        string name = SourceName(); // 来源名
         string text = TxtNodeText.Text.Trim(); // 节点文本
-        if (name.Length == 0 || text.Length == 0)
+        if (text.Length == 0)
         {
-            MainWindow.Current.ReportError("请填来源名称和节点文本。");
+            MainWindow.Current.ReportError("请粘贴节点文本。");
             return;
         }
 
@@ -230,6 +290,7 @@ public partial class LinesPage : UserControl, IPage
         if (data is not null)
         {
             TxtNodeText.Clear();
+            TxtSourceName.Clear();
             MainWindow.Current.Info($"已导入 {name}：{Summary(data)}");
             await LoadAsync();
             await TestAllAsync();

@@ -55,4 +55,11 @@ internal static class JsonExt
 
         return list;
     }
+
+    /// <summary>取字符串数组字段（如 problems）。</summary>
+    /// <param name="node">对象节点。</param>
+    /// <param name="key">数组字段名。</param>
+    /// <returns>字符串列表；缺失返回空。</returns>
+    public static List<string> Texts(this JsonNode? node, string key) =>
+        (node as JsonObject)?[key] is JsonArray array ? array.Select(i => i?.ToString() ?? "").Where(s => s.Length > 0).ToList() : [];
 }
