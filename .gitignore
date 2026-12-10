@@ -1,0 +1,31 @@
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.log
+*.etl
+__pycache__/
+.local/
+.env
+.env.*
+!.env.example
+*.dev.yaml
+
+# 第三方程序和运行时不进仓库
+*.exe
+*.dll
+*.zip
+*.7z
+Microsoft.WebView2.FixedVersionRuntime*/
+
+# 安装包构建输出（tools/setup/build-setup.ps1）
+artifacts/
+
+# 测试报告和截图
+tests/reports/
+*.png
+*.jpg
+!docs/screenshots/*.png
+
+.airlite-public-export

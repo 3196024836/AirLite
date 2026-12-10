@@ -1,0 +1,90 @@
+<!-- 浅色主题：颜色令牌。键名两套主题必须一致（ConsoleUnit 有测试），代码里用 Tok 常量取。 -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+    <!-- 窗口底色 -->
+    <Color x:Key="BgColor">#EDF0F5</Color>
+    <SolidColorBrush x:Key="BgBrush" Color="{StaticResource BgColor}" />
+    <!-- 左栏、顶栏、状态栏 -->
+    <Color x:Key="ChromeColor">#F7F8FB</Color>
+    <SolidColorBrush x:Key="ChromeBrush" Color="{StaticResource ChromeColor}" />
+    <!-- 卡片、输入框 -->
+    <Color x:Key="SurfaceColor">#FFFFFF</Color>
+    <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
+    <!-- 悬停、次级底 -->
+    <Color x:Key="SoftColor">#F1F4F9</Color>
+    <SolidColorBrush x:Key="SoftBrush" Color="{StaticResource SoftColor}" />
+    <!-- 选中行 -->
+    <Color x:Key="SelectedColor">#E4EBF7</Color>
+    <SolidColorBrush x:Key="SelectedBrush" Color="{StaticResource SelectedColor}" />
+    <!-- 分隔线、描边 -->
+    <Color x:Key="LineColor">#E1E6EE</Color>
+    <SolidColorBrush x:Key="LineBrush" Color="{StaticResource LineColor}" />
+    <!-- 按钮描边、门缝 -->
+    <Color x:Key="LineStrongColor">#CBD3DF</Color>
+    <SolidColorBrush x:Key="LineStrongBrush" Color="{StaticResource LineStrongColor}" />
+    <!-- 正文 -->
+    <Color x:Key="InkColor">#0F172A</Color>
+    <SolidColorBrush x:Key="InkBrush" Color="{StaticResource InkColor}" />
+    <!-- 次要文字 -->
+    <Color x:Key="MutedColor">#586379</Color>
+    <SolidColorBrush x:Key="MutedBrush" Color="{StaticResource MutedColor}" />
+    <!-- 更淡的文字 -->
+    <Color x:Key="FaintColor">#8E97A8</Color>
+    <SolidColorBrush x:Key="FaintBrush" Color="{StaticResource FaintColor}" />
+    <!-- 强调色 -->
+    <Color x:Key="AccentColor">#2563EB</Color>
+    <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}" />
+    <!-- 强调色文字 -->
+    <Color x:Key="AccentInkColor">#1D4ED8</Color>
+    <SolidColorBrush x:Key="AccentInkBrush" Color="{StaticResource AccentInkColor}" />
+    <!-- 强调色浅底 -->
+    <Color x:Key="AccentSoftColor">#1A2563EB</Color>
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="{StaticResource AccentSoftColor}" />
+    <!-- 强调色上的文字 -->
+    <Color x:Key="OnAccentColor">#FFFFFF</Color>
+    <SolidColorBrush x:Key="OnAccentBrush" Color="{StaticResource OnAccentColor}" />
+    <!-- 锁定/关闭 -->
+    <Color x:Key="IdleColor">#64748B</Color>
+    <SolidColorBrush x:Key="IdleBrush" Color="{StaticResource IdleColor}" />
+    <!-- 锁定浅底 -->
+    <Color x:Key="IdleSoftColor">#1F64748B</Color>
+    <SolidColorBrush x:Key="IdleSoftBrush" Color="{StaticResource IdleSoftColor}" />
+    <!-- 检测中 -->
+    <Color x:Key="WarnColor">#B86E00</Color>
+    <SolidColorBrush x:Key="WarnBrush" Color="{StaticResource WarnColor}" />
+    <!-- 检测中浅底 -->
+    <Color x:Key="WarnSoftColor">#1FD97706</Color>
+    <SolidColorBrush x:Key="WarnSoftBrush" Color="{StaticResource WarnSoftColor}" />
+    <!-- 已放行 -->
+    <Color x:Key="OkColor">#15803D</Color>
+    <SolidColorBrush x:Key="OkBrush" Color="{StaticResource OkColor}" />
+    <!-- 已放行浅底 -->
+    <Color x:Key="OkSoftColor">#1C16A34A</Color>
+    <SolidColorBrush x:Key="OkSoftBrush" Color="{StaticResource OkSoftColor}" />
+    <!-- 要处理/熔断 -->
+    <Color x:Key="BadColor">#D92D4A</Color>
+    <SolidColorBrush x:Key="BadBrush" Color="{StaticResource BadColor}" />
+    <!-- 要处理浅底 -->
+    <Color x:Key="BadSoftColor">#1AD92D4A</Color>
+    <SolidColorBrush x:Key="BadSoftBrush" Color="{StaticResource BadSoftColor}" />
+    <!-- 危险按钮描边 -->
+    <Color x:Key="BadLineColor">#59D92D4A</Color>
+    <SolidColorBrush x:Key="BadLineBrush" Color="{StaticResource BadLineColor}" />
+    <!-- 遮罩 -->
+    <Color x:Key="ScrimColor">#610F172A</Color>
+    <SolidColorBrush x:Key="ScrimBrush" Color="{StaticResource ScrimColor}" />
+    <!-- 网页假画面底色（两套主题都是浅色） -->
+    <Color x:Key="PageBgColor">#F7F8FA</Color>
+    <SolidColorBrush x:Key="PageBgBrush" Color="{StaticResource PageBgColor}" />
+    <!-- 悬停罩层（配合透明度用） -->
+    <Color x:Key="HoverColor">#0F172A</Color>
+    <SolidColorBrush x:Key="HoverBrush" Color="{StaticResource HoverColor}" />
+    <!-- 阴影颜色 -->
+    <Color x:Key="ShadowColor">#0F172A</Color>
+    <SolidColorBrush x:Key="ShadowBrush" Color="{StaticResource ShadowColor}" />
+    <!-- 阴影浓度：深色底要更重才看得出 -->
+    <sys:Double x:Key="ShadowOpacity">0.12</sys:Double>
+    <!-- 是否深色（主题切换后代码读它决定标题栏颜色） -->
+    <sys:Boolean x:Key="IsDarkTheme">False</sys:Boolean>
+</ResourceDictionary>

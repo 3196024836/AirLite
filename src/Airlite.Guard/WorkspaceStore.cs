@@ -1,0 +1,541 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace Airlite.Guard;
+
+/// <summary>
+/// 工作区（§3）分两处放：
+/// 配置 Data\config\workspaces\&lt;id&gt;\：workspace.json、exit-history.jsonl（出口历史）。
+/// Data\config 是私有目录（只有 SYSTEM 和 Guard 自身），普通用户进程改不了，只能经 Guard 管道修改（09 O1）。
+/// 资料 Data\workspaces\&lt;id&gt;\：browser\（浏览器资料）、downloads\、mihomo\、events.jsonl（事件时间线，只用于展示），
+/// 要给用户身份的浏览器和 Mihomo 读写。
+/// 旧版把配置放在资料目录里：启动时一次性迁到配置目录，迁完记下标记；之后旧位置再出现的配置一律不认。
+/// </summary>
+internal sealed class WorkspaceStore
+{
+    private const string ConfigFile = "workspace.json"; // 配置文件名
+    private const string HistoryFile = "exit-history.jsonl"; // 出口历史文件名
+    private static readonly string[] Policies = ["fixed-ip", "same-asn", "same-country"]; // 允许的出口策略
+    private static readonly string[] TextFields = ["name", "color", "note", "email", "nodeId", "exitPolicy", "language", "timezone", "homeUrl"]; // 可改的文本字段
+
+    private readonly string root; // Data\workspaces：资料（用户可写）
+    private readonly string configRoot; // Data\config\workspaces：配置（只有 SYSTEM 和 Guard）
+    private readonly object sync = new(); // 读写互斥
+
+    /// <summary>创建工作区库：建好私有配置目录，迁移旧位置的配置。</summary>
+    /// <param name="dataDir">数据根目录。</param>
+    public WorkspaceStore(string dataDir)
+    {
+        root = Path.Combine(dataDir, "workspaces");
+        Directory.CreateDirectory(root);
+        string config = Path.Combine(dataDir, "config"); // 私有配置根
+        SecureStore.EnsurePrivateDirectory(config);
+        configRoot = Path.Combine(config, "workspaces");
+        Directory.CreateDirectory(configRoot);
+        MigrateLegacy(Path.Combine(config, "workspaces.migrated"));
+    }
+
+    /// <summary>工作区资料目录（browser\、downloads\、mihomo\，用户可写）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <returns>路径。</returns>
+    public string DirectoryOf(string id)
+    {
+        ValidateId(id);
+        return Path.Combine(root, id);
+    }
+
+    /// <summary>工作区配置目录（workspace.json、出口历史；只有 SYSTEM 和 Guard 能写）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <returns>路径。</returns>
+    public string ConfigDirectoryOf(string id)
+    {
+        ValidateId(id);
+        return Path.Combine(configRoot, id);
+    }
+
+    /// <summary>
+    /// 旧版配置（资料目录里的 workspace.json 和出口历史）一次性迁到配置目录。
+    /// 只认 id 合法、内容能通过校验、且 id 和目录名一致的；不合格的原地留着、不加载、记日志。
+    /// 迁完写标记：之后旧位置再出现的配置（同用户程序后放的）一律不认，只记日志。
+    /// </summary>
+    /// <param name="marker">迁移完成标记（在私有目录里）。</param>
+    private void MigrateLegacy(string marker)
+    {
+        bool done = File.Exists(marker); // 已迁过
+        foreach (string folder in Directory.EnumerateDirectories(root).Order())
+        {
+            string legacy = Path.Combine(folder, ConfigFile); // 旧位置的配置
+            if (!File.Exists(legacy))
+            {
+                continue;
+            }
+
+            if (done)
+            {
+                Log.Write($"忽略旧位置的工作区配置（迁移已完成，旧位置的文件不再认）：{legacy}");
+                continue;
+            }
+
+            string id = Path.GetFileName(folder); // 目录名即 id
+            try
+            {
+                ValidateId(id);
+                byte[] bytes = File.ReadAllBytes(legacy); // 原样内容
+                JsonObject workspace = JsonNode.Parse(bytes)?.AsObject() ?? throw new InvalidDataException("不是 JSON 对象"); // 配置
+                if (workspace["id"]?.GetValue<string>() != id)
+                {
+                    throw new InvalidDataException("配置里的 id 和目录名不一致");
+                }
+
+                Validate(Upgrade(workspace));
+                string target = ConfigDirectoryOf(id); // 新位置
+                Directory.CreateDirectory(target);
+                string history = Path.Combine(folder, HistoryFile); // 旧出口历史
+                if (File.Exists(history))
+                {
+                    SecureStore.WriteAtomic(Path.Combine(target, HistoryFile), File.ReadAllBytes(history));
+                    File.Delete(history);
+                }
+
+                SecureStore.WriteAtomic(Path.Combine(target, ConfigFile), bytes);
+                File.Delete(legacy);
+                Log.Write($"工作区配置已迁到受保护目录：{id}");
+            }
+            catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException
+                or InvalidOperationException or FormatException or ArgumentException)
+            {
+                Log.Write($"旧位置的工作区配置不合格，未迁移也不加载（原地保留）：{legacy}：{error.Message}");
+            }
+        }
+
+        if (!done)
+        {
+            SecureStore.WriteAtomic(marker, Encoding.UTF8.GetBytes(DateTime.Now.ToString("O")));
+        }
+    }
+
+    /// <summary>新建工作区。</summary>
+    /// <param name="request">字段：见 docs\07-管道接口.md 的 WorkspaceConfig；没给的用默认值。</param>
+    /// <param name="defaults">默认设置（出口策略、额度阈值），可空。</param>
+    /// <returns>新工作区。</returns>
+    public JsonObject Create(JsonObject request, JsonObject? defaults = null)
+    {
+        string id = "ws-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant(); // 新 id
+        JsonObject workspace = new()
+        {
+            ["id"] = id,
+            ["name"] = request["name"]?.GetValue<string>()?.Trim() ?? throw new InvalidDataException("缺少 name"),
+            ["color"] = request["color"]?.GetValue<string>() ?? "#4F8EF7",
+            ["note"] = request["note"]?.GetValue<string>() ?? "",
+            ["tags"] = request["tags"]?.DeepClone() ?? new JsonArray(),
+            ["email"] = request["email"]?.GetValue<string>() ?? "",
+            ["nodeId"] = request["nodeId"]?.GetValue<string>(),
+            ["exitPolicy"] = request["exitPolicy"]?.GetValue<string>() ?? defaults?["defaultExitPolicy"]?.GetValue<string>() ?? "fixed-ip",
+            ["expectedExit"] = null,
+            ["language"] = request["language"]?.GetValue<string>(),
+            ["timezone"] = request["timezone"]?.GetValue<string>(),
+            ["homeUrl"] = request["homeUrl"]?.GetValue<string>() ?? "about:blank",
+            ["relay"] = new JsonObject
+            {
+                ["enabled"] = request["relay"]?["enabled"]?.GetValue<bool>() ?? false,
+                ["stop5h"] = request["relay"]?["stop5h"]?.GetValue<int>() ?? defaults?["defaultStop5h"]?.GetValue<int>() ?? 90,
+                ["stop7d"] = request["relay"]?["stop7d"]?.GetValue<int>() ?? defaults?["defaultStop7d"]?.GetValue<int>() ?? 95,
+            },
+            ["billing"] = request["billing"]?.DeepClone() ?? new JsonObject { ["account"] = "", ["renewAt"] = "", ["resets"] = 0, ["resetsExpireAt"] = "", ["fableResetsExpireAt"] = "" },
+            ["status"] = "active",
+            ["discardedAt"] = null,
+            ["createdAt"] = DateTime.Now.ToString("O"),
+        }; // 工作区
+        Validate(workspace);
+        lock (sync)
+        {
+            Directory.CreateDirectory(Path.Combine(root, id, "browser"));
+            Directory.CreateDirectory(Path.Combine(root, id, "downloads"));
+            Directory.CreateDirectory(ConfigDirectoryOf(id));
+            Save(workspace);
+        }
+
+        AppendEvent(id, "info", "新建工作区");
+        return workspace;
+    }
+
+    /// <summary>修改工作区字段；换节点或换策略会清掉已绑定的出口（下次打开要重新确认）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="changes">要改的字段。</param>
+    /// <param name="isOpen">工作区是否打开中（打开时不许换节点、换策略）。</param>
+    /// <returns>修改后的工作区。</returns>
+    public JsonObject Update(string id, JsonObject changes, bool isOpen = false)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 原工作区
+            List<string> changed = []; // 改了的字段
+            foreach (string field in TextFields)
+            {
+                if (!changes.ContainsKey(field))
+                {
+                    continue;
+                }
+
+                string? value = changes[field]?.GetValue<string>(); // 新值
+                if (field == "name")
+                {
+                    value = value?.Trim();
+                }
+
+                if (value == workspace[field]?.GetValue<string>())
+                {
+                    continue;
+                }
+
+                if (field is "nodeId" or "exitPolicy")
+                {
+                    if (isOpen)
+                    {
+                        throw new InvalidOperationException("工作区打开时不能换节点或出口策略，先关闭");
+                    }
+
+                    workspace["expectedExit"] = null;
+                    workspace.Remove("claudePassed"); // Claude 检测通过记录跟着出口绑定一起作废
+                }
+
+                workspace[field] = value;
+                changed.Add(field);
+            }
+
+            if (changes["tags"] is JsonArray tags)
+            {
+                workspace["tags"] = tags.DeepClone();
+                changed.Add("tags");
+            }
+
+            foreach (string group in new[] { "relay", "billing" })
+            {
+                if (changes[group] is not JsonObject patch)
+                {
+                    continue;
+                }
+
+                JsonObject target = workspace[group] as JsonObject ?? []; // 原分组
+                foreach ((string key, JsonNode? value) in patch)
+                {
+                    target[key] = value?.DeepClone();
+                }
+
+                workspace[group] = target;
+                changed.Add(group);
+            }
+
+            Validate(workspace);
+            Save(workspace);
+            if (changed.Count > 0)
+            {
+                bool rebound = changed.Contains("nodeId") || changed.Contains("exitPolicy"); // 是否清了绑定
+                AppendEvent(id, "info", $"修改设置：{string.Join("、", changed.Select(FieldText))}"
+                    + (rebound ? "（已清除出口绑定，下次打开要重新确认）" : ""));
+            }
+
+            return workspace;
+        }
+    }
+
+    /// <summary>放弃（归档）或恢复工作区：只改状态，不删资料。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="discard">true 放弃，false 恢复。</param>
+    /// <param name="isOpen">是否打开中（打开时不许放弃）。</param>
+    /// <returns>修改后的工作区。</returns>
+    public JsonObject SetDiscarded(string id, bool discard, bool isOpen)
+    {
+        if (discard && isOpen)
+        {
+            throw new InvalidOperationException("工作区还开着，先关闭再放弃");
+        }
+
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            workspace["status"] = discard ? "discarded" : "active";
+            workspace["discardedAt"] = discard ? DateTime.Now.ToString("O") : null;
+            Save(workspace);
+            AppendEvent(id, discard ? "warn" : "info", discard ? "已放弃（资料保留，可恢复）" : "已恢复");
+            return workspace;
+        }
+    }
+
+    /// <summary>迁移来的工作区：写入期望出口、放弃状态和迁移记录（05 §6.1）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="expectedIp">AirLock 记录的出口 IP（空 = 首次打开时再确认）。</param>
+    /// <param name="discarded">是否放弃状态。</param>
+    /// <param name="migration">迁移记录（回退用）。</param>
+    /// <returns>修改后的工作区。</returns>
+    public JsonObject SetMigrated(string id, string? expectedIp, bool discarded, JsonObject migration)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            workspace["expectedExit"] = expectedIp is { Length: > 0 }
+                ? new JsonObject { ["ip"] = expectedIp, ["source"] = "airlock", ["boundAt"] = DateTime.Now.ToString("O") }
+                : null;
+            workspace["status"] = discarded ? "discarded" : "active";
+            workspace["discardedAt"] = discarded ? DateTime.Now.ToString("O") : null;
+            workspace["migration"] = migration.DeepClone();
+            Save(workspace);
+            AppendEvent(id, "info", "从 AirLock 迁入" + (expectedIp is { Length: > 0 } ? "，期望出口沿用 AirLock 记录" : ""));
+            return workspace;
+        }
+    }
+
+    /// <summary>检查备份里的工作区配置能不能恢复（id 和字段合法）；不写任何东西。</summary>
+    /// <param name="workspace">工作区配置（会被补默认字段，传副本）。</param>
+    public static void CheckForRestore(JsonObject workspace)
+    {
+        ValidateId(workspace["id"]?.GetValue<string>() ?? throw new InvalidDataException("备份里的工作区缺少 id"));
+        Validate(Upgrade(workspace));
+    }
+
+    /// <summary>从备份恢复一个工作区：同 id 覆盖配置和出口历史（不碰浏览资料、事件）。</summary>
+    /// <param name="workspace">工作区配置。</param>
+    /// <param name="history">exit-history.jsonl 内容（可空 = 不写）。</param>
+    public void Restore(JsonObject workspace, string? history)
+    {
+        string id = workspace["id"]?.GetValue<string>() ?? throw new InvalidDataException("备份里的工作区缺少 id"); // 工作区 id
+        Validate(Upgrade(workspace));
+        workspace.Remove("claudePassed"); // 备份来的不沿用：只认本机 Guard 亲自判过的 Claude 检测
+        lock (sync)
+        {
+            Directory.CreateDirectory(Path.Combine(DirectoryOf(id), "browser"));
+            Directory.CreateDirectory(Path.Combine(DirectoryOf(id), "downloads"));
+            Directory.CreateDirectory(ConfigDirectoryOf(id));
+            Save(workspace);
+            if (history is not null)
+            {
+                SecureStore.WriteAtomic(Path.Combine(ConfigDirectoryOf(id), HistoryFile), Encoding.UTF8.GetBytes(history));
+            }
+        }
+
+        AppendEvent(id, "info", "从备份恢复");
+    }
+
+    /// <summary>绑定出口（首次核对后由用户确认）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="exit">出口。</param>
+    public void Bind(string id, ExitInfo exit)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            workspace["expectedExit"] = new JsonObject
+            {
+                ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn, ["boundAt"] = DateTime.Now.ToString("O"),
+            };
+            Save(workspace);
+        }
+    }
+
+    /// <summary>记下 Claude 检测通过时的出口 IP（只开线路模式据此沿用这一步，见 docs/09）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="ip">通过时的出口 IP。</param>
+    /// <returns>更新后的工作区。</returns>
+    public JsonObject MarkClaudePassed(string id, string ip)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            workspace["claudePassed"] = new JsonObject { ["ip"] = ip, ["at"] = DateTime.Now.ToString("O") };
+            Save(workspace);
+            return workspace;
+        }
+    }
+
+    /// <summary>读一个工作区（旧版配置缺的字段补默认值）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <returns>工作区。</returns>
+    public JsonObject Get(string id)
+    {
+        string path = Path.Combine(ConfigDirectoryOf(id), ConfigFile); // 文件
+        return File.Exists(path) ? Upgrade(JsonNode.Parse(File.ReadAllBytes(path))!.AsObject()) : throw new KeyNotFoundException($"没有工作区 {id}");
+    }
+
+    /// <summary>列出全部工作区（含已放弃的）。</summary>
+    /// <returns>数组。</returns>
+    public JsonArray List()
+    {
+        JsonArray list = []; // 结果
+        foreach (string directory in Directory.EnumerateDirectories(configRoot).Order())
+        {
+            string path = Path.Combine(directory, ConfigFile); // 文件
+            if (File.Exists(path))
+            {
+                list.Add(Upgrade(JsonNode.Parse(File.ReadAllBytes(path))!.AsObject()));
+            }
+        }
+
+        return list;
+    }
+
+    /// <summary>追加一条出口历史。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="exit">出口。</param>
+    /// <param name="verdict">结论。</param>
+    public void AppendHistory(string id, ExitInfo exit, string verdict)
+    {
+        JsonObject line = new()
+        {
+            ["at"] = DateTime.Now.ToString("O"), ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn,
+            ["source"] = exit.Source, ["verdict"] = verdict,
+        }; // 历史行
+        File.AppendAllText(Path.Combine(ConfigDirectoryOf(id), HistoryFile), line.ToJsonString() + "\n", Encoding.UTF8);
+    }
+
+    /// <summary>追加一条工作区事件（详情页的事件时间线）。写失败只记日志，不影响安全动作。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="level">info / warn / error。</param>
+    /// <param name="text">说明（会脱敏）。</param>
+    public void AppendEvent(string id, string level, string text)
+    {
+        try
+        {
+            JsonObject line = new() { ["at"] = DateTime.Now.ToString("O"), ["level"] = level, ["text"] = Log.Redact(text) }; // 事件行
+            lock (sync)
+            {
+                File.AppendAllText(Path.Combine(DirectoryOf(id), "events.jsonl"), line.ToJsonString() + "\n", Encoding.UTF8);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Log.Write($"写工作区事件失败：{id} {error.Message}");
+        }
+    }
+
+    /// <summary>读工作区事件（新的在前）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="limit">条数。</param>
+    /// <returns>事件数组。</returns>
+    public JsonArray ReadEvents(string id, int limit)
+    {
+        JsonArray items = []; // 结果
+        foreach (string text in Log.TailFile(Path.Combine(DirectoryOf(id), "events.jsonl"), limit))
+        {
+            try
+            {
+                items.Add(JsonNode.Parse(text));
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // 半行（写入中断）跳过。
+            }
+        }
+
+        return items;
+    }
+
+    /// <summary>出口是否符合工作区策略。</summary>
+    /// <param name="workspace">工作区。</param>
+    /// <param name="exit">实际出口。</param>
+    /// <returns>不符合时的原因；符合返回 null。</returns>
+    public static string? CheckPolicy(JsonObject workspace, ExitInfo exit)
+    {
+        JsonObject expected = workspace["expectedExit"]!.AsObject(); // 绑定的出口
+        string policy = workspace["exitPolicy"]!.GetValue<string>(); // 策略
+        string? want = policy switch
+        {
+            "fixed-ip" => expected["ip"]?.GetValue<string>(),
+            "same-asn" => expected["asn"]?.GetValue<string>(),
+            _ => expected["country"]?.GetValue<string>(),
+        }; // 期望值
+        string? got = policy switch
+        {
+            "fixed-ip" => exit.Ip,
+            "same-asn" => exit.Asn,
+            _ => exit.Country,
+        }; // 实际值
+        return want is not null && string.Equals(want, got, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"出口不符合策略 {policy}：期望 {want ?? "未知"}，实际 {got ?? "未知"}（IP {exit.Ip}）";
+    }
+
+    /// <summary>旧版（阶段 2）配置补齐阶段 3 字段。</summary>
+    /// <param name="workspace">工作区。</param>
+    /// <returns>同一对象。</returns>
+    private static JsonObject Upgrade(JsonObject workspace)
+    {
+        workspace["note"] ??= "";
+        workspace["tags"] ??= new JsonArray();
+        workspace["email"] ??= "";
+        workspace["relay"] ??= new JsonObject { ["enabled"] = false, ["stop5h"] = 90, ["stop7d"] = 95 };
+        workspace["billing"] ??= new JsonObject { ["account"] = "", ["renewAt"] = "", ["resets"] = 0 };
+        JsonObject billing = workspace["billing"]!.AsObject(); // 付款信息
+        billing["resetsExpireAt"] ??= "";
+        billing["fableResetsExpireAt"] ??= "";
+        workspace["status"] ??= "active";
+        if (!workspace.ContainsKey("discardedAt"))
+        {
+            workspace["discardedAt"] = null;
+        }
+
+        return workspace;
+    }
+
+    /// <summary>写配置（原子）。</summary>
+    /// <param name="workspace">工作区。</param>
+    private void Save(JsonObject workspace) =>
+        SecureStore.WriteAtomic(Path.Combine(ConfigDirectoryOf(workspace["id"]!.GetValue<string>()), ConfigFile),
+            Encoding.UTF8.GetBytes(workspace.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })));
+
+    /// <summary>字段的中文名（事件时间线用）。</summary>
+    /// <param name="field">字段。</param>
+    /// <returns>中文名。</returns>
+    private static string FieldText(string field) => field switch
+    {
+        "name" => "名字", "color" => "颜色", "note" => "备注", "email" => "邮箱", "nodeId" => "节点", "exitPolicy" => "出口策略",
+        "language" => "语言", "timezone" => "时区", "homeUrl" => "主页", "tags" => "标签", "relay" => "额度阈值", "billing" => "账单",
+        _ => field,
+    };
+
+    /// <summary>校验字段。</summary>
+    /// <param name="workspace">工作区。</param>
+    public static void Validate(JsonObject workspace)
+    {
+        string policy = workspace["exitPolicy"]?.GetValue<string>() ?? ""; // 策略
+        if (!Policies.Contains(policy))
+        {
+            throw new InvalidDataException($"出口策略只能是 {string.Join("/", Policies)}");
+        }
+
+        string name = workspace["name"]?.GetValue<string>() ?? ""; // 名字
+        if (name.Length is 0 or > 40)
+        {
+            throw new InvalidDataException("工作区名字长度 1–40");
+        }
+
+        foreach (string key in new[] { "resetsExpireAt", "fableResetsExpireAt" })
+        {
+            string date = workspace["billing"]?[key]?.GetValue<string>() ?? ""; // 过期日
+            if (date.Length > 0 && !DateTime.TryParseExact(date, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out _))
+            {
+                throw new InvalidDataException($"billing.{key} 要是 yyyy-MM-dd 或空");
+            }
+        }
+
+        foreach (string key in new[] { "stop5h", "stop7d" })
+        {
+            int value = workspace["relay"]?[key]?.GetValue<int>() ?? 0; // 阈值
+            if (value is < 1 or > 100)
+            {
+                throw new InvalidDataException("额度停用阈值要在 1–100（百分比）");
+            }
+        }
+    }
+
+    /// <summary>id 只许 ws-十六进制，防止路径穿越。</summary>
+    /// <param name="id">id。</param>
+    private static void ValidateId(string id)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(id, "^ws-[0-9a-f]{8}$"))
+        {
+            throw new InvalidDataException($"工作区 id 不合法：{id}");
+        }
+    }
+}

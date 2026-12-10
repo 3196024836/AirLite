@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>AirLite.Browser</AssemblyName>
+    <RootNamespace>Airlite.Browser</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- 程序图标（资源管理器、任务栏、快捷方式都用它）：assets\brand\airlite.ico 由 tools\brand\build-icons.cs 从 SVG 生成 -->
+    <ApplicationIcon>..\..\assets\brand\airlite.ico</ApplicationIcon>
+    <PlatformTarget>x64</PlatformTarget>
+    <SelfContained>false</SelfContained>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- 每个显示器各自的缩放（和控制台一致），挂进控制台容器后跨屏拖动不会模糊或错位 -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- 关掉 DOTNET_STARTUP_HOOKS：否则同用户程序设个环境变量就能把代码注入本进程，冒用它在 Guard 那里的身份 -->
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 窗口标题栏 / 任务栏图标：WinForms 不会自动用 exe 图标，整份 .ico 嵌进来，大小图标各取对应的帧 -->
+    <EmbeddedResource Include="..\..\assets\brand\airlite.ico" LogicalName="AirLite.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 管道名规则和控制台共用一份源码（正式管道一律核对服务端身份） -->
+    <Compile Include="..\Airlite.Console\PipePolicy.cs" Link="Shared\PipePolicy.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+  <Target Name="RemoveUnusedWebViewWpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+</Project>

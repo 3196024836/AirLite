@@ -1,0 +1,55 @@
+# 发版工作流（备用）：放到 .github/workflows/release.yml 即启用。推送它需要 gh 令牌带 workflow 权限（gh auth refresh -s workflow）。
+# 推送 v* 标签（例如 v0.3.0）时：生成安装包和 .sha256，创建 GitHub Release 并上传。
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write  # 创建 Release、上传文件
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 单元测试
+        shell: pwsh
+        run: |
+          foreach ($t in 'Airlite.Unit', 'Airlite.GuardUnit', 'Airlite.ConsoleUnit') {
+            dotnet run --project "tests/$t" -c Release
+            if ($LASTEXITCODE -ne 0) { throw "单元测试失败：$t" }
+          }
+
+      - name: 生成安装包
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup/build-setup.ps1 -Version $version -Out artifacts
+          if ($LASTEXITCODE -ne 0) { throw 'build-setup.ps1 失败' }
+
+      - name: 发布到 Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $version = $tag.TrimStart('v')
+          $exe = "artifacts/AirLite-Setup-$version.exe"
+          $hash = (Get-Content "$exe.sha256" -Raw).Split(' ')[0]
+          $notes = @"
+          下载 ``AirLite-Setup-$version.exe``，双击运行（会请求管理员权限）。新装和升级都用它。
+
+          SHA-256：``$hash``
+
+          核对方法：``(Get-FileHash .\AirLite-Setup-$version.exe -Algorithm SHA256).Hash.ToLower()``
+
+          更新内容见 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$tag/CHANGELOG.md)。
+          "@
+          gh release create $tag $exe "$exe.sha256" --title "AirLite $version" --notes $notes

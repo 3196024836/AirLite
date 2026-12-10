@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+  <!-- 20px 版（125% 缩放下的小图标）。 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5B9BFF"/>
+      <stop offset="1" stop-color="#2B55D6"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="18" height="18" rx="4" fill="url(#bg)"/>
+  <path d="M9 4 H6 Q5 4 5 5 V9 C5 12 6.5 14 9 16 Z" fill="#FFFFFF"/>
+  <path d="M11 4 H14 Q15 4 15 5 V9 C15 12 13.5 14 11 16 Z" fill="#FFFFFF" opacity="0.85"/>
+  <rect x="9" y="7" width="2" height="7" fill="#3EE08A"/>
+</svg>

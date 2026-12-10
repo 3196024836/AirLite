@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- AirLite 主图形（40px 及以上用）：蓝色圆角底 + 盾形气闸门（左右两扇门）+ 门缝透出的绿光（放行）。
+       右扇略透明，看起来像正在开的门。小尺寸版本见 airlite-mark-16/20/24/32.svg（按像素网格单独画，不是缩小）。 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5B9BFF"/>
+      <stop offset="1" stop-color="#2B55D6"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bg)"/>
+  <path d="M121 52 H86 Q68 52 68 70 V118 C68 157 91 187 121 205 Z" fill="#FFFFFF"/>
+  <path d="M135 52 H170 Q188 52 188 70 V118 C188 157 165 187 135 205 Z" fill="#FFFFFF" opacity="0.8"/>
+  <rect x="123" y="80" width="10" height="94" rx="5" fill="#3EE08A"/>
+</svg>

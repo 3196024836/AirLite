@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>AirLite.Guard</AssemblyName>
+    <RootNamespace>Airlite.Guard</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- 程序图标（资源管理器、任务栏、快捷方式都用它）：assets\brand\airlite.ico 由 tools\brand\build-icons.cs 从 SVG 生成 -->
+    <ApplicationIcon>..\..\assets\brand\airlite.ico</ApplicationIcon>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Airlite.Acceptance" />
+    <InternalsVisibleTo Include="Airlite.GuardUnit" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Airlite.Core\Airlite.Core.csproj" />
+  </ItemGroup>
+</Project>

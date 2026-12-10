@@ -1,0 +1,25 @@
+{
+  "_comment": "安装包里带的第三方程序：固定版本、官方下载地址、SHA-256。改版本时三项一起改，build-setup.ps1 和 AirLite.Setup 都按这里校验。",
+  "webview2": {
+    "version": "158.0.4370.61",
+    "url": "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/fb04cb1e-4719-4b6d-adbd-c0733f160944/Microsoft.WebView2.FixedVersionRuntime.158.0.4370.61.x64.cab",
+    "sha256": "46f5d06fa2d0709513f0e92df5ece1d95acd22b2748bb17385bd35e8b0514567",
+    "license": "Microsoft WebView2 Fixed Version 运行时，按 https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution 分发"
+  },
+  "mihomo": {
+    "version": "v1.19.33",
+    "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-windows-amd64-v2-v1.19.33.zip",
+    "sha256": "e997417c2d50c45c314448e4749c52b912323f493f2580e475af7f9bda3dbf64",
+    "entry": "mihomo-windows-amd64-v2.exe",
+    "source": "https://github.com/MetaCubeX/mihomo/tree/v1.19.33",
+    "license": "GPL-3.0"
+  },
+  "cpa": {
+    "version": "v8.0.63",
+    "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.0.63/CLIProxyAPI_8.0.63_windows_amd64.zip",
+    "sha256": "5d8c7a093580c25cace076344dd650c9318ecb9990d9e2147bcee0c515a24b2a",
+    "entry": "cli-proxy-api.exe",
+    "source": "https://github.com/router-for-me/CLIProxyAPI/tree/v8.0.63",
+    "license": "MIT"
+  }
+}

@@ -1,0 +1,36 @@
+name: 问题反馈 / Bug report
+description: 程序出错、装不上、检测不过
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请删掉订阅链接、节点地址、账号邮箱、API key 等隐私信息。
+        Please remove subscription links, node addresses, emails and API keys before posting.
+  - type: input
+    id: version
+    attributes:
+      label: AirLite 版本 / Version
+      placeholder: 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本 / Windows version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么 / What happened
+      description: 做了哪些操作、看到了什么、本来期望什么
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志 / Logs
+      description: 安装问题请附 %TEMP%\AirLite-Setup-*.log（同样先删隐私信息）
+      render: text

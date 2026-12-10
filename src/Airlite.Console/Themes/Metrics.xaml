@@ -1,0 +1,28 @@
+﻿<!-- 尺寸令牌：字体、字号、圆角、外壳尺寸。两套主题共用，不随深浅切换。 -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+    <!-- 字体：正文 / 等宽数字 / 图标 -->
+    <FontFamily x:Key="FontText">Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI</FontFamily>
+    <FontFamily x:Key="FontMono">Cascadia Mono, Consolas, Microsoft YaHei UI</FontFamily>
+    <FontFamily x:Key="FontIcon">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+
+    <!-- 字号：说明 / 次要 / 正文 / 小标题 / 页标题 / 大标题 -->
+    <sys:Double x:Key="FsCap">12</sys:Double>
+    <sys:Double x:Key="FsSub">13</sys:Double>
+    <sys:Double x:Key="FsBody">14</sys:Double>
+    <sys:Double x:Key="FsLead">16</sys:Double>
+    <sys:Double x:Key="FsTitle">20</sys:Double>
+    <sys:Double x:Key="FsHero">28</sys:Double>
+
+    <!-- 圆角 -->
+    <CornerRadius x:Key="RadiusSm">6</CornerRadius>
+    <CornerRadius x:Key="RadiusMd">10</CornerRadius>
+    <CornerRadius x:Key="RadiusLg">14</CornerRadius>
+
+    <!-- 外壳尺寸：左栏宽 / 顶栏高 / 状态栏高 / 控件高 -->
+    <GridLength x:Key="RailWidth">196</GridLength>
+    <sys:Double x:Key="TopHeight">52</sys:Double>
+    <sys:Double x:Key="StatusHeight">28</sys:Double>
+    <sys:Double x:Key="CtlHeight">34</sys:Double>
+</ResourceDictionary>

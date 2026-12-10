@@ -1,0 +1,712 @@
+﻿using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json.Nodes;
+
+using Airlite.Guard;
+using Airlite.Guard.Wfp;
+
+// Guard 纯逻辑单元测试（不联网、不开进程）：Claude 检测判定、虚拟网卡识别、反代入口配置。失败时退出码为 1。
+Console.OutputEncoding = Encoding.UTF8;
+int passed = 0; // 通过项数
+int failed = 0; // 失败项数
+
+void Check(string name, bool ok)
+{
+    if (ok)
+    {
+        passed++;
+    }
+    else
+    {
+        failed++;
+        Console.WriteLine($"[失败] {name}");
+    }
+}
+
+JsonObject Good() => new()
+{
+    ["ip"] = "203.0.113.11", ["score"] = 95, ["region"] = "ok", ["dns"] = "safe", ["webrtc"] = "safe", ["claude"] = "ok", ["timezone"] = "ok",
+}; // 一份全好的读数
+
+string State(JsonArray items, string id) => items.First(i => i!["id"]!.GetValue<string>() == id)!["state"]!.GetValue<string>();
+
+// 全好 → 通过
+(bool? p, JsonArray items) = ClaudeCheck.Evaluate(Good(), "203.0.113.11", 80);
+Check("全好：通过", p == true && items.Count == 7 && items.All(i => i!["state"]!.GetValue<string>() == "ok"));
+
+// 分数正好等于门槛 → 通过；低一分 → 不通过
+JsonObject r = Good();
+r["score"] = 80;
+Check("分数=门槛：通过", ClaudeCheck.Evaluate(r, "203.0.113.11", 80).Passed == true);
+r["score"] = 79;
+(p, items) = ClaudeCheck.Evaluate(r, "203.0.113.11", 80);
+Check("分数<门槛：不通过，只标分数", p == false && State(items, "score") == "fail" && State(items, "dns") == "ok");
+
+// IP 和出口不一致 → 不通过
+(p, items) = ClaudeCheck.Evaluate(Good(), "198.51.100.1", 80);
+Check("检测站 IP ≠ 出口：不通过", p == false && State(items, "ip") == "fail");
+
+// 每个坏值都单独判不通过
+foreach ((string key, string bad) in new[] { ("region", "restricted"), ("dns", "leak"), ("webrtc", "leak"), ("claude", "blocked"), ("timezone", "bad") })
+{
+    r = Good();
+    r[key] = bad;
+    r[key + "Detail"] = "细节";
+    (p, items) = ClaudeCheck.Evaluate(r, "203.0.113.11", 80);
+    Check($"{key}={bad}：不通过", p == false && State(items, key) == "fail");
+}
+
+// 缺任何一项 → 无法判定（不是通过）
+foreach (string key in new[] { "ip", "score", "region", "dns", "webrtc", "claude", "timezone" })
+{
+    r = Good();
+    r.Remove(key);
+    (p, items) = ClaudeCheck.Evaluate(r, "203.0.113.11", 80);
+    Check($"缺 {key}：无法判定", p is null && State(items, key) == "unknown");
+}
+
+// 认不出的值 → 无法判定；空读数 → 无法判定
+r = Good();
+r["dns"] = "maybe";
+Check("认不出的值：无法判定", ClaudeCheck.Evaluate(r, "203.0.113.11", 80).Passed is null);
+Check("空读数：无法判定", ClaudeCheck.Evaluate([], "203.0.113.11", 80).Passed is null);
+
+// 有不通过又有缺项 → 不通过优先
+r = Good();
+r["score"] = 10;
+r.Remove("dns");
+Check("不通过 + 缺项：算不通过", ClaudeCheck.Evaluate(r, "203.0.113.11", 80).Passed == false);
+
+// 分数类型不对（字符串）→ 无法判定
+r = Good();
+r["score"] = "95";
+Check("分数是字符串：无法判定", ClaudeCheck.Evaluate(r, "203.0.113.11", 80).Passed is null);
+
+// 汇总文字
+(p, items) = ClaudeCheck.Evaluate(new JsonObject { ["ip"] = "203.0.113.11", ["score"] = 50 }, "203.0.113.11", 80);
+string summary = ClaudeCheck.Summary(p, items); // 汇总
+Check("汇总：写明没过的项", summary.StartsWith("Claude 检测未通过") && summary.Contains("纯净度") && !summary.Contains("检测站看到的 IP"));
+
+// 虚拟网卡识别
+Check("Wintun 是虚拟", NetPath.IsVirtual("Meta", "Wintun Userspace Tunnel"));
+Check("Clash TUN 是虚拟", NetPath.IsVirtual("Clash", "Clash Tunnel"));
+Check("Hyper-V vEthernet 是虚拟", NetPath.IsVirtual("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter"));
+Check("Tailscale 是虚拟", NetPath.IsVirtual("Tailscale", "Tailscale Tunnel"));
+Check("Intel 有线网卡不是虚拟", !NetPath.IsVirtual("以太网", "Intel(R) Ethernet Connection (17) I219-V"));
+Check("Realtek Wi-Fi 不是虚拟", !NetPath.IsVirtual("WLAN", "Realtek RTL8852BE WiFi 6 802.11ax PCIe Adapter"));
+
+// 阶段 4 反代：Mihomo 第二入口、反代端口不能占工作区保留段
+JsonObject node = new() { ["name"] = "n", ["type"] = "ss", ["server"] = "203.0.113.5", ["port"] = 443 }; // 节点
+JsonObject plain = MihomoConfig.Build(node, 7940, "u", "p"); // 不开反代
+Check("没开反代：没有第二入口", plain["listeners"] is null);
+JsonObject withRelay = MihomoConfig.Build(node, 7940, "u", "p", null, (7994, "ru", "rp")); // 开反代
+JsonObject? listener = withRelay["listeners"]?[0]?.AsObject(); // 反代入口
+Check("开反代：第二入口只听本机、带独立账号、只走唯一节点",
+    listener?["listen"]?.GetValue<string>() == "127.0.0.1" && listener["port"]?.GetValue<ushort>() == 7994
+    && listener["users"]?[0]?["username"]?.GetValue<string>() == "ru" && listener["proxy"]?.GetValue<string>() == MihomoConfig.NodeName
+    && withRelay["authentication"]![0]!.GetValue<string>() == "u:p");
+string settingsDir = Path.Combine(Path.GetTempPath(), "airlite-unit-" + Guid.NewGuid().ToString("N")); // 临时数据目录
+Directory.CreateDirectory(settingsDir);
+try
+{
+    // 正式版（安装策略写的就是 7900–7999）：行为和改动前一样。
+    GuardPolicy installed = new() { DataDir = settingsDir, Reservations = [new PortReservation(ProgramRole.Mihomo, 7900, 7999)] }; // 正式版策略
+    PortPlan production = PortPlan.For(installed, service: true); // 正式版端口
+    Check("正式版端口不变：入口 7900–7999、反代默认 8317", production.Entrance is { Low: 7900, High: 7999 } && production.RelayPort == 8317);
+    SettingsStore store = new(Path.Combine(settingsDir, "prod"), production); // 正式版设置
+    Directory.CreateDirectory(Path.Combine(settingsDir, "prod"));
+    Check("正式版：反代端口放进 7900–7999 → 拒绝且不生效", Rejects(store, 7950) && store.Get()["relayPort"]?.GetValue<int>() == 8317);
+    Check("正式版：反代端口 18417 → 接受", store.Set(new JsonObject { ["relayPort"] = 18417 })["relayPort"]?.GetValue<int>() == 18417);
+
+    // 开发实例：策略不写保留段 → 6900–6999；写了正式段 → 拒绝启动。
+    PortPlan dev = PortPlan.For(new GuardPolicy { DataDir = settingsDir }, service: false); // 开发端口
+    Check("开发实例默认：入口 6900–6999、反代默认 6317", dev.Entrance is { Low: 6900, High: 6999 } && dev.RelayPort == 6317);
+    Check("开发实例的策略写了 7900–7999 → 拒绝启动", Throws(() => PortPlan.For(installed, service: false)));
+    Check("开发实例的策略段含 8317 → 拒绝启动", Throws(() => PortPlan.For(
+        new GuardPolicy { DataDir = settingsDir, Reservations = [new PortReservation(ProgramRole.Mihomo, 8300, 8399)] }, service: false)));
+    SettingsStore devStore = new(Path.Combine(settingsDir, "dev"), dev); // 开发设置
+    Directory.CreateDirectory(Path.Combine(settingsDir, "dev"));
+    Check("开发实例：反代端口放进 6900–6999 或 7900–7999 → 都拒绝，默认仍是 6317",
+        Rejects(devStore, 6950) && Rejects(devStore, 7950) && devStore.Get()["relayPort"]?.GetValue<int>() == 6317);
+
+    // 属性：任意开发策略，只要 For 放行了，它的入口段就碰不到正式版的 7900–7999 和 8317；
+    // 开发设置接受的任意反代端口也都不在两段入口里。
+    Random portRandom = new(11); // 固定种子，失败可复现
+    int portBad = 0; // 违规数
+    for (int i = 0; i < 20000; i++)
+    {
+        int low = portRandom.Next(1024, 65536), high = Math.Min(65535, low + portRandom.Next(0, 300)); // 随机段
+        GuardPolicy candidate = new() { DataDir = settingsDir, Reservations = [new PortReservation(ProgramRole.Mihomo, (ushort)low, (ushort)high)] }; // 随机策略
+        PortPlan? plan = null; // 放行的划分
+        try
+        {
+            plan = PortPlan.For(candidate, service: false);
+        }
+        catch (InvalidDataException)
+        {
+        }
+
+        bool touchesProduction = low <= 7999 && high >= 7900 || low <= 8317 && high >= 8317; // 碰正式版
+        if ((plan is null) != touchesProduction || plan is not null && (plan.Entrance.Low <= 7999 && plan.Entrance.High >= 7900))
+        {
+            portBad++;
+        }
+
+        int port = portRandom.Next(1024, 65536); // 随机反代端口
+        bool inEntrance = port is >= 6900 and <= 6999 or >= 7900 and <= 7999; // 在入口段里
+        if ((dev.ForbiddenFor(port) is not null) != inEntrance)
+        {
+            portBad++;
+        }
+
+        // 设置库每次接受都要落盘（带 fsync），只抽 1/40 走真实写入，核对和划分判断一致。
+        if (i % 40 == 0 && Rejects(devStore, port) != inEntrance)
+        {
+            portBad++;
+        }
+    }
+
+    Check("开发策略放行 ⇔ 不碰正式端口；开发反代端口拒绝 ⇔ 落在入口段（随机 2 万组，500 组走设置库）", portBad == 0);
+}
+finally
+{
+    Directory.Delete(settingsDir, true);
+}
+
+// 设反代端口被拒（且没写进去）返回 true。
+static bool Rejects(SettingsStore target, int port)
+{
+    try
+    {
+        target.Set(new JsonObject { ["relayPort"] = port });
+        return false;
+    }
+    catch (InvalidDataException)
+    {
+        return true;
+    }
+}
+
+// 调用抛拒绝类异常（操作不允许、找不到、数据不合格）返回 true。
+static bool ThrowsAny(Action action)
+{
+    try
+    {
+        action();
+        return false;
+    }
+    catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or InvalidDataException)
+    {
+        return true;
+    }
+}
+
+// 调用抛 InvalidDataException 返回 true。
+static bool Throws(Action action)
+{
+    try
+    {
+        action();
+        return false;
+    }
+    catch (InvalidDataException)
+    {
+        return true;
+    }
+}
+
+// 动态放行键表（2026-12-09 服务模式误熔断：看守在枚举前取快照，枚举期间新加的 P6 被当成外来规则）。
+ActiveKeySet keys = new(); // 键表
+Guid early = Guid.NewGuid(); // 窗口打开前就有的
+keys.Add(early);
+using (ActiveKeySet.KeyWindow window = keys.OpenWindow())
+{
+    Guid mid = Guid.NewGuid(); // 枚举期间新加的
+    keys.Add(mid);
+    keys.Retire(early);
+    keys.Remove(early);
+    HashSet<Guid> seen = window.Keys(); // 窗口内出现过的
+    Check("核对窗口：枚举期间新加的放行算合法", seen.Contains(mid));
+    Check("核对窗口：枚举期间撤掉的放行仍算合法（枚举可能先看到它）", seen.Contains(early));
+}
+
+Guid retiring = Guid.NewGuid(); // 正在撤销
+keys.Add(retiring);
+keys.Retire(retiring);
+Check("正在撤销：删除不算篡改、但仍允许存在", !keys.IsLive(retiring) && keys.IsAllowed(retiring));
+keys.Remove(retiring);
+Check("撤完：既不算 Guard 的、也不允许存在", !keys.IsLive(retiring) && !keys.IsAllowed(retiring));
+
+// 属性：按约定加/撤放行的并发写者下，任一次核对枚举到的 Guard 过滤器都在窗口键里（零误判外来）。
+ConcurrentDictionary<Guid, byte> table = new(); // 模拟 WFP 过滤器表
+using CancellationTokenSource stopWriters = new(); // 停写者
+int misjudged = 0; // 误判数
+int observed = 0; // 枚举到的过滤器总数
+Thread[] writers = Enumerable.Range(0, 4).Select(seed => new Thread(() =>
+{
+    Random random = new(seed); // 每个写者独立随机
+    while (!stopWriters.IsCancellationRequested)
+    {
+        Guid key = Guid.NewGuid(); // 新放行
+        keys.Add(key);
+        table[key] = 0;
+        Thread.SpinWait(random.Next(1, 2000));
+        keys.Retire(key);
+        table.TryRemove(key, out _);
+        keys.Remove(key);
+    }
+}) { IsBackground = true }).ToArray(); // 写者
+foreach (Thread writer in writers)
+{
+    writer.Start();
+}
+
+for (int round = 0; round < 3000; round++)
+{
+    using ActiveKeySet.KeyWindow window = keys.OpenWindow(); // 核对窗口
+    List<Guid> enumerated = []; // 枚举到的
+    foreach (Guid key in table.Keys)
+    {
+        enumerated.Add(key);
+        Thread.SpinWait(50); // 拉长枚举，放大竞态
+    }
+
+    HashSet<Guid> allowedNow = window.Keys(); // 枚举完再取
+    observed += enumerated.Count;
+    misjudged += enumerated.Count(k => !allowedNow.Contains(k));
+}
+
+stopWriters.Cancel();
+foreach (Thread writer in writers)
+{
+    writer.Join();
+}
+
+Check($"并发核对：零误判外来（枚举到 {observed} 条，误判 {misjudged}）", observed > 0 && misjudged == 0);
+Console.WriteLine($"并发核对：枚举到 {observed} 条，误判 {misjudged}");
+
+// 属性：主题会拼进浏览器外壳命令行（--theme x），只许 dark / light 原样通过，其它一律拒绝（防参数注入）
+string? ThemeOrNull(string text)
+{
+    try
+    {
+        return GuardCore.CheckTheme(text);
+    }
+    catch (InvalidDataException)
+    {
+        return null;
+    }
+}
+
+Random themeRandom = new(7); // 固定种子，失败可复现
+string alphabet = "darklightDARK -\"'\t"; // 容易混进来的字符
+int themeBad = 0; // 违规数
+for (int i = 0; i < 20000; i++)
+{
+    string text = i switch
+    {
+        0 => "dark",
+        1 => "light",
+        2 => "dark --parent 1",
+        3 => "Dark",
+        4 => string.Empty,
+        _ => new string(Enumerable.Range(0, themeRandom.Next(0, 12)).Select(_ => alphabet[themeRandom.Next(alphabet.Length)]).ToArray()),
+    }; // 输入
+    string? result = ThemeOrNull(text); // 结果
+    bool expected = text is "dark" or "light"; // 应该通过
+    if (expected ? result != text : result is not null)
+    {
+        themeBad++;
+    }
+}
+
+Check("主题只认 dark / light，其它随机文本全部拒绝（2 万条）", themeBad == 0);
+
+// ---- 节点地址必须是公网（安全不变量 N1）：节点落在本机/局域网/保留段，Mihomo 就被放行连进宿主 Clash 或局域网 ----
+// 判定标准另写一份（用 .NET 的 IPNetwork 按 CIDR 文本判断），和实现的位运算互相独立。
+System.Net.IPNetwork[] blocked = new[]
+{
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+}.Select(System.Net.IPNetwork.Parse).ToArray(); // 非公网段
+bool Oracle(System.Net.IPAddress a) => !blocked.Any(n => n.Contains(a));
+System.Net.IPAddress V4(uint v) => new(new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v });
+uint Num(System.Net.IPAddress a) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(a.GetAddressBytes());
+
+Random addrRandom = new(20261209); // 固定种子，可复现
+int addrBad = 0; // 和判定标准不一致的数
+for (int i = 0; i < 200000; i++)
+{
+    System.Net.IPAddress a = V4((uint)addrRandom.NextInt64(0, 1L << 32)); // 随机地址
+    addrBad += DohResolver.IsPublicV4(a) == Oracle(a) ? 0 : 1;
+}
+
+// 每段的首、末地址和紧邻的两侧（随机很难踩到边界）。
+foreach (System.Net.IPNetwork n in blocked)
+{
+    uint first = Num(n.BaseAddress); // 段首
+    uint last = first + (uint)((1L << (32 - n.PrefixLength)) - 1); // 段末
+    foreach (long v in new[] { (long)first - 1, first, last, (long)last + 1 })
+    {
+        if (v is >= 0 and <= uint.MaxValue)
+        {
+            System.Net.IPAddress a = V4((uint)v); // 边界地址
+            addrBad += DohResolver.IsPublicV4(a) == Oracle(a) ? 0 : 1;
+        }
+    }
+}
+
+Check("节点地址公网判定：20 万随机 + 全部段边界都和 CIDR 标准一致", addrBad == 0);
+
+bool RejectsNode(string host)
+{
+    using DohResolver strict = new([], allowLocal: false); // 正式运行的解析器（没有 DoH 服务器：只走 IP 字面量）
+    try
+    {
+        strict.Resolve(host);
+        return false;
+    }
+    catch (InvalidDataException)
+    {
+        return true;
+    }
+}
+
+Check("正式运行拒绝本机/局域网/fake-ip 节点：127.0.0.1、192.168.1.1、198.18.0.5、10.1.2.3、0.0.0.0、[::ffff:127.0.0.1]",
+    new[] { "127.0.0.1", "192.168.1.1", "198.18.0.5", "10.1.2.3", "0.0.0.0", "[::ffff:127.0.0.1]" }.All(RejectsNode));
+Check("正式运行接受公网节点：1.1.1.1、8.8.8.8、9.9.9.9", new[] { "1.1.1.1", "8.8.8.8", "9.9.9.9" }.All(h => !RejectsNode(h)));
+using (DohResolver loose = new([], allowLocal: true))
+{
+    Check("测试策略仍可用本机假机场 127.0.0.1", loose.Resolve("127.0.0.1").Equals(System.Net.IPAddress.Loopback));
+}
+
+// ---------- 动态放行的形状（§4 P1–P6）：随机策略和请求下，放行永远不比设计宽 ----------
+{
+    Random permitRandom = new(20261209); // 固定种子
+    int permitViolations = 0; // 反例数
+    string firstViolation = ""; // 第一个反例
+    long permitCount = 0; // 生成的放行总数
+    for (int round = 0; round < 20_000; round++)
+    {
+        List<ManagedProgram> programs = []; // 随机策略
+        foreach (ProgramRole programRole in Enum.GetValues<ProgramRole>())
+        {
+            for (int slot = 0; slot < 3; slot++)
+            {
+                if (permitRandom.Next(3) > 0)
+                {
+                    programs.Add(new ManagedProgram(programRole, $@"D:\AirLite\{programRole}\{slot}\x.exe", null, slot));
+                }
+            }
+        }
+
+        GuardPolicy permitPolicy = new() { Programs = programs }; // 策略
+        ushort Port() => (ushort)(permitRandom.Next(3) == 0 ? 0 : permitRandom.Next(1, 65536)); // 随机端口（含 0 = 不开）
+        List<ApprovedNode> nodes = Enumerable.Range(0, permitRandom.Next(3)).Select(_ => new ApprovedNode(
+            new System.Net.IPAddress(permitRandom.NextInt64(0, 1L << 32)), (ushort)permitRandom.Next(1, 65536), permitRandom.Next(2) == 0 ? (byte)6 : (byte)17)).ToList(); // 节点
+        PermitRequest request = new(Port(), nodes, permitRandom.Next(2) == 0, Port(), permitRandom.Next(2) == 0, permitRandom.Next(2) == 0,
+            permitRandom.Next(4), Port(), Port()); // 请求
+        HashSet<ushort> acceptPorts = new[] { request.MihomoPort, request.RelayPort, request.LoginPort, request.CpaListenPort }.Where(p => p != 0).ToHashSet(); // 可接受端口
+        foreach (WfpFilterSpec spec in WfpPermits.Build(permitPolicy, request))
+        {
+            permitCount++;
+            List<WfpCondition.App> apps = spec.Conditions.OfType<WfpCondition.App>().ToList(); // 程序条件
+            ProgramRole? owner = apps.Count == 1 ? programs.FirstOrDefault(p => p.Path == apps[0].Path)?.Role : null; // 规则属于谁
+            WfpCondition[] rest = spec.Conditions.Where(c => c is not WfpCondition.App).ToArray(); // 其余条件
+            bool connect = spec.Layer == WfpNative.ConnectV4 || spec.Layer == WfpNative.ConnectV6; // 出站
+            string? problem = null; // 本条问题
+            if (!spec.Permit || spec.Flags != 0 || owner is null)
+            {
+                problem = "放行必须是动态的、只挂一个受管程序";
+            }
+            else if (owner is ProgramRole.Console or ProgramRole.BrowserHost)
+            {
+                problem = "控制台/浏览器外壳不该有任何放行";
+            }
+            else if (owner == ProgramRole.Browser && !(spec.Layer == WfpNative.ConnectV4 && request.BrowserToMihomo && rest.Length == 3
+                && rest.Contains(new WfpCondition.RemoteV4(System.Net.IPAddress.Loopback, 32)) && rest.Contains(new WfpCondition.RemotePort(request.MihomoPort))
+                && rest.Contains(new WfpCondition.Protocol(6))))
+            {
+                problem = "浏览器只能 TCP 连 127.0.0.1:本工作区入口";
+            }
+            else if (connect && owner == ProgramRole.Mihomo && !nodes.Any(n => rest.Length == 3 && rest.Contains(new WfpCondition.RemotePort(n.Port))
+                && rest.Contains(new WfpCondition.Protocol(n.Protocol)) && (rest.Contains(new WfpCondition.RemoteV4(n.Address, 32)) || rest.Contains(new WfpCondition.RemoteV6(n.Address, 128)))))
+            {
+                problem = "Mihomo 只能连批准的节点 IP:端口:协议";
+            }
+            else if (connect && owner == ProgramRole.Cpa && !(request.CpaToMihomo && rest.Length == 3 && rest.Contains(new WfpCondition.RemoteV4(System.Net.IPAddress.Loopback, 32))
+                && rest.Contains(new WfpCondition.Protocol(6)) && rest.Contains(new WfpCondition.RemotePort(request.RelayPort != 0 ? request.RelayPort : request.MihomoPort))))
+            {
+                problem = "反代只能 TCP 连 127.0.0.1:本工作区反代入口";
+            }
+            else if (!connect && !(spec.Layer == WfpNative.AcceptV4 && rest.Length == 2 && rest.Contains(new WfpCondition.RemoteV4(System.Net.IPAddress.Parse("127.0.0.0"), 8))
+                && rest.OfType<WfpCondition.LocalPorts>().Any(l => l.Low == l.High && acceptPorts.Contains(l.Low))))
+            {
+                problem = "接受只能是回环来源、单个请求端口";
+            }
+
+            if (problem is not null && permitViolations++ == 0)
+            {
+                firstViolation = $"{problem}：{spec.Name} 层={spec.Layer} 条件={string.Join(", ", spec.Conditions)}";
+            }
+        }
+    }
+
+    Check($"属性：2 万组随机策略/请求生成 {permitCount} 条放行，全部不宽于设计（浏览器只连本工作区入口、Mihomo 只连批准节点、接受只限回环）"
+        + (permitViolations > 0 ? $"；{permitViolations} 个反例，首个：{firstViolation}" : ""), permitViolations == 0 && permitCount > 10_000);
+}
+
+// rules 输出契约（疑点 1：以前 rules 把全部规则列成 residue，同时 intact=true）。
+// 属性：随机缺/改/外来组合下，键恰好是契约那 7 个，intact ⇔ 三张表都空，没有 residue。
+{
+    Random rng = new(20261209); // 固定种子，可复现
+    int contractBad = 0; // 违反契约的次数
+    string? firstContract = null; // 第一个反例
+    for (int i = 0; i < 5000; i++)
+    {
+        List<string> missing = [.. Enumerable.Range(0, rng.Next(3)).Select(n => $"m{n}")]; // 缺
+        List<string> changed = [.. Enumerable.Range(0, rng.Next(3)).Select(n => $"c{n}")]; // 被改
+        List<WfpFilterInfo> foreign = [.. Enumerable.Range(0, rng.Next(3)).Select(n =>
+            new WfpFilterInfo(Guid.NewGuid(), (ulong)n, $"f{n}", Guid.Empty, Guid.Empty, null, 0, 0, 0))]; // 外来
+        int expected = rng.Next(1, 80); // 预期
+        RuleReport report = new(missing, changed, foreign, rng.Next(expected + 1), rng.Next(expected + 1), expected);
+        JsonObject json = report.ToJson(); // 输出
+        bool empty = missing.Count + changed.Count + foreign.Count == 0; // 三张表都空
+        bool ok = json.Select(p => p.Key).Order().SequenceEqual(RuleReport.JsonKeys.Order())
+            && json["intact"]!.GetValue<bool>() == empty
+            && json["missing"]!.AsArray().Count == missing.Count
+            && json["changed"]!.AsArray().Count == changed.Count
+            && json["foreign"]!.AsArray().Count == foreign.Count
+            && json["expected"]!.GetValue<int>() == expected; // 本组是否符合契约
+        if (!ok && contractBad++ == 0)
+        {
+            firstContract = json.ToJsonString();
+        }
+    }
+
+    Check("属性：rules 输出 5000 组随机缺/改/外来，键恰好是契约 7 个、intact ⇔ 三表皆空、无 residue"
+        + (contractBad > 0 ? $"；{contractBad} 个反例，首个：{firstContract}" : ""), contractBad == 0);
+}
+
+// —— O1：workspace.json 在私有配置目录，旧位置迁移一次、之后不认 ——
+{
+    string data = Path.Combine(Path.GetTempPath(), "airlite-guardunit-ws-" + Guid.NewGuid().ToString("N")[..8]); // 临时数据根
+    try
+    {
+        WorkspaceStore store = new(data); // 工作区库
+        JsonObject made = store.Create(new JsonObject { ["name"] = "单测" }); // 新工作区
+        string id = made["id"]!.GetValue<string>(); // 它的 id
+        string config = store.ConfigDirectoryOf(id), legacyDir = store.DirectoryOf(id); // 新旧位置
+        Check("新建：配置写在 Data\\config\\workspaces，资料目录里没有 workspace.json",
+            File.Exists(Path.Combine(config, "workspace.json")) && !File.Exists(Path.Combine(legacyDir, "workspace.json"))
+            && config.StartsWith(Path.Combine(data, "config"), StringComparison.OrdinalIgnoreCase));
+
+        System.Security.AccessControl.DirectorySecurity acl = new DirectoryInfo(Path.Combine(data, "config")).GetAccessControl(); // 配置根 ACL
+        List<System.Security.AccessControl.FileSystemAccessRule> rules = [.. acl
+            .GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+            .Cast<System.Security.AccessControl.FileSystemAccessRule>()]; // 规则
+        string self = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value; // 自身（服务时是 SYSTEM）
+        Check("配置根是受保护 DACL：不继承上级，只给 SYSTEM 和 Guard 自身（服务时普通用户进程无权写）",
+            acl.AreAccessRulesProtected && rules.Count > 0
+            && rules.All(r => r.IdentityReference.Value == "S-1-5-18" || r.IdentityReference.Value == self));
+
+        // 模拟旧版：配置和出口历史在资料目录里，还没迁移
+        byte[] original = File.ReadAllBytes(Path.Combine(config, "workspace.json")); // 原内容
+        File.WriteAllText(Path.Combine(config, "exit-history.jsonl"), "{\"ip\":\"203.0.113.9\"}\n");
+        File.Move(Path.Combine(config, "workspace.json"), Path.Combine(legacyDir, "workspace.json"));
+        File.Move(Path.Combine(config, "exit-history.jsonl"), Path.Combine(legacyDir, "exit-history.jsonl"));
+        Directory.Delete(config);
+        File.Delete(Path.Combine(data, "config", "workspaces.migrated"));
+        string badDir = Path.Combine(data, "workspaces", "ws-0000000b"); // id 和内容不一致的旧配置
+        Directory.CreateDirectory(badDir);
+        File.WriteAllText(Path.Combine(badDir, "workspace.json"), made.ToJsonString());
+        string junkDir = Path.Combine(data, "workspaces", "not-an-id"); // 目录名不合法
+        Directory.CreateDirectory(junkDir);
+        File.WriteAllText(Path.Combine(junkDir, "workspace.json"), "{");
+
+        store = new WorkspaceStore(data);
+        Check("迁移：旧配置原样搬进配置目录、出口历史一起搬、旧文件删掉",
+            File.ReadAllBytes(Path.Combine(config, "workspace.json")).SequenceEqual(original)
+            && File.ReadAllText(Path.Combine(config, "exit-history.jsonl")).Contains("203.0.113.9")
+            && !File.Exists(Path.Combine(legacyDir, "workspace.json")) && !File.Exists(Path.Combine(legacyDir, "exit-history.jsonl"))
+            && store.Get(id)["name"]!.GetValue<string>() == "单测");
+        Check("迁移：不合格的旧配置（id 对不上、目录名不合法、坏 JSON）原地保留、不加载",
+            File.Exists(Path.Combine(badDir, "workspace.json")) && File.Exists(Path.Combine(junkDir, "workspace.json"))
+            && store.List().Count == 1);
+
+        store = new WorkspaceStore(data);
+        Check("迁移幂等：再启动一次内容不变、列表不变",
+            File.ReadAllBytes(Path.Combine(config, "workspace.json")).SequenceEqual(original) && store.List().Count == 1);
+
+        // 迁移完成后，同用户程序往资料目录放配置：改已有工作区、凭空造一个
+        JsonObject tampered = made.DeepClone().AsObject(); // 篡改版
+        tampered["exitPolicy"] = "any";
+        File.WriteAllText(Path.Combine(legacyDir, "workspace.json"), tampered.ToJsonString());
+        string plantId = "ws-0badc0de"; // 凭空造的
+        Directory.CreateDirectory(Path.Combine(data, "workspaces", plantId));
+        tampered["id"] = plantId;
+        File.WriteAllText(Path.Combine(data, "workspaces", plantId, "workspace.json"), tampered.ToJsonString());
+        store = new WorkspaceStore(data);
+        WorkspaceStore final = store; // 闭包用
+        Check("迁移后旧位置放的配置一律不认：已有工作区不被改，凭空造的不出现",
+            store.Get(id)["exitPolicy"]!.GetValue<string>() == made["exitPolicy"]!.GetValue<string>()
+            && store.List().Count == 1 && ThrowsAny(() => final.Get(plantId)));
+    }
+    finally
+    {
+        Directory.Delete(data, recursive: true);
+    }
+}
+
+// —— O1：私有目录不能被同用户程序抢先占位（Data 用户可写，升级时 Data\config 是新建的）——
+{
+    System.Security.Principal.SecurityIdentifier me = System.Security.Principal.WindowsIdentity.GetCurrent().User!; // 自身
+    System.Security.Principal.SecurityIdentifier Sid(string value) => new(value);
+    Check("所有者可信：SYSTEM、Administrators、Guard 自身",
+        SecureStore.IsTrustedOwner(Sid("S-1-5-18"), me) && SecureStore.IsTrustedOwner(Sid("S-1-5-32-544"), me)
+        && SecureStore.IsTrustedOwner(me, me));
+    Random sidRandom = new(5150); // 固定种子
+    int trustedOther = 0; // 不该可信却可信的
+    for (int i = 0; i < 20000; i++)
+    {
+        // 随机的本机/域用户、内置组、服务 SID（排除 SYSTEM、Administrators 和自身）
+        string value = (sidRandom.Next(4)) switch
+        {
+            0 => $"S-1-5-21-{sidRandom.Next()}-{sidRandom.Next()}-{sidRandom.Next()}-{sidRandom.Next(500, 100000)}",
+            1 => $"S-1-5-32-{sidRandom.Next(545, 600)}",
+            2 => $"S-1-5-{sidRandom.Next(1, 18)}",
+            _ => $"S-1-5-80-{sidRandom.Next()}-{sidRandom.Next()}",
+        };
+        if (value != me.Value && SecureStore.IsTrustedOwner(Sid(value), me))
+        {
+            trustedOther++;
+        }
+    }
+
+    Check("属性：2 万个其他 SID（普通用户、Users 等内置组、服务）当所有者一律不可信", trustedOther == 0);
+    Check("读不到所有者算不可信", !SecureStore.IsTrustedOwner(null, me));
+
+    string sandbox = Path.Combine(Path.GetTempPath(), "airlite-guardunit-squat-" + Guid.NewGuid().ToString("N")[..8]); // 沙盒
+    try
+    {
+        string data = Path.Combine(sandbox, "Data"), lure = Path.Combine(sandbox, "lure"); // 数据根、攻击者的目录
+        Directory.CreateDirectory(data);
+        Directory.CreateDirectory(lure);
+        File.WriteAllText(Path.Combine(lure, "keep.txt"), "攻击者的目录");
+        string config = Path.Combine(data, "config"); // 私有配置根
+        using (System.Diagnostics.Process mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "cmd.exe", $"/c mklink /J \"{config}\" \"{lure}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+        {
+            mklink.WaitForExit();
+        }
+
+        bool planted = new DirectoryInfo(config).LinkTarget is not null; // 联接点放好了
+        WorkspaceStore store = new(data); // Guard 启动
+        JsonObject made = store.Create(new JsonObject { ["name"] = "占位测试" }); // 新工作区
+        DirectoryInfo real = new(config); // 现在的配置根
+        Check("抢先放联接点 Data\\config → 攻击者目录：Guard 挪开它、新建真目录，配置不落进攻击者目录",
+            planted && real.LinkTarget is null && !real.Attributes.HasFlag(FileAttributes.ReparsePoint)
+            && File.Exists(Path.Combine(store.ConfigDirectoryOf(made["id"]!.GetValue<string>()), "workspace.json"))
+            && Directory.GetFileSystemEntries(lure).Length == 1 && File.Exists(Path.Combine(lure, "keep.txt"))
+            && !new DirectoryInfo(lure).GetAccessControl().AreAccessRulesProtected
+            && Directory.GetDirectories(data, "config.untrusted-*").Length == 1);
+    }
+    finally
+    {
+        foreach (string link in Directory.Exists(Path.Combine(sandbox, "Data"))
+            ? Directory.GetDirectories(Path.Combine(sandbox, "Data"), "config.untrusted-*") : [])
+        {
+            Directory.Delete(link); // 只删链接本身
+        }
+
+        Directory.Delete(sandbox, recursive: true);
+    }
+}
+
+// —— 环境闸门：随机操作序列对照参考模型 ——
+{
+    Random random = new(20261210); // 固定种子，可复现
+    int broken = 0; // 违反不变量的次数
+    for (int round = 0; round < 2000; round++)
+    {
+        EnvGate gate = new(); // 被测
+        long generation = 0; // 模型：环境版本
+        bool modelPass = false; // 模型：是否通过
+        long passedAt = -1; // 模型：通过时所在的版本
+        List<long> pending = []; // 已 Begin 还没交回的轮次
+        for (int step = 0; step < 40; step++)
+        {
+            bool before = gate.Passed; // 操作前是否通过
+            int op = random.Next(3); // 0 Begin，1 Invalidate，2 Report
+            if (op == 0)
+            {
+                pending.Add(gate.Begin());
+            }
+            else if (op == 1)
+            {
+                (bool lockNow, int recheck) = gate.Invalidate("变了", DateTime.Now);
+                generation++;
+                modelPass = false;
+                broken += lockNow != before || recheck != EnvGate.SettleMs || gate.Passed ? 1 : 0;
+            }
+            else if (pending.Count > 0)
+            {
+                int index = random.Next(pending.Count); // 交回哪一轮
+                long started = pending[index]; // 该轮版本
+                pending.RemoveAt(index);
+                bool ok = random.Next(2) == 0; // 本轮结果
+                (bool lockNow, int? recheck) = gate.Report(started, ok, "没过", DateTime.Now);
+                if (started == generation)
+                {
+                    modelPass = ok;
+                    passedAt = ok ? generation : passedAt;
+                    broken += ok ? (recheck is null ? 0 : 1) : (recheck is >= EnvGate.MinBackoffMs and <= EnvGate.MaxBackoffMs ? 0 : 1);
+                }
+                else
+                {
+                    broken += recheck == EnvGate.SettleMs && gate.Passed == before ? 0 : 1; // 过期结果不改状态
+                }
+
+                broken += lockNow != (before && !gate.Passed) ? 1 : 0;
+            }
+
+            broken += gate.Passed != modelPass ? 1 : 0;
+            broken += gate.Passed && passedAt != generation ? 1 : 0; // 通过 ⇒ 最后一次变化之后有一轮完整检测全过
+        }
+    }
+
+    Check("环境闸门：只有“开始到结束环境没变且全过”才通过；只在通过→不通过时要求锁死（2000 组随机序列）", broken == 0);
+    bool monotonic = Enumerable.Range(1, 200).All(n => EnvGate.Backoff(n) <= EnvGate.Backoff(n + 1)
+        && EnvGate.Backoff(n) >= EnvGate.MinBackoffMs && EnvGate.Backoff(n) <= EnvGate.MaxBackoffMs); // 退避单调且有界
+    Check("环境闸门：退避 5s 起、单调不减、60s 封顶", monotonic && EnvGate.Backoff(1) == 5000 && EnvGate.Backoff(3) == 20000 && EnvGate.Backoff(int.MaxValue) == 60000);
+    EnvGate fresh = new(); // 刚启动
+    Check("环境闸门：刚启动是 checking，不算通过", fresh.State == "checking" && !fresh.Passed);
+}
+
+// —— 用量解析 ——
+{
+    JsonObject usage = UsageParser.Parse("{\"five_hour\":{\"utilization\":42.5,\"resets_at\":\"2026-12-10T08:00:00Z\"},\"seven_day\":{\"utilization\":180}}");
+    Check("用量：5 小时读出百分比和恢复时间", usage["fiveHour"]?["percent"]?.GetValue<double>() == 42.5 && usage["fiveHour"]?["resetsAt"]?.ToString().StartsWith("2026-12-10T08:00:00") == true);
+    Check("用量：超过 100 截到 100，缺恢复时间为 null", usage["sevenDay"]?["percent"]?.GetValue<double>() == 100 && usage["sevenDay"]?["resetsAt"] is null);
+    Random fuzz = new(7); // 乱码输入
+    const string Alphabet = "{}[]\":,0123456789.-abcdefhinorstu_ "; // 乱码字符表
+    bool neverThrows = true; // 从不抛
+    for (int i = 0; i < 3000; i++)
+    {
+        char[] junk = Enumerable.Range(0, fuzz.Next(0, 40)).Select(_ => Alphabet[fuzz.Next(Alphabet.Length)]).ToArray(); // 随机正文
+        try
+        {
+            JsonObject parsed = UsageParser.Parse(new string(junk)); // 结果
+            neverThrows &= parsed["fiveHour"] is null or JsonObject;
+        }
+        catch (Exception)
+        {
+            neverThrows = false;
+        }
+    }
+
+    Check("用量：3000 组乱码输入都不抛、缺的项为 null", neverThrows && UsageParser.Parse("null")["fiveHour"] is null);
+}
+
+Console.WriteLine($"通过 {passed}，失败 {failed}");
+return failed == 0 ? 0 : 1;

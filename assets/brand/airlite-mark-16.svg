@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- 16px 版：底铺满、盾形只留直边和一段斜边，两扇门各 4px，中间 2px 绿缝；右扇不透明，保证对比。 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5B9BFF"/>
+      <stop offset="1" stop-color="#2B55D6"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="16" height="16" rx="3.5" fill="url(#bg)"/>
+  <path d="M7 3 H3 V8 L7 13 Z" fill="#FFFFFF"/>
+  <path d="M9 3 H13 V8 L9 13 Z" fill="#FFFFFF" opacity="0.9"/>
+  <rect x="7" y="5" width="2" height="6" fill="#3EE08A"/>
+</svg>

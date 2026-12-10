@@ -1,0 +1,44 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>AirLite</AssemblyName>
+    <RootNamespace>AirLite.Gui</RootNamespace>
+    <!-- 版本号在 src\Directory.Build.props 统一设置 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- 程序图标（资源管理器、任务栏、快捷方式都用它）：assets\brand\airlite.ico 由 tools\brand\build-icons.cs 从 SVG 生成 -->
+    <ApplicationIcon>..\..\assets\brand\airlite.ico</ApplicationIcon>
+    <!-- 声明 PerMonitorV2：每个显示器按各自缩放清晰显示，浏览器容器随 DPI 变化重排 -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WFO0003 是给 WinForms 入口的建议；本程序入口是 WPF（WinForms 只用托盘气泡），DPI 只能在清单里声明 -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <!-- 关掉 DOTNET_STARTUP_HOOKS：否则同用户程序设个环境变量就能把代码注入本进程，冒用它在 Guard 那里的身份 -->
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 托盘气泡要用 WinForms 的 NotifyIcon；它的命名空间不自动引入，免得和 WPF 的类型重名 -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+    <!-- 云功能（更新、备份、登录）用 HttpClient；WPF 项目默认不引入这个命名空间 -->
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 自己写 Main（命令行模式和界面模式分流），所以 App.xaml 不当入口，只当资源页 -->
+    <ApplicationDefinition Remove="App.xaml" />
+    <Page Include="App.xaml" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 托盘图标按实际尺寸取对应的那一帧再加状态点，所以整份 .ico 也嵌进程序 -->
+    <EmbeddedResource Include="..\..\assets\brand\airlite.ico" LogicalName="AirLite.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 迁移页要调的两个脚本跟控制台一起发布（程序目录\tools\migrate\） -->
+    <None Include="..\..\tools\migrate\*.ps1" Link="tools\migrate\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

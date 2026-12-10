@@ -1,0 +1,786 @@
+﻿using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using AirLite.Gui.Pages;
+
+namespace AirLite.Gui;
+
+/// <summary>每个页面都要实现的两个钩子。</summary>
+internal interface IPage
+{
+    /// <summary>页面被切换显示时调用（可在这里拉一次数据）。</summary>
+    void OnShown();
+
+    /// <summary>每次轮询有变化时调用。</summary>
+    /// <param name="snapshot">最新快照。</param>
+    void OnSnapshot(Snapshot snapshot);
+}
+
+/// <summary>
+/// 主窗口外壳：左栏导航（环境检测 / 账号与反代 / 订阅与节点 / 设置）+ 顶栏（页面标题、环境胶囊、全部停止）+ 横幅 + 内容区 + 状态栏。
+/// 进入页（<see cref="EnterView"/>）常驻在内容区，浏览器容器挂在它的浏览器框里；别的页面放在页面区。
+/// 环境闸门在 Guard 里：环境没通过时 Guard 拒绝打开浏览器、拒绝开反代，界面只负责把状态讲清楚。
+/// 后台任务每秒轮询 status、workspace.list、relay.status，绝不在界面线程上等管道；错误一律显示在横幅里，不弹消息框。
+/// 关窗缩到托盘，后台照常运行；托盘菜单可打开、重新检测、开关反代、全部停止、退出。
+/// </summary>
+public partial class MainWindow : Window
+{
+    /// <summary>当前主窗口，页面和 <see cref="SecretView"/> 通过它调用 Guard。</summary>
+    internal static MainWindow Current { get; private set; } = null!;
+
+    /// <summary>页面表：键、标题、图标、页面对象、是否在左栏显示。</summary>
+    private readonly List<(string Key, string Title, string Glyph, UserControl Page, bool InNav)> pages = []; // 页面表
+
+    /// <summary>隐藏页面高亮哪个导航。</summary>
+    private static readonly Dictionary<string, string> NavOf = new() { ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings" }; // 隐藏页归属
+
+    /// <summary>进入页（检测卡 + 浏览器框，常驻）。</summary>
+    private readonly EnterView enter; // 进入页
+
+    /// <summary>各账号的浏览器容器。</summary>
+    private readonly Dictionary<string, BrowserContainer> containers = []; // 浏览器容器
+
+    /// <summary>节点 id → 名字。</summary>
+    private Dictionary<string, string> nodeNames = []; // 节点名
+
+    /// <summary>上次拉节点名的时刻。</summary>
+    private DateTime nodesAt = DateTime.MinValue; // 拉节点名时刻
+
+    /// <summary>托盘图标（关窗后留在这里）。</summary>
+    private readonly Tray tray = new(); // 托盘
+
+    /// <summary>系统通知（托盘气泡）。</summary>
+    private readonly Notifier notifier; // 系统通知
+
+    /// <summary>正在真正退出：不再拦关窗。</summary>
+    private bool exiting; // 退出中
+
+    /// <summary>本次运行是否已提示过“还在托盘里运行”。</summary>
+    private bool trayHinted; // 已提示托盘
+
+    /// <summary>正在登记控制台。</summary>
+    private bool attaching; // 登记中
+
+    /// <summary>本次运行是否已发过一次 check.run（打开软件自动检测）。</summary>
+    private bool envKicked; // 已自动检测
+
+    /// <summary>导航按钮。</summary>
+    private readonly Dictionary<string, Button> navButtons = []; // 导航按钮
+
+    /// <summary>深浅切换按钮。</summary>
+    private readonly Button btnTheme; // 深浅切换
+
+    /// <summary>告警条现在针对的账号；全局警报为空串；没有告警为 null。</summary>
+    private string? alertId; // 告警对象
+
+    /// <summary>当前页面键。</summary>
+    private string currentKey = ""; // 当前页面
+
+    /// <summary>最新快照。</summary>
+    private Snapshot? latest; // 最新快照
+
+    /// <summary>上次推给页面的快照指纹。</summary>
+    private string lastKey = ""; // 上次指纹
+
+    /// <summary>轮询出错信息（连不上 Guard 等）；轮询成功后清空。</summary>
+    private string? pollError; // 轮询错误
+
+    /// <summary>命令出错信息；用户点关闭或下次命令成功后清空。</summary>
+    private string? commandError; // 命令错误
+
+    /// <summary>轮询取消源。</summary>
+    private readonly CancellationTokenSource stop = new(); // 停止轮询
+
+    /// <summary>提示条自动消失计时器。</summary>
+    private readonly DispatcherTimer infoTimer = new() { Interval = TimeSpan.FromSeconds(8) }; // 提示消失计时
+
+    /// <summary>创建主窗口并启动轮询。</summary>
+    public MainWindow()
+    {
+        InitializeComponent();
+        Current = this;
+        notifier = new Notifier(tray);
+        tray.OpenRequested += ShowFromTray;
+        tray.RecheckRequested += () => _ = RecheckAsync();
+        tray.RelayToggleRequested += () => _ = ToggleRelayAsync();
+        tray.LockAllRequested += () => OnStopAll(this, new RoutedEventArgs());
+        tray.ExitRequested += () => _ = ExitAsync();
+        Closing += OnClosingToTray;
+        enter = new EnterView();
+        ContentArea.Children.Insert(0, enter);
+        pages.Add(("env", "环境检测", "", new EnvPage(), true));
+        pages.Add(("accounts", "账号与反代", "", new AccountsPage(), true));
+        pages.Add(("subs", "订阅与节点", "", new LinesPage(), true));
+        pages.Add(("settings", "设置", "", new SettingsPage(), true));
+        pages.Add(("enter", "浏览器", "", enter, false));
+        pages.Add(("new", "添加账号", "", new StartPage(), false));
+        pages.Add(("migrate", "从 AirLock 导入", "", new MigratePage(), false));
+        foreach ((string key, string title, string glyph, UserControl _, bool inNav) in pages.Where(p => p.InNav))
+        {
+            string captured = key; // 闭包用的键
+            StackPanel content = new() { Orientation = Orientation.Horizontal }; // 图标 + 文字
+            content.Children.Add(new TextBlock { Text = glyph, FontSize = 16, Width = 22, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }
+                .Paint(TextBlock.FontFamilyProperty, "FontIcon"));
+            content.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center });
+            Button nav = new() { Content = content, Style = (Style)FindResource("NavButton") }; // 导航按钮
+            Ui.Ids(nav, "nav_" + key, title);
+            nav.Click += (_, _) => Navigate(captured);
+            navButtons[key] = nav;
+            (key == "settings" ? RailBottom : NavPanel).Children.Add(nav);
+        }
+
+        btnTheme = new Button { Style = (Style)FindResource("NavButton") };
+        Ui.Ids(btnTheme, "btnTheme", "切换深浅");
+        btnTheme.Click += (_, _) => UiPrefs.SetTheme(ThemeManager.IsDark ? "light" : "dark");
+        RailBottom.Children.Insert(0, btnTheme);
+        ThemeManager.Applied += PaintThemeButton;
+        ThemeManager.Applied += () => _ = SendThemeAsync();
+        PaintThemeButton();
+        NavPanel.SizeChanged += (_, _) => MoveIndicator(false);
+        RailBottom.SizeChanged += (_, _) => MoveIndicator(false);
+
+        infoTimer.Tick += (_, _) =>
+        {
+            infoTimer.Stop();
+            Motion.To(InfoBar, OpacityProperty, 0, Motion.Base, Motion.Out, null, () => InfoBar.Visibility = Visibility.Collapsed);
+        };
+        SourceInitialized += (_, _) => ThemeManager.PaintTitleBar(this);
+        Deactivated += (_, _) => SecretView.MaskAll();
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized)
+            {
+                SecretView.MaskAll();
+            }
+        };
+        Closed += (_, _) =>
+        {
+            stop.Cancel();
+            notifier.Dispose();
+            tray.Dispose();
+            ThemeManager.Stop();
+            Motion.Stop();
+        };
+        Navigate("env");
+        UpdateChrome();
+        UpdateBanners();
+        _ = Task.Run(() => PollLoopAsync(stop.Token));
+    }
+
+    /// <summary>当前操作的账号（工作区）id。</summary>
+    internal string SelectedId { get; private set; } = ""; // 选中账号
+
+    /// <summary>最新快照；还没拿到返回 null。</summary>
+    internal Snapshot? Latest => latest;
+
+    /// <summary>环境闸门是否通过（没连上 Guard 也算没通过）。</summary>
+    internal bool EnvPassed => latest?.Status.O("env").S("state") == "pass";
+
+    /// <summary>节点名；不知道就返回 id 本身（空 id 返回空串）。</summary>
+    /// <param name="nodeId">节点 id。</param>
+    /// <returns>名字。</returns>
+    internal string NodeName(string nodeId) => nodeNames.GetValueOrDefault(nodeId, nodeId);
+
+    /// <summary>切换页面（也会把明文密钥全部打码）。进入页常驻，切走时只隐藏（浏览器框先由进入页藏好）。</summary>
+    /// <param name="key">页面键：env/accounts/subs/settings/enter/new/migrate。</param>
+    internal void Navigate(string key)
+    {
+        SecretView.MaskAll();
+        bool changed = key != currentKey; // 换页了
+        currentKey = key;
+        Motion.Activate(key);
+        TxtPageTitle.Text = pages.FirstOrDefault(p => p.Key == key).Title ?? "";
+        if (key == "enter")
+        {
+            PageHost.Content = null;
+            PageHost.Visibility = Visibility.Collapsed;
+            enter.Visibility = Visibility.Visible;
+            enter.Shown = true;
+            if (changed)
+            {
+                Motion.To(enter, OpacityProperty, 1, Motion.Page, Motion.Out, 0);
+            }
+        }
+        else
+        {
+            enter.Shown = false; // 先让进入页藏起浏览器框，再隐藏整个进入页
+            enter.Visibility = Visibility.Hidden;
+            UserControl? page = pages.FirstOrDefault(p => p.Key == key).Page; // 目标页面
+            PageHost.Content = page;
+            PageHost.Visibility = Visibility.Visible;
+            (page as IPage)?.OnShown();
+            if (latest is not null)
+            {
+                (page as IPage)?.OnSnapshot(latest);
+            }
+
+            if (changed)
+            {
+                Motion.To(PageHost, OpacityProperty, 1, Motion.Page, Motion.Out, 0);
+                Motion.To(PageMove, TranslateTransform.YProperty, 0, Motion.Page, Motion.Out, 6);
+            }
+        }
+
+        string lit = NavOf.GetValueOrDefault(key, key); // 高亮的导航
+        foreach ((string k, Button nav) in navButtons)
+        {
+            nav.Tag = k == lit ? "on" : null;
+        }
+
+        MoveIndicator(changed);
+        UpdateBanners();
+    }
+
+    /// <summary>左栏指示条滑到高亮的导航按钮旁（220ms）。</summary>
+    /// <param name="animate">播动画。</param>
+    private void MoveIndicator(bool animate)
+    {
+        if (!navButtons.TryGetValue(NavOf.GetValueOrDefault(currentKey, currentKey), out Button? nav) || !nav.IsLoaded)
+        {
+            Dispatcher.BeginInvoke(() => MoveIndicator(false), DispatcherPriority.Loaded);
+            return;
+        }
+
+        UIElement rail = (UIElement)NavIndicator.Parent; // 指示条所在画布
+        double y = nav.TranslatePoint(new Point(0, (nav.ActualHeight - NavIndicator.Height) / 2), rail).Y; // 目标位置
+        bool first = NavIndicator.Opacity == 0; // 第一次出现
+        Motion.Set(NavIndicator, OpacityProperty, 1);
+        Motion.To(NavIndicatorMove, TranslateTransform.YProperty, y, animate && !first ? Motion.Page : 0, Motion.Out);
+    }
+
+    /// <summary>深浅按钮：显示点了会切到哪个。</summary>
+    private void PaintThemeButton()
+    {
+        StackPanel content = new() { Orientation = Orientation.Horizontal }; // 图标 + 文字
+        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "" : "", FontSize = 16, Width = 22, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }
+            .Paint(TextBlock.FontFamilyProperty, "FontIcon"));
+        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "切到浅色" : "切到深色", VerticalAlignment = VerticalAlignment.Center });
+        btnTheme.Content = content;
+    }
+
+    /// <summary>选中一个账号（进入页、告警条按它显示）。</summary>
+    /// <param name="id">工作区 id。</param>
+    internal void Select(string id)
+    {
+        SelectedId = id;
+        UpdateContainers();
+        if (latest is not null)
+        {
+            enter.OnSnapshot(latest);
+        }
+
+        UpdateBanners();
+    }
+
+    /// <summary>
+    /// 打开浏览器：切到进入页，建好（或复用）这个账号的浏览器容器，把容器句柄交给 Guard 打开（检测全由 Guard 做，环境没过 Guard 会拒绝）。
+    /// </summary>
+    /// <param name="id">工作区 id。</param>
+    /// <returns>workspace.open 的响应；失败为 null。</returns>
+    internal async Task<JsonNode?> EnterAsync(string id)
+    {
+        Select(id);
+        Navigate("enter");
+        if (!containers.TryGetValue(id, out BrowserContainer? box))
+        {
+            box = new BrowserContainer();
+            Ui.Ids(box, "browserBox_" + id, "浏览器");
+            containers[id] = box;
+            enter.Frame.Children.Add(box);
+            UpdateContainers();
+        }
+
+        for (int i = 0; i < 40 && box.Hwnd == IntPtr.Zero; i++)
+        {
+            await Task.Delay(50); // 等容器窗口建好
+        }
+
+        if (box.Hwnd == IntPtr.Zero)
+        {
+            ReportError("浏览器容器没建好，没有打开");
+            return null;
+        }
+
+        return await CallAsync(new JsonObject { ["cmd"] = "workspace.open", ["id"] = id, ["parentHwnd"] = box.Hwnd.ToInt64(), ["theme"] = ThemeName() });
+    }
+
+    /// <summary>回到某个账号已经开着的浏览器。</summary>
+    /// <param name="id">工作区 id。</param>
+    internal void ShowBrowser(string id)
+    {
+        Select(id);
+        Navigate("enter");
+    }
+
+    /// <summary>关闭某个账号的浏览器（浏览器先正常关，10 秒后强制），回到账号页。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <returns>异步任务。</returns>
+    internal async Task CloseBrowserAsync(string id)
+    {
+        if (id.Length > 0 && await CallAsync(new JsonObject { ["cmd"] = "workspace.close", ["id"] = id }) is not null)
+        {
+            Info("浏览器已关闭，专属线路已断开");
+            if (currentKey == "enter")
+            {
+                Navigate("accounts");
+            }
+        }
+    }
+
+    /// <summary>当前主题名（给 Guard 转给浏览器外壳）。</summary>
+    /// <returns>dark 或 light。</returns>
+    private static string ThemeName() => ThemeManager.IsDark ? "dark" : "light";
+
+    /// <summary>主题变了：告诉 Guard，开着的浏览器外壳跟着换。发不出去不报错（下次打开时还会带上主题）。</summary>
+    /// <returns>异步任务。</returns>
+    private static async Task SendThemeAsync()
+    {
+        JsonObject request = new() { ["cmd"] = "ui.theme", ["theme"] = ThemeName() }; // 在界面线程取主题
+        try
+        {
+            await Task.Run(() => GuardClient.CallAsync(request));
+        }
+        catch (Exception error)
+        {
+            UiLog.Write("主题同步给 Guard 失败：" + error.Message);
+        }
+    }
+
+    /// <summary>浏览器框显示或隐藏后（进入页调用）：刷新容器。</summary>
+    internal void OnFrameChanged() => UpdateContainers();
+
+    /// <summary>浏览器框里只显示选中账号的容器，其它容器隐藏（浏览器进程照常运行）。</summary>
+    private void UpdateContainers()
+    {
+        foreach ((string id, BrowserContainer box) in containers)
+        {
+            box.Visibility = id == SelectedId ? Visibility.Visible : Visibility.Hidden;
+        }
+    }
+
+    /// <summary>刷新外壳：环境胶囊、状态栏、托盘。</summary>
+    private void UpdateChrome()
+    {
+        JsonObject? env = latest?.Status.O("env"); // 环境闸门
+        (string envText, Tone envTone) = EnvSummary(env, latest is null);
+        EnvText.Text = envText;
+        EnvDot.Paint(Shape.FillProperty, envTone.Ink);
+        System.Windows.Automation.AutomationProperties.SetName(EnvPill, envText);
+        StatusEnv.Text = envText;
+        StatusEnvDot.Paint(Shape.FillProperty, envTone.Ink);
+        if (latest is null)
+        {
+            StatusRelay.Text = "反代 —";
+            StatusBrowsers.Text = "浏览器 —";
+            tray.Show(TrayState.Idle, "AirLite · 正在连接 Guard");
+            return;
+        }
+
+        List<JsonObject> configs = latest.Configs.Where(c => !Snapshot.IsDiscarded(c)).ToList(); // 在用的账号
+        if (SelectedId.Length > 0 && !configs.Any(c => c.S("id") == SelectedId))
+        {
+            SelectedId = "";
+        }
+
+        if (configs.Any(c => c.S("nodeId").Length > 0 && !nodeNames.ContainsKey(c.S("nodeId"))) && DateTime.Now - nodesAt > TimeSpan.FromSeconds(30))
+        {
+            nodesAt = DateTime.Now;
+            _ = LoadNodeNamesAsync();
+        }
+
+        JsonObject? relay = latest.Relay; // 反代
+        StatusRelay.Text = RelaySummary(relay);
+        int open = latest.Sessions.Count; // 开着的浏览器
+        StatusBrowsers.Text = $"浏览器 {open} 个开着";
+        tray.SetRelay(relay?.B("enabled") == true, EnvPassed || relay?.B("enabled") == true);
+        UpdateTray(configs, env, envText);
+    }
+
+    /// <summary>环境闸门的一句话状态。</summary>
+    /// <param name="env">status.env。</param>
+    /// <param name="disconnected">还没连上 Guard。</param>
+    /// <returns>(文字, 色调)。</returns>
+    internal static (string Text, Tone Tone) EnvSummary(JsonObject? env, bool disconnected)
+    {
+        if (disconnected || env is null)
+        {
+            return ("正在连接 Guard", Tone.Idle);
+        }
+
+        return env.S("state") switch
+        {
+            "pass" => ("环境正常", Tone.Ok),
+            "fail" => ("环境异常 · 已锁死", Tone.Bad),
+            _ => ("正在检测环境", Tone.Warn),
+        };
+    }
+
+    /// <summary>反代的一句话状态。</summary>
+    /// <param name="relay">relay.status。</param>
+    /// <returns>文字。</returns>
+    internal static string RelaySummary(JsonObject? relay)
+    {
+        if (relay is null)
+        {
+            return "反代 —";
+        }
+
+        if (!relay.B("configured"))
+        {
+            return "反代 没装";
+        }
+
+        if (!relay.B("enabled"))
+        {
+            return "反代 已关";
+        }
+
+        return relay.B("running") ? $"反代 运行中 · 端口 {relay.I("port")}" : "反代 已开 · 等账号浏览器打开";
+    }
+
+    /// <summary>拉 lines.list 的节点名。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task LoadNodeNamesAsync()
+    {
+        List<JsonObject>? nodes = await NodeChoices.LoadAsync(); // 节点
+        if (nodes is not null)
+        {
+            nodeNames = nodes.ToDictionary(n => n.S("id"), n => n.S("name").Length > 0 ? n.S("name") : n.S("id"));
+            lastKey = ""; // 节点名到了：下一轮重画页面
+        }
+    }
+
+    /// <summary>向 Guard 登记本控制台进程（Guard 重启后会重新登记）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task AttachAsync()
+    {
+        attaching = true;
+        try
+        {
+            await CallAsync(new JsonObject { ["cmd"] = "console.attach" });
+        }
+        finally
+        {
+            attaching = false;
+        }
+    }
+
+    /// <summary>重新检测环境（环境页按钮、托盘菜单）。</summary>
+    /// <returns>check.run 的响应；失败为 null。</returns>
+    internal async Task<JsonNode?> RecheckAsync()
+    {
+        JsonNode? data = await CallAsync(new JsonObject { ["cmd"] = "check.run" }); // 响应
+        if (data is not null)
+        {
+            Info(data.O("env").S("state") == "pass" ? "环境检测通过" : $"环境检测没通过：{data.O("env").S("reason")}");
+        }
+
+        return data;
+    }
+
+    /// <summary>开关反代（托盘菜单）：环境没过时 Guard 会拒绝开。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task ToggleRelayAsync()
+    {
+        bool on = latest?.Relay?.B("enabled") != true; // 要开还是关
+        if (await CallAsync(new JsonObject { ["cmd"] = "relay.set", ["enabled"] = on }) is not null)
+        {
+            Info(on ? "反代已开启" : "反代已关闭");
+        }
+    }
+
+    /// <summary>顶栏环境胶囊：去环境检测页。</summary>
+    private void OnEnvPill(object sender, RoutedEventArgs e) => Navigate("env");
+
+    /// <summary>顶栏“全部停止”：立刻关掉所有浏览器和专属线路。</summary>
+    private async void OnStopAll(object sender, RoutedEventArgs e)
+    {
+        if (await CallAsync(new JsonObject { ["cmd"] = "lock-all" }) is not null)
+        {
+            Info("已全部停止");
+        }
+    }
+
+    /// <summary>关窗：设置为“缩到托盘”时只藏窗口（后台照常运行），否则走退出（先锁定全部）。</summary>
+    /// <param name="sender">窗口。</param>
+    /// <param name="e">可取消的关闭参数。</param>
+    private void OnClosingToTray(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (exiting)
+        {
+            return;
+        }
+
+        e.Cancel = true;
+        if (!UiPrefs.CloseToTray)
+        {
+            _ = ExitAsync();
+            return;
+        }
+
+        SecretView.MaskAll();
+        Hide();
+        if (!trayHinted)
+        {
+            trayHinted = true;
+            tray.Balloon("AirLite 还在后台运行", "环境检测和反代照常运行；右键托盘图标可重新检测、开关反代或退出", false);
+        }
+    }
+
+    /// <summary>从托盘把窗口亮出来（托盘“打开主界面”、双击图标、再点桌面快捷方式）。</summary>
+    internal void ShowFromTray()
+    {
+        if (exiting)
+        {
+            return;
+        }
+
+        Show();
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        Activate();
+    }
+
+    /// <summary>真正退出：先叫 Guard 锁定全部（浏览器、出口、反代入口都关掉），再关窗结束进程。Guard 连不上也照样退出。</summary>
+    /// <returns>异步任务。</returns>
+    internal async Task ExitAsync()
+    {
+        if (exiting)
+        {
+            return;
+        }
+
+        exiting = true;
+        Hide();
+        await CallAsync(new JsonObject { ["cmd"] = "lock-all" });
+        Close();
+    }
+
+    /// <summary>托盘颜色和悬停文字：环境优先，其次是各账号里最要紧的状态。</summary>
+    /// <param name="configs">在用的账号配置。</param>
+    /// <param name="env">status.env。</param>
+    /// <param name="envText">环境一句话。</param>
+    private void UpdateTray(List<JsonObject> configs, JsonObject? env, string envText)
+    {
+        string envState = env.S("state"); // 环境状态
+        if (envState != "pass")
+        {
+            tray.Show(envState == "fail" ? TrayState.Bad : TrayState.Warn, $"AirLite · {envText}");
+            return;
+        }
+
+        List<Gate> gates = configs.Select(c => GateLogic.Decide(latest?.Status, c.S("id"), true)).ToList(); // 各账号状态
+        TrayState state = GateLogic.TrayOf(gates); // 托盘状态
+        int open = gates.Count(g => g == Gate.Open); // 已放行数
+        string text = state switch // 悬停文字
+        {
+            TrayState.Bad => "有账号要处理",
+            TrayState.Warn => "账号检测中",
+            TrayState.Ok when open == 0 => "反代线路在用",
+            TrayState.Ok => $"{open} 个浏览器已放行",
+            _ => "环境正常",
+        };
+        tray.Show(state == TrayState.Idle ? TrayState.Ok : state, $"AirLite · {text} · {RelaySummary(latest?.Relay)}");
+    }
+
+    /// <summary>发命令给 Guard（后台线程跑，不卡界面）。失败时在横幅显示错误并返回 null。</summary>
+    /// <param name="request">请求。</param>
+    /// <returns>响应 data；没有 data 时返回空对象；失败返回 null。</returns>
+    internal async Task<JsonNode?> CallAsync(JsonObject request)
+    {
+        try
+        {
+            JsonNode? data = await Task.Run(() => GuardClient.CallAsync(request)); // 响应
+            commandError = null;
+            UpdateBanners();
+            return data ?? new JsonObject();
+        }
+        catch (Exception error)
+        {
+            ReportError($"{request["cmd"]} 失败：{error.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>在红色横幅显示错误。</summary>
+    /// <param name="text">说明。</param>
+    internal void ReportError(string text)
+    {
+        commandError = text;
+        UpdateBanners();
+    }
+
+    /// <summary>浮出一条提示，8 秒后自动消失。</summary>
+    /// <param name="text">说明。</param>
+    internal void Info(string text)
+    {
+        TxtInfo.Text = text;
+        bool appearing = InfoBar.Visibility != Visibility.Visible; // 新出现
+        InfoBar.Visibility = Visibility.Visible;
+        Motion.To(InfoBar, OpacityProperty, 1, appearing ? Motion.Base : 0, Motion.Out, appearing ? 0 : null);
+        Motion.To(InfoMove, TranslateTransform.YProperty, 0, appearing ? Motion.Base : 0, Motion.Out, appearing ? -6 : null);
+        infoTimer.Stop();
+        infoTimer.Start();
+    }
+
+    /// <summary>后台轮询循环：每秒取 status、workspace.list、relay.status。</summary>
+    /// <param name="token">取消令牌。</param>
+    /// <returns>异步任务。</returns>
+    private async Task PollLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            Snapshot? snapshot = null; // 本轮快照
+            string? error = null; // 本轮错误
+            try
+            {
+                JsonNode? status = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "status" }, 8000, token); // 状态
+                JsonNode? list = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "workspace.list" }, 8000, token); // 账号列表
+                JsonNode? relay = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "relay.status" }, 8000, token); // 反代
+                snapshot = new Snapshot(status as JsonObject ?? new JsonObject(), list.Arr("items"), relay as JsonObject);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                error = $"连不上 Guard：{e.Message}";
+            }
+
+            try
+            {
+                await Dispatcher.InvokeAsync(() => ApplyPoll(snapshot, error));
+                await Task.Delay(1000, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>在界面线程应用一轮轮询结果。</summary>
+    /// <param name="snapshot">快照；失败为 null。</param>
+    /// <param name="error">错误；成功为 null。</param>
+    private void ApplyPoll(Snapshot? snapshot, string? error)
+    {
+        pollError = error;
+        if (snapshot is not null)
+        {
+            latest = snapshot;
+            notifier.OnSnapshot(snapshot);
+            UpdateChrome();
+            UpdateContainers();
+            if (snapshot.Key != lastKey)
+            {
+                lastKey = snapshot.Key;
+                enter.OnSnapshot(snapshot); // 进入页常驻：不在眼前也要知道状态（浏览器框的安全规则不依赖页面）
+                if (pages.FirstOrDefault(p => p.Key == currentKey).Page is IPage page && currentKey != "enter")
+                {
+                    page.OnSnapshot(snapshot);
+                }
+            }
+
+            if (!envKicked)
+            {
+                envKicked = true;
+                _ = CallAsync(new JsonObject { ["cmd"] = "check.run" }); // 打开软件自动检测一次环境
+            }
+        }
+
+        TxtConnection.Text = error is null ? "Guard 已连接" : "Guard 未连接";
+        DotConnection.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
+        DotConnection.ToolTip = error is null ? $"管道 {GuardClient.PipeName}" : error;
+        StatusGuard.Text = error is null ? $"Guard 已连接 · {GuardClient.PipeName}" : "Guard 未连接";
+        StatusGuardDot.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
+        if (snapshot is not null && !snapshot.Status.B("consoleAttached") && !attaching)
+        {
+            _ = AttachAsync();
+        }
+
+        UpdateBanners();
+    }
+
+    /// <summary>
+    /// 刷新错误横幅和告警条。告警条两种：全局警报（cmd ack 确认）；或者某个账号熔断待确认、而它的进入页不在眼前
+    /// （在眼前时检测卡上就有“我已确认”，顶栏不重复放）。
+    /// </summary>
+    private void UpdateBanners()
+    {
+        string? text = pollError ?? commandError; // 要显示的错误
+        ErrorBanner.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+        TxtError.Text = text ?? "";
+
+        JsonObject? alert = latest?.Alert; // 全局警报
+        string? target = null; // 告警对象
+        string message = ""; // 告警文字
+        if (pollError is null && alert is not null)
+        {
+            target = "";
+            message = $"要你处理：{alert.S("reason")}　{alert.S("hint")}";
+        }
+        else if (pollError is null && latest is not null)
+        {
+            foreach (JsonObject config in latest.Configs.Where(c => !Snapshot.IsDiscarded(c)))
+            {
+                string id = config.S("id"); // 账号
+                bool inView = id == SelectedId && currentKey == "enter"; // 在眼前
+                JsonObject? stopped = latest.Status.O("lastStops").O(id); // 上次断开
+                if (!inView && latest.Session(id) is null && stopped?.B("needsAck") == true)
+                {
+                    target = id;
+                    message = $"{config.S("name")} 已熔断 · {stopped.S("reason")}　确认后才能重新打开";
+                    break;
+                }
+            }
+        }
+
+        bool appearing = target is not null && AlertBanner.Visibility != Visibility.Visible; // 新出现
+        alertId = target;
+        AlertBanner.Visibility = target is null ? Visibility.Collapsed : Visibility.Visible;
+        TxtAlert.Text = message;
+        if (appearing)
+        {
+            Motion.To(AlertMove, TranslateTransform.YProperty, 0, Motion.State, Motion.Out, -12);
+            Motion.To(AlertBanner, OpacityProperty, 1, Motion.State, Motion.Out, 0);
+        }
+    }
+
+    /// <summary>点关闭：清掉命令错误（连接错误只会在连上后消失）。</summary>
+    /// <param name="sender">按钮。</param>
+    /// <param name="e">事件。</param>
+    private void OnDismissError(object sender, RoutedEventArgs e)
+    {
+        commandError = null;
+        UpdateBanners();
+    }
+
+    /// <summary>告警条“确认”：全局警报发 ack；账号熔断发 workspace.ack。</summary>
+    /// <param name="sender">按钮。</param>
+    /// <param name="e">事件。</param>
+    private async void OnAckAlert(object sender, RoutedEventArgs e)
+    {
+        string? id = alertId; // 告警对象
+        if (id is null)
+        {
+            return;
+        }
+
+        BtnAck.IsEnabled = false;
+        JsonNode? data = await CallAsync(id.Length == 0
+            ? new JsonObject { ["cmd"] = "ack" }
+            : new JsonObject { ["cmd"] = "workspace.ack", ["id"] = id }); // 响应
+        BtnAck.IsEnabled = true;
+        if (data is not null)
+        {
+            Info(data.S("message").Length > 0 ? data.S("message") : id.Length == 0 ? "已确认警报" : "已确认，可以重新打开");
+        }
+    }
+}

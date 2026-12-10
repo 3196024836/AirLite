@@ -1,0 +1,27 @@
+﻿<!-- 自动生成，别手改：tools\brand\build-icons.cs 从 assets\brand\airlite-mark-32.svg 生成（和 32px 程序图标同一份图形） -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DrawingImage x:Key="BrandMark">
+        <DrawingImage.Drawing>
+            <DrawingGroup>
+              <GeometryDrawing Brush="Transparent" Geometry="M0,0 H32 V32 H0 Z" />
+              <GeometryDrawing>
+                <GeometryDrawing.Brush><LinearGradientBrush Opacity="1" StartPoint="0,0" EndPoint="1,1"><GradientStop Offset="0" Color="#5B9BFF" /><GradientStop Offset="1" Color="#2B55D6" /></LinearGradientBrush></GeometryDrawing.Brush>
+                <GeometryDrawing.Geometry><RectangleGeometry Rect="1,1,30,30" RadiusX="7" RadiusY="7" /></GeometryDrawing.Geometry>
+              </GeometryDrawing>
+              <GeometryDrawing>
+                <GeometryDrawing.Brush><SolidColorBrush Color="#FFFFFF" Opacity="1" /></GeometryDrawing.Brush>
+                <GeometryDrawing.Geometry><PathGeometry Figures="M15 6 H10 Q8 6 8 8 V14 C8 19 11 23 15 26 Z" /></GeometryDrawing.Geometry>
+              </GeometryDrawing>
+              <GeometryDrawing>
+                <GeometryDrawing.Brush><SolidColorBrush Color="#FFFFFF" Opacity="0.82" /></GeometryDrawing.Brush>
+                <GeometryDrawing.Geometry><PathGeometry Figures="M17 6 H22 Q24 6 24 8 V14 C24 19 21 23 17 26 Z" /></GeometryDrawing.Geometry>
+              </GeometryDrawing>
+              <GeometryDrawing>
+                <GeometryDrawing.Brush><SolidColorBrush Color="#3EE08A" Opacity="1" /></GeometryDrawing.Brush>
+                <GeometryDrawing.Geometry><RectangleGeometry Rect="15,10,2,12" RadiusX="1" RadiusY="1" /></GeometryDrawing.Geometry>
+              </GeometryDrawing>
+            </DrawingGroup>
+        </DrawingImage.Drawing>
+    </DrawingImage>
+</ResourceDictionary>
