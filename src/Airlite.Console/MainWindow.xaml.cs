@@ -159,6 +159,7 @@ public partial class MainWindow : Window
         ThemeManager.Applied += PaintThemeButton;
         ThemeManager.Applied += () => _ = SendThemeAsync();
         PaintThemeButton();
+        SizeChanged += (_, e) => ApplyRail(e.NewSize.Width < CompactRailBelow);
         NavPanel.SizeChanged += (_, _) => MoveIndicator(false);
         RailBottom.SizeChanged += (_, _) => MoveIndicator(false);
 
@@ -330,6 +331,60 @@ public partial class MainWindow : Window
             .Paint(TextBlock.FontFamilyProperty, "FontIcon"));
         content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "切到浅色" : "切到深色", VerticalAlignment = VerticalAlignment.Center });
         btnTheme.Content = content;
+        ShapeRailButton(btnTheme);
+    }
+
+    /// <summary>窗口比这个窄（设备无关像素）时左栏收成只有图标的窄条，把宽度让给内容（125% / 150% 缩放的笔记本屏常见）。</summary>
+    private const double CompactRailBelow = 1200;
+
+    private bool? compactRail; // 左栏现在是不是窄条（null = 还没定）
+
+    /// <summary>左栏宽窄切换：窄条 64（只有图标，悬停出名字），宽栏 196（图标 + 文字）。只在跨过阈值时动。</summary>
+    /// <param name="compact">要窄条。</param>
+    private void ApplyRail(bool compact)
+    {
+        if (compactRail == compact)
+        {
+            return;
+        }
+
+        compactRail = compact;
+        Resources["RailWidth"] = new GridLength(compact ? 64 : 196);
+        RailDock.Margin = new Thickness(compact ? 8 : 12, 0, compact ? 8 : 12, 0);
+        BrandRow.Orientation = compact ? Orientation.Vertical : Orientation.Horizontal;
+        BrandRow.Margin = compact ? new Thickness(0, 16, 0, 16) : new Thickness(8, 16, 0, 16);
+        BrandRow.HorizontalAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        BrandName.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        GuardMark.Margin = compact ? new Thickness(0, 8, 0, 0) : new Thickness(8, 0, 0, 0);
+        TxtConnection.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        ConnectionRow.HorizontalAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        ConnectionRow.Margin = compact ? new Thickness(0, 8, 0, 16) : new Thickness(8, 8, 0, 16);
+        DotConnection.Width = DotConnection.Height = compact ? 8 : 7;
+        foreach (Button nav in navButtons.Values.Append(btnTheme))
+        {
+            ShapeRailButton(nav);
+        }
+
+        Dispatcher.BeginInvoke(() => MoveIndicator(false), DispatcherPriority.Loaded);
+    }
+
+    /// <summary>按左栏宽窄摆一个导航按钮：窄条只留居中的图标，名字放进悬停提示。</summary>
+    /// <param name="nav">导航按钮（内容是 图标 + 文字）。</param>
+    private void ShapeRailButton(Button nav)
+    {
+        if (nav.Content is not StackPanel { Children.Count: 2 } content || content.Children[0] is not TextBlock icon || content.Children[1] is not TextBlock label)
+        {
+            return;
+        }
+
+        bool compact = compactRail == true; // 窄条
+        label.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+        icon.Margin = new Thickness(0, 0, compact ? 0 : 12, 0);
+        icon.TextAlignment = compact ? TextAlignment.Center : TextAlignment.Left;
+        nav.HorizontalContentAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        nav.Padding = new Thickness(compact ? 0 : 12, 0, compact ? 0 : 12, 0);
+        nav.ToolTip = compact ? label.Text : null;
+        ToolTipService.SetPlacement(nav, System.Windows.Controls.Primitives.PlacementMode.Right);
     }
 
     /// <summary>选中一个账号（进入页、告警条按它显示）。</summary>
@@ -794,7 +849,7 @@ public partial class MainWindow : Window
 
         TxtConnection.Text = error is null ? "Guard 已连接" : "Guard 未连接";
         DotConnection.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
-        DotConnection.ToolTip = error is null ? $"管道 {GuardClient.PipeName}" : error;
+        DotConnection.ToolTip = error is null ? $"Guard 已连接 · 管道 {GuardClient.PipeName}" : "Guard 未连接：" + error;
         StatusGuard.Text = error is null ? $"Guard 已连接 · {GuardClient.PipeName}" : "Guard 未连接";
         StatusGuardDot.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
         if (snapshot is not null && !snapshot.Status.B("consoleAttached") && !attaching)

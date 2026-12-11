@@ -70,3 +70,29 @@ internal static class LockLogic
     public static LockPlay Plan(bool? previous, bool locked, bool reduced) =>
         !locked ? LockPlay.None : previous == false && !reduced ? LockPlay.Drop : LockPlay.Still;
 }
+
+/// <summary>自适应排版（纯逻辑，单元测试直接测）：按可用宽度算卡片列数、要不要把两栏叠成一栏。</summary>
+internal static class LayoutLogic
+{
+    /// <summary>卡片之间的间距。</summary>
+    public const double Gap = 16;
+
+    /// <summary>算卡片列数：每列不窄于 minCard，最多 max 列，也不多于卡片数。</summary>
+    /// <param name="width">可用宽度（设备无关像素）。</param>
+    /// <param name="minCard">每张卡最窄多宽。</param>
+    /// <param name="count">卡片数。</param>
+    /// <param name="max">最多几列。</param>
+    /// <returns>列数（至少 1）。</returns>
+    public static int Columns(double width, double minCard, int count, int max)
+    {
+        int fit = double.IsFinite(width) && width > 0 ? (int)Math.Floor((width + Gap) / (minCard + Gap)) : 1; // 放得下几列
+        return Math.Max(1, Math.Min(Math.Min(fit, max), Math.Max(count, 1)));
+    }
+
+    /// <summary>两栏（左边定宽 + 右边自适应）要不要叠成上下一栏：右栏放不下 minRight 就叠。</summary>
+    /// <param name="width">可用宽度。</param>
+    /// <param name="left">左栏宽。</param>
+    /// <param name="minRight">右栏最窄多宽。</param>
+    /// <returns>要叠成一栏。</returns>
+    public static bool Stack(double width, double left, double minRight) => !(width - left - Gap >= minRight);
+}

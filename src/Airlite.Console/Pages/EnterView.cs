@@ -18,22 +18,7 @@ internal sealed class EnterView : UserControl, IPage
     public const double InnerRadius = 10;
 
     /// <summary>五步：id、名字。</summary>
-    private static readonly (string Id, string Title)[] Steps =
-    [
-        ("rules", "隔离规则"), ("nic", "物理网卡"), ("line", "专属线路"), ("exit", "出口核对"), ("claude", "Claude 环境检测"),
-    ]; // 五步
-
-    /// <summary>Claude 检测各项没过时的一句修法。</summary>
-    private static readonly Dictionary<string, string> Fixes = new()
-    {
-        ["ip"] = "检测站看到的 IP 不是这个账号的出口，说明有流量没走专属线路",
-        ["score"] = "IP 纯净度不够，换更干净的节点（原生/住宅 IP）",
-        ["region"] = "出口地区 Claude 不支持，换支持地区的节点",
-        ["dns"] = "DNS 没走专属线路，换节点或到「检测与修复」修复规则",
-        ["webrtc"] = "WebRTC 暴露了别的地址",
-        ["claude"] = "Claude 拒绝这个 IP，换节点",
-        ["timezone"] = "时区和出口国家对不上",
-    }; // 修法
+    private static readonly (string Id, string Title)[] Steps = CheckRow.BaseSteps; // 五步
 
     private readonly EnterGate enterGate = new(); // 放行开关（点过进入才显示画面）
     private readonly Grid checkLayer = new(); // 检测卡那一层
@@ -53,13 +38,12 @@ internal sealed class EnterView : UserControl, IPage
     private readonly Button btnEnter; // 进入浏览器
     private readonly Button btnStart; // 开始检测
     private readonly Button btnBusy; // 检测中
-    private readonly Button btnBind; // 确认出口
     private readonly Button btnReverify; // 重新检测
     private readonly Button btnRepair; // 去修复
     private readonly Button btnAckStop; // 我已确认
     private readonly Button btnClose; // 关闭浏览器
     private readonly Button btnBack; // 返回账号
-    private readonly StepRow[] rows = Steps.Select(step => new StepRow(step.Id, step.Title)).ToArray(); // 五个常驻检测行（就地更新，不每秒重建，动画才连得上）
+    private readonly CheckRow[] rows = Steps.Select(step => new CheckRow(step.Id, step.Title, "enter")).ToArray(); // 五个常驻检测行（就地更新，不每秒重建，动画才连得上）
     private string rowsFor = ""; // 检测行现在属于哪个账号
     private bool rowsShown; // 检测行已在眼前
     private bool shown; // 进入页在眼前
@@ -84,7 +68,6 @@ internal sealed class EnterView : UserControl, IPage
         btnEnter = Kit.Button("\ue8a7", "进入浏览器", "btnEnter", (_, _) => Reveal(), "LargePrimaryButton");
         btnStart = Kit.Button("\ue768", "开始检测", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
         btnBusy = Kit.Button("\ue895", "检测中…", "btnBusy", (_, _) => { }, "LargeButton");
-        btnBind = Kit.Button("\ue73e", "确认这个出口", "btnBind", async (_, _) => await Ack(), "LargePrimaryButton");
         btnReverify = Kit.Button("\ue72c", "重新检测", "btnReverify", async (_, _) => await Reverify(), "LargePrimaryButton");
         btnRepair = Kit.Button("\ue90f", "去修复", "btnRepair", (_, _) => MainWindow.Current.Navigate("env"), "LargeButton");
         btnAckStop = Kit.Button("\ue73e", "我已确认", "btnAckStop", async (_, _) => await Ack(), "LargePrimaryButton");
@@ -97,7 +80,7 @@ internal sealed class EnterView : UserControl, IPage
         card.Children.Add(sub.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         progressBar.RenderTransform = progressFill;
         card.Children.Add(progressBar);
-        foreach (StepRow row in rows)
+        foreach (CheckRow row in rows)
         {
             stepList.Children.Add(row.Box);
         }
@@ -326,7 +309,6 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Locked => ($"{name}：还没检测", "打开浏览器前会先检测网络和环境，全部通过才能进入"),
             Gate.Checking => ($"{name}：正在检测", "任何一项不过都不放行"),
             Gate.Claude => ($"{name}：Claude 环境检测中", "最后一项：在专属线路里跑 Claude 环境检测"),
-            Gate.Bind => ($"{name}：确认这个出口", "第一次使用这个账号，确认后出口一变就自动断开"),
             Gate.Open => ($"{name}：全部通过", "可以进入浏览器了。用完记得关掉"),
             Gate.Line => ($"{name}：只开着反代线路", "没开浏览器，反代经这个账号的专属线路照常服务。要用浏览器点「检测并打开浏览器」"),
             Gate.Fail when claudeFail => ($"{name}：Claude 环境检测没过", $"已通过 {ok}/{Math.Max(items.Count, 7)}，网络保持断开"),
@@ -342,14 +324,14 @@ internal sealed class EnterView : UserControl, IPage
         {
             rowsFor = id;
             rowsShown = false;
-            foreach (StepRow row in rows)
+            foreach (CheckRow row in rows)
             {
                 row.Reset();
             }
         }
 
         int done = 0; // 已出结果的项数
-        foreach (StepRow row in rows)
+        foreach (CheckRow row in rows)
         {
             JsonObject? step = steps.GetValueOrDefault(row.Id); // 这一步
             string state = step.S("state"); // 状态
@@ -380,17 +362,13 @@ internal sealed class EnterView : UserControl, IPage
         extra.Children.Clear();
         switch (gate)
         {
-            case Gate.Bind:
-                JsonObject? pending = session.O("pendingBind"); // 待确认出口
-                extra.Children.Add(Note("pendingBind", "\ue774", $"出口 {pending.S("ip")} · {pending.S("country")} · {pending.S("asn")}　节点 {MainWindow.Current.NodeName(config.S("nodeId"))}", Tone.Warn));
-                break;
             case Gate.Fail when claudeFail:
                 foreach (JsonObject item in items.Where(i => i.S("state") != "ok"))
                 {
                     bool unknown = item.S("state") == "unknown"; // 无法判定
-                    string fix = unknown ? "页面没读出这一项，按无法判定处理" : Fixes.GetValueOrDefault(item.S("id"), ""); // 修法
+                    string fix = unknown ? "页面没读出这一项，按无法判定处理" : CheckRow.Fixes.GetValueOrDefault(item.S("id"), ""); // 修法
                     extra.Children.Add(Note("claude_" + item.S("id"), unknown ? "\ue9ce" : "\ue711",
-                        $"{item.S("title")}　{item.S("evidence")}{(fix.Length > 0 ? "\n" + fix : "")}", unknown ? Tone.Warn : Tone.Bad));
+                        $"{item.S("title")}　{CheckRow.Measure(item.S("evidence"), item.S("need"))}{(fix.Length > 0 ? "\n" + fix : "")}", unknown ? Tone.Warn : Tone.Bad));
                 }
 
                 break;
@@ -414,7 +392,6 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Empty => [btnBack],
             Gate.Locked => [btnStart, btnBack],
             Gate.Checking or Gate.Claude => [btnBusy, btnClose],
-            Gate.Bind => [btnBind, btnClose],
             Gate.Open => [btnEnter, btnClose],
             Gate.Line => [btnStart, btnBack],
             Gate.Fail when session.B("lineOnly") => [btnStart, btnRepair, btnBack], // 只开线路没过：走浏览器模式重新检测
@@ -428,138 +405,6 @@ internal sealed class EnterView : UserControl, IPage
 
         btnBusy.IsEnabled = false;
         btnStart.IsEnabled = MainWindow.Current.Latest is not null && !(stop?.B("needsAck") ?? false);
-        btnReverify.IsEnabled = session.O("pendingBind") is null;
-    }
-
-    /// <summary>
-    /// 一项检测：状态图标 + 名字 + 说明。常驻对象，状态变化时就地更新：
-    /// 检测中图标外圈转圈并亮起底色，出结果（通过、没过、无法判定）时图标弹一下，没过再抖一下；换账号或首次画出直接到位。
-    /// </summary>
-    private sealed class StepRow
-    {
-        /// <summary>状态图标的边长。</summary>
-        private const double IconSize = 28;
-
-        private readonly string title; // 名字
-        private readonly Border icon = new() { Width = IconSize, Height = IconSize, CornerRadius = new CornerRadius(8) }; // 状态图标底
-        private readonly TextBlock glyph = new() { FontFamily = Ui.IconFont, FontSize = 12, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }; // 图标字
-        private readonly Ring ring = new() { Width = IconSize, Height = IconSize, Thickness = 2.5, Progress = 0.3, Visibility = Visibility.Collapsed, IsHitTestVisible = false }; // 检测中的转圈
-        private readonly ScaleTransform pop = new(1, 1) { CenterX = IconSize / 2, CenterY = IconSize / 2 }; // 弹出缩放
-        private readonly TranslateTransform shake = new(); // 没过时的抖动
-        private readonly TextBlock tail = Ui.Text("", 12, Tone.Idle, true); // 右侧状态字
-        private readonly TextBlock detail = Ui.Text("", 12, Tone.Muted); // 说明
-        private readonly Border box = new(); // 外框
-        private readonly Border glow = new() { CornerRadius = new CornerRadius(8), Opacity = 0, IsHitTestVisible = false }; // 复核扫到时亮一下的底
-        private readonly Loop spin; // 转圈循环（只在检测中、可见、没开减少动效时跑）
-        private string state = ""; // 当前状态
-
-        /// <summary>创建一行。</summary>
-        /// <param name="id">步骤 id。</param>
-        /// <param name="title">名字。</param>
-        public StepRow(string id, string title)
-        {
-            Id = id;
-            this.title = title;
-            RotateTransform rotate = new(); // 转圈用
-            ring.RenderTransformOrigin = new Point(0.5, 0.5);
-            ring.RenderTransform = rotate;
-            ring.Paint(Ring.StrokeProperty, "WarnBrush");
-            spin = new Loop(ring, rotate, RotateTransform.AngleProperty,
-                new DoubleAnimation(0, 360, TimeSpan.FromMilliseconds(Motion.SpinSmall)) { RepeatBehavior = RepeatBehavior.Forever }, "enter", 0, Motion.SpinFrameRate);
-            Grid face = new() { Width = IconSize, Height = IconSize, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }; // 图标位
-            icon.Child = glyph;
-            icon.RenderTransformOrigin = new Point(0.5, 0.5);
-            icon.RenderTransform = new TransformGroup { Children = { pop, shake } };
-            face.Children.Add(icon);
-            face.Children.Add(ring);
-            DockPanel.SetDock(face, Dock.Left);
-            tail.VerticalAlignment = VerticalAlignment.Center;
-            DockPanel.SetDock(tail, Dock.Right);
-            detail.TextWrapping = TextWrapping.Wrap;
-            StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 名字 + 说明
-            words.Children.Add(Ui.Text(title, 14, Tone.Ink_, true));
-            words.Children.Add(detail);
-            DockPanel row = new() { Margin = new Thickness(0, 8, 0, 8) }; // 一行
-            row.Children.Add(face);
-            row.Children.Add(tail);
-            row.Children.Add(words);
-            glow.Paint(Border.BackgroundProperty, "AccentSoftBrush");
-            Grid layers = new(); // 亮底 + 一行
-            layers.Children.Add(glow);
-            layers.Children.Add(row);
-            box.Child = layers;
-            Apply("");
-        }
-
-        /// <summary>步骤 id。</summary>
-        public string Id { get; }
-
-        /// <summary>外框（放进清单）。</summary>
-        public Border Box => box;
-
-        /// <summary>回到“等待”（换账号时调用，不播动画）。</summary>
-        public void Reset()
-        {
-            state = "";
-            Apply("");
-            detail.Text = "";
-            detail.Visibility = Visibility.Collapsed;
-        }
-
-        /// <summary>更新状态；和上次不同才动。首次画出（上次是空）直接到位。</summary>
-        /// <param name="next">新状态（ok、running、fail、undetermined，其余算等待）。</param>
-        /// <param name="note">说明文字。</param>
-        public void Update(string next, string note)
-        {
-            string key = next is "ok" or "running" or "fail" or "undetermined" ? next : "wait"; // 归一
-            bool changed = key != state; // 状态变了
-            bool settled = key is "ok" or "fail" or "undetermined"; // 出了结果
-            bool live = state.Length > 0 && changed; // 亲眼看到的变化（不是首次画出）
-            state = key;
-            Apply(key);
-            Blocks.SwapText(detail, note);
-            detail.Visibility = note.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            if (live && settled && !Motion.Reduced)
-            {
-                Motion.To(pop, ScaleTransform.ScaleXProperty, 1, Motion.State, Motion.Pop, 0.4);
-                Motion.To(pop, ScaleTransform.ScaleYProperty, 1, Motion.State, Motion.Pop, 0.4);
-                if (key == "fail")
-                {
-                    Motion.Shake(shake);
-                }
-            }
-        }
-
-        /// <summary>放行前复核扫到这一项：底亮一下、图标弹一下（减少动效时什么都不做）。</summary>
-        /// <param name="delay">延迟毫秒（逐项错峰）。</param>
-        public void Sweep(int delay)
-        {
-            Motion.Blip(glow, UIElement.OpacityProperty, 0, 1, Motion.Door, delay);
-            Motion.Blip(pop, ScaleTransform.ScaleXProperty, 1, 1.25, Motion.State, delay);
-            Motion.Blip(pop, ScaleTransform.ScaleYProperty, 1, 1.25, Motion.State, delay);
-        }
-
-        /// <summary>按状态换图标、颜色、状态字、转圈。</summary>
-        /// <param name="key">归一后的状态。</param>
-        private void Apply(string key)
-        {
-            (string mark, Tone tone, string word) = key switch
-            {
-                "ok" => ("\ue73e", Tone.Ok, "通过"),
-                "running" => ("\ue895", Tone.Warn, "检测中"),
-                "fail" => ("\ue711", Tone.Bad, "没过"),
-                "undetermined" => ("\ue9ce", Tone.Warn, "无法判定"),
-                _ => ("\ue91f", Tone.Idle, "等待"),
-            };
-            glyph.Text = mark;
-            glyph.Paint(TextBlock.ForegroundProperty, tone.Ink);
-            icon.Paint(Border.BackgroundProperty, tone.Soft);
-            tail.Text = word;
-            tail.Paint(TextBlock.ForegroundProperty, tone.Ink);
-            ring.Visibility = key == "running" ? Visibility.Visible : Visibility.Collapsed;
-            spin.Wanted = key == "running";
-            Ui.Ids(box, "step_" + Id, $"{title}：{word}");
-        }
     }
 
     /// <summary>一条说明（原因、出口、上次断开）。</summary>

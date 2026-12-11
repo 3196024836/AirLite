@@ -2,38 +2,22 @@ using System.IO;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 
 namespace AirLite.Gui.Pages;
 
-/// <summary>订阅页：订阅链接 / Clash YAML / 住宅 IP 三种导入；节点表默认只列合格节点（带分数和延迟），可展开未合格；点一行看每项检测结果。</summary>
+/// <summary>
+/// 订阅页：订阅链接 / Clash YAML / 住宅 IP 三种导入（都要点「导入」才导入，粘贴不会自动导入）；
+/// 右边是「完整检测」进度卡（总进度条 + 通过 / 没过 / 检测中 / 排队计数）和节点清单：
+/// 合格节点在上；未合格的收在可展开的一组里，每个节点一行写着排队 / 检测中第几步 / 通过 / 没过的具体原因，点开看五步和 Claude 七项。
+/// </summary>
 public partial class LinesPage : UserControl, IPage
 {
-    /// <summary>延迟条满格对应的毫秒数。</summary>
-    private const double BarFullMs = 250;
-
-    /// <summary>延迟条宽度（像素）。</summary>
-    private const double BarMaxWidth = 90;
-
     /// <summary>每批测多少个节点。</summary>
     private const int TestChunk = 20;
 
     /// <summary>同时跑几批。</summary>
     private const int TestParallel = 3;
-
-    /// <summary>节点表的一行。</summary>
-    /// <param name="Id">节点 id。</param>
-    /// <param name="Tag">标签（住宅）。</param>
-    /// <param name="Name">节点名。</param>
-    /// <param name="Type">类型。</param>
-    /// <param name="Udp">是否支持 UDP（“是/否”）。</param>
-    /// <param name="UdpMark">UDP 列图标。</param>
-    /// <param name="Result">延迟文字。</param>
-    /// <param name="BarWidth">延迟条宽度。</param>
-    /// <param name="Level">延迟颜色档：ok / warn / bad / none。</param>
-    /// <param name="ScoreText">合格列文字。</param>
-    /// <param name="ScoreLevel">合格列颜色档。</param>
-    /// <param name="Reason">未合格原因。</param>
-    private sealed record NodeRow(string Id, string Tag, string Name, string Type, string Udp, string UdpMark, string Result, double BarWidth, string Level, string ScoreText, string ScoreLevel, string Reason);
 
     /// <summary>一个节点的连通结果。</summary>
     /// <param name="Ok">通没通；null 是没测或 UDP。</param>
@@ -41,43 +25,97 @@ public partial class LinesPage : UserControl, IPage
     /// <param name="Detail">说明。</param>
     private sealed record TestResult(bool? Ok, double Ms, string Detail);
 
-    /// <summary>连通结果：节点 id 到结果。</summary>
-    private readonly Dictionary<string, TestResult> results = []; // 检测结果
+    private readonly Dictionary<string, TestResult> results = []; // 延迟结果
+    private readonly Dictionary<string, NodeView> views = []; // 节点行（跨刷新复用）
+    private readonly System.Windows.Threading.DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromSeconds(1) }; // 完整检测进度（只在检测中才开）
+    private readonly StackPanel restList = new(); // 未合格节点
+    private readonly TextBlock restWord = Ui.Text("", 12, Tone.Muted); // 未合格那组的小结
+    private readonly Fold restFold; // 未合格（可收起）
+    private readonly ScaleTransform fill = new(0, 1); // 总进度条长度
+    private readonly Border bar = new() { Height = 6, CornerRadius = new CornerRadius(3), RenderTransformOrigin = new Point(0, 0.5) }; // 总进度条
+    private readonly TextBlock count = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }; // done / total
+    private readonly TextBlock progressSub = Ui.Text("", 12, Tone.Muted); // 进度说明
+    private readonly ContentControl pillSlot = new() { VerticalAlignment = VerticalAlignment.Center, Focusable = false }; // 状态胶囊
+    private readonly WrapPanel chips = new() { Margin = new Thickness(0, 12, 0, 0) }; // 计数小块
+    private readonly Border progressCard; // 进度卡
+    private List<JsonObject> nodes = []; // 最近读到的节点
+    private JsonNode? status; // 最近读到的检测进度
+    private int sourceCount; // 已有来源个数（给没填名字的新来源起名用）
+    private int lastDone = -1; // 上次轮询时测完的个数（变了就重读节点）
+    private bool testing; // 正在测延迟
+    private bool polling; // 正在读检测进度
+    private bool restTouched; // 用户自己点过未合格那组（之后不再自动开合）
 
-    /// <summary>最近读到的节点。</summary>
-    private List<JsonObject> nodes = []; // 节点列表
-
-    /// <summary>已有来源个数（给没填名字的新来源起名用）。</summary>
-    private int sourceCount; // 来源数
-
-    /// <summary>正在测延迟。</summary>
-    private bool testing; // 检测中
-
-    /// <summary>未合格节点是否展开。</summary>
-    private bool showUnqualified; // 展开未合格
-
-    /// <summary>当前选中的节点 id。</summary>
-    private string selectedId = ""; // 选中节点
-
-    /// <summary>完整检测进度轮询（只在检测中才开）。</summary>
-    private readonly System.Windows.Threading.DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromSeconds(1) }; // 进度计时
-
-    /// <summary>创建页面：订阅框粘贴即导入。</summary>
+    /// <summary>创建页面：进度卡和未合格那组在代码里建。</summary>
     public LinesPage()
     {
         InitializeComponent();
-        DataObject.AddPastingHandler(PwdUrl, OnPasteUrl);
         progressTimer.Tick += async (_, _) => await PollCheckAsync();
+        Cols.SizeChanged += (_, e) => FitColumns(e.NewSize.Width);
+
+        StackPanel restHead = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 8) }; // 未合格标题
+        restHead.Children.Add(Ui.Text("未合格和待检测", 14, Tone.Ink_, true));
+        restWord.Margin = new Thickness(12, 0, 0, 0);
+        restWord.VerticalAlignment = VerticalAlignment.Center;
+        restHead.Children.Add(restWord);
+        restFold = new Fold(restHead, restList, "unqualified", "未合格节点");
+        restFold.Toggled += _ => restTouched = true;
+        RestSlot.Content = restFold.Root;
+
+        StackPanel body = new(); // 进度卡内容
+        DockPanel head = new() { Margin = new Thickness(0, 0, 0, 16) }; // 头部
+        DockPanel.SetDock(pillSlot, Dock.Right);
+        head.Children.Add(pillSlot);
+        Border tile = Kit.Tile("\ue9d2", Tone.Accent, 40); // 图标
+        tile.Margin = new Thickness(0, 0, 16, 0);
+        DockPanel.SetDock(tile, Dock.Left);
+        head.Children.Add(tile);
+        StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 标题 + 说明
+        words.Children.Add(Ui.Text("完整检测", 16, Tone.Ink_, true));
+        progressSub.Margin = new Thickness(0, 4, 0, 0);
+        progressSub.TextWrapping = TextWrapping.Wrap;
+        Ui.Ids(progressSub, "txtCheckSub", "");
+        words.Children.Add(progressSub);
+        head.Children.Add(words);
+        body.Children.Add(head);
+        Grid track = new() { VerticalAlignment = VerticalAlignment.Center }; // 进度槽
+        track.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3) }.Paint(Border.BackgroundProperty, "LineBrush"));
+        bar.RenderTransform = fill;
+        track.Children.Add(bar);
+        DockPanel line = new(); // 进度条 + 计数
+        count.Paint(TextBlock.FontFamilyProperty, "FontMono");
+        DockPanel.SetDock(count, Dock.Right);
+        line.Children.Add(count);
+        line.Children.Add(track);
+        body.Children.Add(line);
+        body.Children.Add(chips);
+        progressCard = Blocks.Card(body, "cardCheckProgress", "完整检测进度");
+        progressCard.Margin = new Thickness(0);
+        ProgressSlot.Content = progressCard;
     }
 
-    /// <summary>页面显示时读线路和保管库；还有节点没测过延迟就补测一次（每个节点都要显示延迟）。</summary>
+    /// <summary>窄窗口（右栏放不下）时把「导入」和节点清单叠成上下一栏，宽了再并排。</summary>
+    /// <param name="width">两栏总宽。</param>
+    private void FitColumns(double width)
+    {
+        bool stack = LayoutLogic.Stack(width, 360, 480); // 叠成一栏
+        Cols.ColumnDefinitions[0].Width = stack ? new GridLength(1, GridUnitType.Star) : new GridLength(360);
+        Cols.ColumnDefinitions[1].Width = new GridLength(stack ? 0 : 16);
+        Cols.ColumnDefinitions[2].Width = stack ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        Grid.SetColumn(RightCol, stack ? 0 : 2);
+        Grid.SetRow(RightCol, stack ? 1 : 0);
+        RightCol.Margin = new Thickness(0, stack ? 16 : 0, 0, 0);
+    }
+
+    /// <summary>页面显示时读线路；还在检测就接着显示进度；还有节点没测过延迟就补测一次。</summary>
     public void OnShown() => _ = ShowAsync();
 
-    /// <summary>读列表，再给还没有延迟结果的节点补测。</summary>
+    /// <summary>读列表和检测进度，再给还没有延迟结果的节点补测。</summary>
     /// <returns>异步任务。</returns>
     private async Task ShowAsync()
     {
         await LoadAsync();
+        await PollCheckAsync();
         if (nodes.Any(n => !NodeFilter.IsPolicy(n) && !results.ContainsKey(n.S("id"))))
         {
             await TestAllAsync();
@@ -122,8 +160,20 @@ public partial class LinesPage : UserControl, IPage
         }
 
         nodes = lines.Arr("nodes");
-        RefreshGrid();
+        RefreshList();
         RefreshChainChoices();
+    }
+
+    /// <summary>只重读节点（检测进行中每测完一个调一次）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task LoadNodesAsync()
+    {
+        JsonNode? lines = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.list" }); // 线路
+        if (lines is not null)
+        {
+            nodes = lines.Arr("nodes");
+            RefreshList();
+        }
     }
 
     /// <summary>画一个来源条目：状态点 + 名称 · 节点数，右边导入时间；有订阅的下一行是打码值和“立即更新”（每个订阅各自更新）。</summary>
@@ -174,151 +224,173 @@ public partial class LinesPage : UserControl, IPage
         return panel;
     }
 
-    /// <summary>重画节点表：默认只列合格节点，展开后后面接未合格的；延迟条按 0–250ms 映射。</summary>
-    private void RefreshGrid()
+    /// <summary>
+    /// 重画节点清单：合格的按延迟排在上面；其余收在「未合格和待检测」里，按 检测中 → 排队 → 没过 → 待检测 排。
+    /// 节点行跨刷新复用（展开状态、动画都保留），顺序没变就不动。检测进行中自动展开未合格那组（用户点过就不再自动）。
+    /// </summary>
+    private void RefreshList()
     {
-        List<JsonObject> good = nodes.Where(NodeFilter.IsQualified).OrderBy(n => Rank(results.GetValueOrDefault(n.S("id")))).ToList(); // 合格
-        List<JsonObject> rest = nodes.Where(n => !NodeFilter.IsQualified(n)).ToList(); // 未合格
-        int pending = rest.Count(n => NodeFilter.State(n) is "pending" or "running"); // 待检测
-        NodeGrid.ItemsSource = good.Concat(showUnqualified ? rest : []).Select(ToRow).ToList();
-        TxtNoNodes.Visibility = nodes.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        BtnUnqualified.Visibility = rest.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        BtnUnqualified.Content = (showUnqualified ? "收起" : "展开") + $"未合格 {rest.Count} 个" + (pending > 0 ? $"（含待检测 {pending} 个）" : "");
-        TxtSub.Text = nodes.Count == 0 ? "粘贴订阅链接就自动导入并检测" : $"{good.Count} 个合格 / 共 {nodes.Count} 个";
-        ShowDetail(nodes.FirstOrDefault(n => n.S("id") == selectedId));
+        List<JsonObject> real = nodes.Where(n => !NodeFilter.IsPolicy(n)).ToList(); // 真节点（策略组不算）
+        HashSet<string> alive = real.Select(n => n.S("id")).ToHashSet(); // 还在的节点
+        foreach (string gone in views.Keys.Where(k => !alive.Contains(k)).ToList())
+        {
+            views.Remove(gone);
+        }
+
+        List<(NodeView View, NodeLive.Row Row, double Rank)> rows = []; // 每个节点
+        foreach (JsonObject n in real)
+        {
+            string id = n.S("id"); // 节点 id
+            if (!views.TryGetValue(id, out NodeView? view))
+            {
+                view = new NodeView(n, NextIndex(), DeleteResidentialAsync);
+                views[id] = view;
+            }
+
+            NodeLive.Row row = view.Update(n, status); // 显示内容
+            TestResult? r = results.GetValueOrDefault(id); // 延迟
+            view.Latency(r?.Ok, r?.Ms ?? 0, r?.Detail ?? "", r is not null);
+            rows.Add((view, row, Rank(r)));
+        }
+
+        static int Order(string phase) => phase switch { NodeLive.Running => 0, NodeLive.Queued => 1, NodeLive.Failed => 2, _ => 3 };
+        List<NodeView> good = rows.Where(x => x.Row.Phase == NodeLive.Passed).OrderBy(x => x.Rank).Select(x => x.View).ToList(); // 合格
+        List<NodeView> rest = rows.Where(x => x.Row.Phase != NodeLive.Passed).OrderBy(x => Order(x.Row.Phase)).ThenBy(x => x.Rank).Select(x => x.View).ToList(); // 其余
+        Place(GoodList, good);
+        Place(restList, rest);
+
+        NodeLive.Progress sum = NodeLive.Sum(real, status); // 计数
+        TxtGoodCount.Text = $"{good.Count} 个合格 / 共 {real.Count} 个";
+        Ui.Ids(TxtGoodCount, "txtGoodCount", TxtGoodCount.Text);
+        TxtSub.Text = real.Count == 0 ? "填好名称和订阅链接，点「导入」" : $"{good.Count} 个合格 / 共 {real.Count} 个";
+        TxtNoGood.Text = real.Count == 0 ? "还没有节点：在左边填名称、粘贴订阅链接，再点「导入」"
+            : sum.Running ? "正在检测，合格的节点会一个个出现在这里" : "还没有合格节点：点右上「完整检测」，或展开下面看每个节点没过的原因";
+        TxtNoGood.Visibility = good.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RestBox.Visibility = rest.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        List<string> parts = []; // 未合格小结
+        AddPart(parts, sum.Active, "检测中");
+        AddPart(parts, sum.Queued, "排队");
+        AddPart(parts, sum.Failed, "没过");
+        AddPart(parts, sum.Untested, "待检测");
+        restWord.Text = string.Join(" · ", parts);
+        if (!restTouched)
+        {
+            bool want = sum.Running || good.Count == 0 && sum.Failed > 0; // 检测中或没有合格节点时展开
+            restFold.Set(want, restFold.IsOpen != want);
+        }
+
+        RenderProgress(sum);
     }
 
-    /// <summary>把节点转成表格行。</summary>
-    /// <param name="n">节点。</param>
-    /// <returns>表格行。</returns>
-    private NodeRow ToRow(JsonObject n)
+    /// <summary>下一个自动化编号序号（节点行用）。</summary>
+    /// <returns>序号。</returns>
+    private int NextIndex() => nextIndex++;
+
+    private int nextIndex = 1; // 节点行序号
+
+    /// <summary>把节点行按顺序放进清单；顺序没变就不动（不打断动画）。</summary>
+    /// <param name="list">清单。</param>
+    /// <param name="order">新顺序。</param>
+    private static void Place(Panel list, List<NodeView> order)
     {
-        bool udp = n.B("udp"); // 支持 UDP
-        TestResult? r = results.GetValueOrDefault(n.S("id")); // 连通结果
-        (string text, string level) = r is null ? ("未检测", "none") : NodeFilter.Latency(r.Ok, r.Ms, r.Detail); // 延迟文字
-        double width = r is { Ok: true } ? Math.Clamp(r.Ms / BarFullMs, 0.05, 1) * BarMaxWidth : 0; // 条宽
-        JsonObject? check = n.O("check"); // 检测结果
-        string score = check.S("score"); // 分数
-        (string scoreText, string scoreLevel) = NodeFilter.State(n) switch
+        if (list.Children.Count == order.Count && order.Select((v, i) => ReferenceEquals(list.Children[i], v.Root)).All(x => x))
         {
-            "passed" => (score.Length > 0 ? $"合格 · {score} 分" : "合格", "ok"),
-            "failed" => ("未合格", "bad"),
-            "running" => ("检测中", "warn"),
-            _ => ("待检测", "none"),
-        }; // 合格列
-        return new NodeRow(n.S("id"), n.S("tag"), n.S("name"), n.S("type"), udp ? "是" : "否", udp ? "\uE73E" : "\uE738", text, width, level, scoreText, scoreLevel, check.S("reason"));
+            return;
+        }
+
+        list.Children.Clear();
+        foreach (NodeView view in order)
+        {
+            if (view.Root.Parent is Panel old)
+            {
+                old.Children.Remove(view.Root); // 从另一组挪过来
+            }
+
+            list.Children.Add(view.Root);
+        }
+    }
+
+    /// <summary>非零才加一段计数。</summary>
+    /// <param name="parts">段落。</param>
+    /// <param name="n">个数。</param>
+    /// <param name="word">名字。</param>
+    private static void AddPart(List<string> parts, int n, string word)
+    {
+        if (n > 0)
+        {
+            parts.Add($"{word} {n}");
+        }
+    }
+
+    /// <summary>画进度卡：状态胶囊、说明、总进度条（done / total）、通过 / 没过 / 检测中 / 排队 / 待检测计数。</summary>
+    /// <param name="sum">计数。</param>
+    private void RenderProgress(NodeLive.Progress sum)
+    {
+        int all = sum.Passed + sum.Failed + sum.Queued + sum.Active + sum.Untested; // 全部节点
+        progressCard.Visibility = all == 0 ? Visibility.Collapsed : Visibility.Visible;
+        (string word, Tone tone) = sum.Running ? ("检测中", Tone.Warn) : sum.Untested == all ? ("还没检测", Tone.Idle) : sum.Untested > 0 ? ("部分已测", Tone.Warn) : sum.Passed > 0 ? ("已测完", Tone.Ok) : ("全部没过", Tone.Bad);
+        Border pill = Kit.Pill(word, tone); // 状态
+        Ui.Ids(pill, "pillCheck", "完整检测：" + word);
+        pillSlot.Content = pill;
+
+        List<string> current = status.Texts("current"); // 正在测的节点名
+        string waiting = status.S("waiting"); // 排队卡住的原因
+        string aborted = status.S("aborted"); // 上一轮被打断的原因
+        string sub = sum.Running && current.Count == 0 && waiting.Length > 0
+            ? $"排队中，还没开始：{waiting}（空出来就自动接着测）"
+            : sum.Running
+            ? $"正在测第 {Math.Min(sum.Done + 1, Math.Max(sum.Total, 1))} 个，共 {sum.Total} 个" + (current.Count > 0 ? " · " + string.Join("、", current.Take(2)) : "")
+            : aborted.Length > 0 && sum.Untested > 0 ? $"上一轮检测中断，{sum.Untested} 个没测：{aborted}"
+            : sum.Untested == all ? "点右上「完整检测」：每个节点跑五步检测和 Claude 七项，大约每个 30 秒"
+            : $"共 {all} 个节点：{sum.Passed} 个通过，{sum.Failed} 个没过" + (sum.Untested > 0 ? $"，{sum.Untested} 个还没测" : ""); // 说明
+        progressSub.Text = sub;
+        Ui.Ids(progressSub, "txtCheckSub", sub);
+
+        int done = sum.Running ? sum.Done : sum.Passed + sum.Failed; // 进度分子
+        int total = sum.Running ? Math.Max(sum.Total, 1) : Math.Max(all, 1); // 进度分母
+        count.Text = sum.Running ? $"{sum.Done} / {sum.Total}" : $"{done} / {all}";
+        count.Paint(TextBlock.ForegroundProperty, tone.Ink);
+        Ui.Ids(count, "txtCheckProgress", sum.Running ? $"正在检测 {sum.Done} / {sum.Total}" : $"已测 {done} / {all}");
+        bar.Paint(Border.BackgroundProperty, sum.Running ? "BarWarnBrush" : sum.Passed > 0 ? "BarAccentBrush" : sum.Failed > 0 ? "BarBadBrush" : "BarWarnBrush");
+        Motion.To(fill, ScaleTransform.ScaleXProperty, Math.Clamp(done / (double)total, 0, 1), Motion.State, Motion.Out);
+
+        chips.Children.Clear();
+        chips.Children.Add(Chip("\ue73e", "通过", sum.Passed, Tone.Ok));
+        chips.Children.Add(Chip("\ue711", "没过", sum.Failed, Tone.Bad));
+        if (sum.Running || sum.Active + sum.Queued > 0)
+        {
+            chips.Children.Add(Chip("\ue895", "检测中", sum.Active, Tone.Warn));
+            chips.Children.Add(Chip("\ue823", "排队", sum.Queued, Tone.Idle));
+        }
+
+        chips.Children.Add(Chip("\ue91f", "待检测", sum.Untested, Tone.Idle));
+    }
+
+    /// <summary>一个计数小块：图标 + 名字 + 数字。</summary>
+    /// <param name="glyph">图标。</param>
+    /// <param name="word">名字。</param>
+    /// <param name="n">个数。</param>
+    /// <param name="tone">颜色。</param>
+    /// <returns>小块。</returns>
+    private static Border Chip(string glyph, string word, int n, Tone tone)
+    {
+        StackPanel row = new() { Orientation = Orientation.Horizontal }; // 内容
+        row.Children.Add(new TextBlock { Text = glyph, FontFamily = Ui.IconFont, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) }.Paint(TextBlock.ForegroundProperty, tone.Ink));
+        row.Children.Add(Ui.Text(word, 12, Tone.Muted));
+        TextBlock num = Ui.Text(n.ToString(), 12, n > 0 ? tone : Tone.Faint, true); // 数字
+        num.Margin = new Thickness(8, 0, 0, 0);
+        num.Paint(TextBlock.FontFamilyProperty, "FontMono");
+        row.Children.Add(num);
+        Border chip = new() { Child = row, CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 4, 12, 4), Margin = new Thickness(0, 0, 8, 8) }; // 小块
+        chip.Paint(Border.BackgroundProperty, (n > 0 ? tone : Tone.Idle).Soft);
+        Ui.Ids(chip, "chip_" + word, $"{word} {n} 个");
+        return chip;
     }
 
     /// <summary>排序键：能用的按延迟排最前，没检测的其次，不通的最后。</summary>
     /// <param name="result">连通结果；没检测为 null。</param>
     /// <returns>越小越靠前。</returns>
     private static double Rank(TestResult? result) => result is null or { Ok: null } ? 1e6 : result.Ok == true ? result.Ms : 2e6;
-
-    /// <summary>选中一行：显示详情。</summary>
-    /// <param name="sender">表格。</param>
-    /// <param name="e">事件。</param>
-    private void OnNodeSelected(object sender, SelectionChangedEventArgs e)
-    {
-        if (NodeGrid.SelectedItem is NodeRow row)
-        {
-            selectedId = row.Id;
-            ShowDetail(nodes.FirstOrDefault(n => n.S("id") == selectedId));
-        }
-    }
-
-    /// <summary>画节点详情：状态、分数、失败原因、每一项检测结果；住宅节点再带打码账号和连接方式。</summary>
-    /// <param name="node">节点；null 隐藏详情。</param>
-    private void ShowDetail(JsonObject? node)
-    {
-        DetailBody.Children.Clear();
-        if (node is null)
-        {
-            DetailCard.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        DetailCard.Visibility = Visibility.Visible;
-        JsonObject? check = node.O("check"); // 检测结果
-        string state = NodeFilter.State(node); // 状态
-        string stateText = state switch { "passed" => "合格", "failed" => "未合格", "running" => "检测中", _ => "待检测" }; // 状态文字
-        DetailBody.Children.Add(Ui.Text(node.S("name"), 15, null, true));
-        string head = stateText + (check.S("score").Length > 0 ? $" · {check.S("score")} 分" : "") + (check.S("latencyMs").Length > 0 ? $" · {check.S("latencyMs")} ms" : ""); // 概况
-        TextBlock summary = Ui.Text(head, 13, state == "passed" ? Tone.Ok : state == "failed" ? Tone.Bad : Tone.Muted); // 概况行
-        summary.Margin = new Thickness(0, 4, 0, 0);
-        DetailBody.Children.Add(summary);
-        if (check.S("reason").Length > 0)
-        {
-            (string verdictText, string verdictLevel) = NodeFilter.Verdict(state, check.S("reason")); // 结论文字和档位（合格时不能标红）
-            TextBlock reason = Ui.Text(verdictText, 12, verdictLevel == "ok" ? Tone.Ok : verdictLevel == "bad" ? Tone.Bad : Tone.Muted); // 结论行
-            reason.Margin = new Thickness(0, 4, 0, 0);
-            DetailBody.Children.Add(reason);
-        }
-
-        JsonObject? exit = check.O("exit"); // 出口信息
-        if (exit is not null)
-        {
-            TextBlock where = Ui.Text($"出口 {exit.S("ip")} · {exit.S("country")} · {exit.S("asn")}", 12, Tone.Muted); // 出口行
-            where.Margin = new Thickness(0, 4, 0, 0);
-            DetailBody.Children.Add(where);
-        }
-
-        if (node.S("tag").Length > 0)
-        {
-            string mode = node.S("mode") == "chain" ? "经机场节点链式" : "直连"; // 连接方式
-            TextBlock res = Ui.Text($"住宅 · {mode} · 账号 {node.S("userMask")}（密码在保管库）", 12, Tone.Muted); // 住宅说明
-            res.Margin = new Thickness(0, 4, 0, 0);
-            DetailBody.Children.Add(res);
-            string nodeId = node.S("id"); // 要删的节点
-            string nodeName = node.S("name"); // 节点名（只含地址端口，不含账密）
-            Button delete = Ui.Button("删除这条住宅 IP", "btnResDelete", async (_, _) => await DeleteResidentialAsync(nodeId, nodeName)); // 删除按钮
-            delete.HorizontalAlignment = HorizontalAlignment.Left;
-            delete.Margin = new Thickness(0, 8, 0, 0);
-            DetailBody.Children.Add(delete);
-        }
-
-        foreach (JsonObject item in check.Arr("items"))
-        {
-            string s = item.S("state"); // 单项结果
-            string mark = s == "ok" ? "通过" : s == "fail" ? "失败" : "未知"; // 标记
-            string title = item.S("title").Length > 0 ? item.S("title") : item.S("name"); // 项目名
-            string evidence = item.S("evidence").Length > 0 ? item.S("evidence") : item.S("detail"); // 依据
-            string detail = evidence.Length > 0 ? $"：{evidence}" : ""; // 说明
-            TextBlock line = Ui.Text($"{mark} · {title}{detail}", 12, s == "ok" ? Tone.Ok : s == "fail" ? Tone.Bad : Tone.Muted); // 单项行
-            line.Margin = new Thickness(0, 4, 0, 0);
-            DetailBody.Children.Add(line);
-        }
-    }
-
-    /// <summary>删除一条住宅 IP：先确认；Guard 同时清掉保管库里的账密，有账号在用时 Guard 拒绝并说明是哪个账号。</summary>
-    /// <param name="nodeId">节点 id。</param>
-    /// <param name="nodeName">节点名。</param>
-    /// <returns>异步任务。</returns>
-    private async Task DeleteResidentialAsync(string nodeId, string nodeName)
-    {
-        if (MessageBox.Show($"删除「{nodeName}」？\n保管库里它的账号密码会一并清除，不能恢复。", "删除住宅 IP", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
-        {
-            return;
-        }
-
-        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "residential.remove", ["id"] = nodeId }); // 响应（被账号用着时 Guard 报错，CallAsync 会显示原因）
-        if (data is null)
-        {
-            return;
-        }
-
-        selectedId = "";
-        MainWindow.Current.Info($"已删除 {nodeName}，账号密码已从保管库清除");
-        await LoadAsync();
-    }
-
-    /// <summary>展开或收起未合格节点。</summary>
-    /// <param name="sender">按钮。</param>
-    /// <param name="e">事件。</param>
-    private void OnToggleUnqualified(object sender, RoutedEventArgs e)
-    {
-        showUnqualified = !showUnqualified;
-        RefreshGrid();
-    }
 
     /// <summary>分段切换：订阅 / YAML / 住宅 IP。</summary>
     /// <param name="sender">分段按钮。</param>
@@ -453,18 +525,6 @@ public partial class LinesPage : UserControl, IPage
     private static string Summary(JsonNode data) =>
         $"节点 {data.S("nodes")} 个，忽略 {(data["ignored"] as JsonArray)?.Count ?? 0} 个，拒绝 {(data["rejected"] as JsonArray)?.Count ?? 0} 个";
 
-    /// <summary>订阅框粘贴：等粘贴落进密码框后，是 http(s) 链接就直接导入。</summary>
-    /// <param name="sender">密码框。</param>
-    /// <param name="e">粘贴事件。</param>
-    private void OnPasteUrl(object sender, DataObjectPastingEventArgs e)
-    {
-        string text = e.SourceDataObject.GetData(DataFormats.UnicodeText) as string ?? ""; // 粘贴内容
-        if (IsUrl(text.Trim()))
-        {
-            Dispatcher.BeginInvoke(() => OnImportUrl(PwdUrl, new RoutedEventArgs()), System.Windows.Threading.DispatcherPriority.Input);
-        }
-    }
-
     /// <summary>是不是一条 http(s) 订阅链接（整段无空白）。</summary>
     /// <param name="text">文字。</param>
     /// <returns>是链接。</returns>
@@ -479,7 +539,7 @@ public partial class LinesPage : UserControl, IPage
         return name.Length > 0 ? name : $"订阅 {sourceCount + 1}";
     }
 
-    /// <summary>导入订阅链接（来自密码框；粘贴链接时自动调用）。</summary>
+    /// <summary>导入订阅链接（只在点「导入」时调用；粘贴不会自动导入）。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnImportUrl(object sender, RoutedEventArgs e)
@@ -530,6 +590,7 @@ public partial class LinesPage : UserControl, IPage
         }
     }
 
+
     /// <summary>刷新延迟（lines.test）。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
@@ -577,7 +638,7 @@ public partial class LinesPage : UserControl, IPage
                 results[item.S("id")] = new TestResult(ok, ms, item.S("detail"));
             }
 
-            RefreshGrid();
+            RefreshList();
         }
         finally
         {
@@ -590,7 +651,7 @@ public partial class LinesPage : UserControl, IPage
     /// <param name="e">事件。</param>
     private async void OnCheckAll(object sender, RoutedEventArgs e) => await StartCheckAsync(null);
 
-    /// <summary>开始完整检测（lines.check）并开进度轮询。</summary>
+    /// <summary>开始完整检测（lines.check），立刻读一次进度并开轮询。</summary>
     /// <param name="source">只检测这个来源；null 是全部。</param>
     /// <returns>异步任务。</returns>
     private async Task StartCheckAsync(string? source)
@@ -607,31 +668,86 @@ public partial class LinesPage : UserControl, IPage
             return;
         }
 
-        TxtProgress.Text = $"正在检测 0 / {data.S("total")}";
-        TxtProgress.Visibility = Visibility.Visible;
-        progressTimer.Start();
+        restTouched = false; // 新一轮：自动展开未合格那组，让人看到每个节点的进度
+        await PollCheckAsync();
     }
 
-    /// <summary>读完整检测进度；检测结束就停轮询并重读节点。</summary>
+    /// <summary>
+    /// 读完整检测进度（Guard 没有推送，只在检测中每秒读一次）：每个节点的排队 / 检测中第几步立刻重画；
+    /// 测完一个就重读节点拿它的结论；整轮结束停轮询再重读一次。
+    /// </summary>
     /// <returns>异步任务。</returns>
     private async Task PollCheckAsync()
     {
-        JsonNode? status = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.checkStatus" }); // 进度
-        if (status is null)
+        if (polling)
         {
-            progressTimer.Stop();
-            return;
+            return; // 上一次还没回来（管道慢时计时器不叠请求）
         }
 
-        if (status.B("running"))
+        polling = true;
+        try
         {
-            string current = string.Join("、", status.Texts("current").Take(2)); // 正在测的节点
-            TxtProgress.Text = $"正在检测 {status.S("done")} / {status.S("total")}" + (current.Length > 0 ? $" · {current}" : "");
+            await PollOnceAsync();
+        }
+        finally
+        {
+            polling = false;
+        }
+    }
+
+    /// <summary>读一次进度并重画（见 <see cref="PollCheckAsync"/>）。</summary>
+    /// <returns>异步任务。</returns>
+    private async Task PollOnceAsync()
+    {
+        JsonNode? next = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.checkStatus" }); // 进度
+        bool was = status.B("running"); // 之前在测
+        status = next;
+        if (next is not null && next.B("running"))
+        {
+            progressTimer.Start();
+            int done = next.I("done", 0); // 测完几个
+            if (done != lastDone)
+            {
+                lastDone = done;
+                await LoadNodesAsync(); // 有新结论
+                return;
+            }
+
+            RefreshList();
             return;
         }
 
         progressTimer.Stop();
-        TxtProgress.Visibility = Visibility.Hidden;
+        lastDone = -1;
+        if (was)
+        {
+            await LoadAsync(); // 刚测完：拿最终结论
+            int good = nodes.Count(NodeFilter.IsQualified); // 合格数
+            MainWindow.Current.Info($"完整检测结束：{good} 个节点合格");
+            return;
+        }
+
+        RefreshList();
+    }
+
+    /// <summary>删除一条住宅 IP：先确认；Guard 同时清掉保管库里的账密，有账号在用时 Guard 拒绝并说明是哪个账号。</summary>
+    /// <param name="nodeId">节点 id。</param>
+    /// <param name="nodeName">节点名。</param>
+    /// <returns>异步任务。</returns>
+    private async Task DeleteResidentialAsync(string nodeId, string nodeName)
+    {
+        if (MessageBox.Show($"删除「{nodeName}」？\n保管库里它的账号密码会一并清除，不能恢复。", "删除住宅 IP", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+        {
+            return;
+        }
+
+        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "residential.remove", ["id"] = nodeId }); // 响应（被账号用着时 Guard 报错，CallAsync 会显示原因）
+        if (data is null)
+        {
+            return;
+        }
+
+        MainWindow.Current.Info($"已删除 {nodeName}，账号密码已从保管库清除");
         await LoadAsync();
     }
 }

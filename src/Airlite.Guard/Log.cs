@@ -77,6 +77,7 @@ internal static class Log
             }
         }
     }
+
     /// <summary>Guard 日志的最后几行（新的在前；写入时已脱敏）。</summary>
     /// <param name="limit">行数（1–1000）。</param>
     /// <returns>文本行。</returns>

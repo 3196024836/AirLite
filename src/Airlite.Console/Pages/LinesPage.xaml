@@ -1,4 +1,4 @@
-<UserControl x:Class="AirLite.Gui.Pages.LinesPage"
+﻿<UserControl x:Class="AirLite.Gui.Pages.LinesPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <!-- 左边导入卡（订阅链接 / 粘贴或上传 YAML / 住宅 IP，下面是来源列表），右边节点表（默认只列合格节点，带分数和延迟）+ 详情 -->
@@ -22,13 +22,15 @@
                     </Button>
                 </StackPanel>
                 <StackPanel VerticalAlignment="Center">
-                    <TextBlock x:Name="TxtSub" Style="{StaticResource Hint}" Text="粘贴订阅链接就自动导入并检测"
+                    <TextBlock x:Name="TxtSub" Style="{StaticResource Hint}" Text="填好名称和订阅链接，点「导入」"
                                ToolTip="订阅链接粘贴后加密存进 AirLite 保管库，输入框随即清空；之后只显示打码值，点查看才显示明文，30 秒后自动打码。" />
-                    <TextBlock x:Name="TxtProgress" Style="{StaticResource Hint}" Margin="0,4,0,0" Visibility="Hidden" Text="正在检测 0 / 0"
-                               Foreground="{DynamicResource WarnBrush}" AutomationProperties.AutomationId="txtCheckProgress" />
                 </StackPanel>
             </DockPanel>
-            <Grid>
+            <Grid x:Name="Cols">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="360" />
                     <ColumnDefinition Width="16" />
@@ -51,16 +53,16 @@
                             </StackPanel>
                         </Border>
                         <StackPanel x:Name="PanelName">
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="来源名称（可不填）" Margin="0,0,0,4" />
+                            <TextBlock Style="{StaticResource FieldLabel}" Text="名称（不填就叫「订阅 N」）" Margin="0,0,0,4" />
                             <TextBox x:Name="TxtSourceName" AutomationProperties.AutomationId="txtSourceName" AutomationProperties.Name="来源名称" />
                         </StackPanel>
                         <StackPanel x:Name="PanelUrl" Margin="0,12,0,0">
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="订阅链接（粘贴即导入）" Margin="0,0,0,4" />
+                            <TextBlock Style="{StaticResource FieldLabel}" Text="订阅链接" Margin="0,0,0,4" />
                             <PasswordBox x:Name="PwdUrl" AutomationProperties.AutomationId="pwdSubUrl" AutomationProperties.Name="订阅链接" />
-                            <StackPanel Orientation="Horizontal" Margin="0,8,0,16">
-                                <TextBlock Text="&#xE72E;" Style="{StaticResource Icon}" FontSize="12" Foreground="{DynamicResource FaintBrush}" Margin="0,0,4,0" />
-                                <TextBlock Style="{StaticResource Hint}" Text="在 fclash 里只要复制订阅链接；加密保存，只显示开头" />
-                            </StackPanel>
+                            <DockPanel Margin="0,8,0,16">
+                                <TextBlock Text="&#xE72E;" Style="{StaticResource Icon}" FontSize="12" Foreground="{DynamicResource FaintBrush}" Margin="0,2,8,0" VerticalAlignment="Top" />
+                                <TextBlock Style="{StaticResource Hint}" Text="粘贴后不会自动导入：填好名称再点「导入」。链接加密保存，只显示开头" TextWrapping="Wrap" />
+                            </DockPanel>
                             <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left" Margin="0" Click="OnImportUrl"
                                     AutomationProperties.AutomationId="btnImportUrl" AutomationProperties.Name="导入订阅链接">
                                 <StackPanel Orientation="Horizontal">
@@ -121,97 +123,26 @@
                         <StackPanel x:Name="SourceList" />
                     </StackPanel>
                 </Border>
-                <StackPanel Grid.Column="2">
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,16" Padding="8" VerticalAlignment="Top">
-                        <Grid>
-                            <DataGrid x:Name="NodeGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
-                                      HeadersVisibility="Column" GridLinesVisibility="None" Background="Transparent" BorderThickness="0"
-                                      SelectionMode="Single" SelectionUnit="FullRow" SelectionChanged="OnNodeSelected"
-                                      MaxHeight="520" HorizontalAlignment="Stretch"
-                                      AutomationProperties.AutomationId="gridNodes" AutomationProperties.Name="节点表">
-                                <DataGrid.Columns>
-                                    <DataGridTemplateColumn Header="节点" Width="2*">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding Tag}" FontSize="12" FontWeight="SemiBold" Margin="0,0,8,0"
-                                                               Foreground="{DynamicResource WarnBrush}" />
-                                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource InkBrush}" />
-                                                </StackPanel>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
-                                    <DataGridTextColumn Header="协议" Binding="{Binding Type}" Width="*" />
-                                    <DataGridTemplateColumn Header="UDP" Width="60">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <TextBlock Text="{Binding UdpMark}" FontFamily="{DynamicResource FontIcon}" FontSize="12"
-                                                           Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"
-                                                           AutomationProperties.Name="{Binding Udp}" />
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
-                                    <DataGridTemplateColumn Header="合格" Width="88">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <TextBlock x:Name="mark" Text="{Binding ScoreText}" FontSize="12" VerticalAlignment="Center"
-                                                           Foreground="{DynamicResource FaintBrush}" ToolTip="{Binding Reason}"
-                                                           AutomationProperties.Name="{Binding ScoreText}" />
-                                                <DataTemplate.Triggers>
-                                                    <DataTrigger Binding="{Binding ScoreLevel}" Value="ok">
-                                                        <Setter TargetName="mark" Property="Foreground" Value="{DynamicResource OkBrush}" />
-                                                        <Setter TargetName="mark" Property="FontWeight" Value="SemiBold" />
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding ScoreLevel}" Value="warn">
-                                                        <Setter TargetName="mark" Property="Foreground" Value="{DynamicResource WarnBrush}" />
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding ScoreLevel}" Value="bad">
-                                                        <Setter TargetName="mark" Property="Foreground" Value="{DynamicResource BadBrush}" />
-                                                    </DataTrigger>
-                                                </DataTemplate.Triggers>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
-                                    <DataGridTemplateColumn Header="延迟" Width="2*">
-                                        <DataGridTemplateColumn.CellTemplate>
-                                            <DataTemplate>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="{Binding Result}"
-                                                            AutomationProperties.Name="{Binding Result}">
-                                                    <Grid Width="90" Height="4" Margin="0,0,8,0" VerticalAlignment="Center">
-                                                        <Border Background="{DynamicResource SoftBrush}" CornerRadius="2" />
-                                                        <Border x:Name="bar" Width="{Binding BarWidth}" HorizontalAlignment="Left" CornerRadius="2"
-                                                                Background="{DynamicResource OkBrush}" />
-                                                    </Grid>
-                                                    <TextBlock x:Name="ms" Text="{Binding Result}" FontFamily="{DynamicResource FontMono}" FontSize="12"
-                                                               Foreground="{DynamicResource InkBrush}" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                                <DataTemplate.Triggers>
-                                                    <DataTrigger Binding="{Binding Level}" Value="warn">
-                                                        <Setter TargetName="bar" Property="Background" Value="{DynamicResource WarnBrush}" />
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Level}" Value="bad">
-                                                        <Setter TargetName="bar" Property="Background" Value="{DynamicResource BadBrush}" />
-                                                        <Setter TargetName="ms" Property="Foreground" Value="{DynamicResource BadBrush}" />
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Level}" Value="none">
-                                                        <Setter TargetName="ms" Property="Foreground" Value="{DynamicResource FaintBrush}" />
-                                                    </DataTrigger>
-                                                </DataTemplate.Triggers>
-                                            </DataTemplate>
-                                        </DataGridTemplateColumn.CellTemplate>
-                                    </DataGridTemplateColumn>
-                                </DataGrid.Columns>
-                            </DataGrid>
-                            <TextBlock x:Name="TxtNoNodes" Style="{StaticResource Hint}" Margin="8,48,8,16" Visibility="Collapsed"
-                                       Text="还没有节点：在左边粘贴订阅链接" />
-                        </Grid>
-                    </Border>
-                    <Button x:Name="BtnUnqualified" Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Margin="0,0,0,16"
-                            Visibility="Collapsed" Click="OnToggleUnqualified"
-                            AutomationProperties.AutomationId="btnUnqualified" AutomationProperties.Name="未合格节点" />
-                    <Border x:Name="DetailCard" Style="{StaticResource Card}" Margin="0" Visibility="Collapsed"
-                            AutomationProperties.AutomationId="cardNodeDetail" AutomationProperties.Name="节点详情">
-                        <StackPanel x:Name="DetailBody" />
+                <StackPanel x:Name="RightCol" Grid.Column="2">
+                    <ContentControl x:Name="ProgressSlot" Focusable="False" Margin="0,0,0,16" />
+                    <Border Style="{StaticResource Card}" Margin="0" VerticalAlignment="Top"
+                            AutomationProperties.AutomationId="cardNodes" AutomationProperties.Name="节点">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock x:Name="TxtGoodCount" DockPanel.Dock="Right" Style="{StaticResource Hint}" VerticalAlignment="Center"
+                                           AutomationProperties.AutomationId="txtGoodCount" />
+                                <TextBlock Text="&#xE73E;" Style="{StaticResource Icon}" FontSize="16" Foreground="{DynamicResource OkBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                <TextBlock Text="合格节点" FontSize="{DynamicResource FsLead}" FontWeight="SemiBold" Foreground="{DynamicResource InkBrush}" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <TextBlock Style="{StaticResource Hint}" Margin="0,0,0,8" TextWrapping="Wrap"
+                                       Text="点一行展开看五步检测和 Claude 七项，再点一下收起" />
+                            <StackPanel x:Name="GoodList" AutomationProperties.AutomationId="listGoodNodes" AutomationProperties.Name="合格节点" />
+                            <TextBlock x:Name="TxtNoGood" Style="{StaticResource Hint}" Margin="0,8,0,8" Visibility="Collapsed" TextWrapping="Wrap" />
+                            <Border x:Name="RestBox" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource LineBrush}" Margin="0,12,0,0" Padding="0,8,0,0"
+                                    Visibility="Collapsed">
+                                <ContentControl x:Name="RestSlot" Focusable="False" />
+                            </Border>
+                        </StackPanel>
                     </Border>
                 </StackPanel>
             </Grid>

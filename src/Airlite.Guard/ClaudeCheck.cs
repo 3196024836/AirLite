@@ -12,18 +12,19 @@ internal static class ClaudeCheck
     public const int DefaultMinScore = 80; // 默认最低纯净度分数
     public const int TimeoutMs = 45_000; // 等浏览器交读数的上限（含页面加载）
 
-    /// <summary>检测项（顺序即显示顺序）：判定和首页“还没检测”的占位共用这一份。</summary>
-    private static readonly (string Id, string Title)[] Template =
+    /// <summary>检测项（顺序即显示顺序）和每项的要求：判定和首页“还没检测”的占位共用这一份。分数的要求按 minScore 另填。</summary>
+    private static readonly (string Id, string Title, string Need)[] Template =
     [
-        ("ip", "检测站看到的 IP"), ("score", "纯净度"), ("region", "地区"), ("dns", "DNS 泄露"),
-        ("webrtc", "WebRTC 泄露"), ("claude", "claude.ai 可达"), ("timezone", "时区一致"),
+        ("ip", "检测站看到的 IP", "能读到 IP"), ("score", "纯净度", "≥ 80 分"), ("region", "地区", "Claude 支持的地区"),
+        ("dns", "DNS 泄露", "不泄露"), ("webrtc", "WebRTC 泄露", "不泄露"), ("claude", "claude.ai 可达", "能访问"),
+        ("timezone", "时区一致", "浏览器时区和 IP 所在地一致"),
     ];
 
     /// <summary>还没检测过时的各项占位（首页照样逐项列出）。</summary>
     /// <returns>各项，state = pending。</returns>
     public static JsonArray Pending() => new(Template.Select(t => (JsonNode)new JsonObject
     {
-        ["id"] = t.Id, ["title"] = t.Title, ["state"] = "pending", ["evidence"] = "还没检测",
+        ["id"] = t.Id, ["title"] = t.Title, ["state"] = "pending", ["evidence"] = "还没检测", ["need"] = t.Need,
     }).ToArray());
 
     /// <summary>判定。</summary>
@@ -39,19 +40,24 @@ internal static class ClaudeCheck
 
         void Add(string id, bool? ok, string evidence)
         {
+            (string Id, string Title, string Need) template = Template.First(t => t.Id == id); // 这一项的名字和要求
             anyFail |= ok == false;
             anyUnknown |= ok is null;
             items.Add(new JsonObject
             {
                 ["id"] = id,
-                ["title"] = Template.First(t => t.Id == id).Title,
+                ["title"] = template.Title,
                 ["state"] = ok switch { true => "ok", false => "fail", null => "unknown" },
-                ["evidence"] = evidence,
+                ["evidence"] = evidence, // 实测
+                ["need"] = id == "score" ? $"≥ {minScore} 分" : template.Need, // 要求
             });
         }
 
         string? ip = Text(readings, "ip"); // 检测站看到的 IP
-        Add("ip", ip is null ? null : ip == exitIp, ip is null ? "页面没给出 IP" : ip == exitIp ? ip : $"{ip}，和出口 {exitIp} 不一致");
+        // 只要求读到 IP：机场常对 Claude 走另一个落地出口（和通用出口 IP 不同），这不是泄露。
+        // 线路隔离由 WFP 保证（浏览器只能走本工作区的 Mihomo）；真走了国内直连会被“地区”一项拦下。
+        Add("ip", ip is null ? null : true, ip is null ? "页面没给出 IP"
+            : ip == exitIp || exitIp is null ? ip : $"{ip}（机场给 Claude 走的落地出口，和通用出口 {exitIp} 不同，正常）");
 
         int? score = readings["score"] is JsonValue value && value.TryGetValue(out int number) ? number : null; // 分数
         Add("score", score is null ? null : score >= minScore, score is null ? "页面没给出分数" : $"{score} 分（要求 ≥ {minScore}）");

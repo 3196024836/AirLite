@@ -23,6 +23,8 @@
     <Compile Include="../../src/Airlite.Console/ReadyLogic.cs" Link="Linked/ReadyLogic.cs" />
     <Compile Include="../../src/Airlite.Console/NodeFilter.cs" Link="Linked/NodeFilter.cs" />
     <Compile Include="../../src/Airlite.Console/UiLogic.cs" Link="Linked/UiLogic.cs" />
+    <Compile Include="../../src/Airlite.Console/NetCheckView.cs" Link="Linked/NetCheckView.cs" />
+    <Compile Include="../../src/Airlite.Console/NodeLive.cs" Link="Linked/NodeLive.cs" />
     <Compile Include="$(ClickTwiceSource)" Link="Linked/ClickTwice.cs" />
     <!-- 浏览器外壳的颜色表（纯数据，不碰 WinForms），用来和控制台令牌逐项比对 -->
     <Compile Include="../../src/Airlite.Browser/Palette.cs" Link="Linked/Palette.cs" />

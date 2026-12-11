@@ -1,4 +1,4 @@
-using System.Text.Json.Nodes;
+﻿using System.Text.Json.Nodes;
 
 namespace AirLite.Gui;
 
@@ -102,7 +102,7 @@ internal static class ReadyLogic
         "login" => "去登录",
         "authorize" => "去授权",
         "node" => "去选节点",
-        "confirmExit" => "去确认出口",
+        "confirmExit" => "去检测",
         "recheck" => "去看检测",
         "enable" => "去启用",
         "protection" => "看本机防护",

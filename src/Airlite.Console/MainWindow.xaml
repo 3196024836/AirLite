@@ -15,11 +15,11 @@
         <!-- 左栏：品牌、导航（图标 + 文字，滑动指示条）、深浅切换、设置、Guard 连接 -->
         <Border Background="{DynamicResource ChromeBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,1,0">
             <Grid>
-                <DockPanel LastChildFill="False" Margin="12,0">
-                    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,16,0,16">
+                <DockPanel x:Name="RailDock" LastChildFill="False" Margin="12,0">
+                    <StackPanel x:Name="BrandRow" DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,16,0,16">
                         <Image Width="28" Height="28" Source="{StaticResource BrandMark}"
                                AutomationProperties.AutomationId="imgBrand" AutomationProperties.Name="AirLite" />
-                        <TextBlock Text="AirLite" FontSize="16" FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="BrandName" Text="AirLite" FontSize="16" FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center" />
                         <!-- 实时保护指示：只在有浏览器开着时出现。盾牌常亮，每 2.4 秒从盾牌荡出一圈雷达波（像声呐在扫）；减少动效时只留常亮的盾牌 -->
                         <Grid x:Name="GuardMark" Width="14" Height="14" Margin="8,0,0,0" VerticalAlignment="Center"
                               Visibility="Collapsed" ToolTip="实时保护中：浏览器开着，专属线路在守着"
@@ -36,7 +36,7 @@
                         </Grid>
                     </StackPanel>
                     <StackPanel x:Name="NavPanel" DockPanel.Dock="Top" />
-                    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="8,8,0,16">
+                    <StackPanel x:Name="ConnectionRow" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="8,8,0,16">
                         <Ellipse x:Name="DotConnection" Width="7" Height="7" Fill="{DynamicResource IdleBrush}" VerticalAlignment="Center"
                                  AutomationProperties.AutomationId="dotConnection" AutomationProperties.Name="Guard 连接" />
                         <TextBlock x:Name="TxtConnection" Text="正在连接 Guard…" FontSize="{DynamicResource FsCap}" Foreground="{DynamicResource MutedBrush}"

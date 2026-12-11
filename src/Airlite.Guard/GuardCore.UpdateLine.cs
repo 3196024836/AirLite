@@ -130,7 +130,7 @@ internal sealed partial class GuardCore : IUpdateNodeLines
             RequireOpenable();
             if (!sessions.Values.Any(s => s.UpdateLine))
             {
-                DeleteDirRetry(UpdateLineRoot, attempts: 1); // 没有更新线路在用：清掉上次崩溃留下的临时目录
+                DeleteDirRetry(UpdateLineRoot, patienceMs: 0); // 没有更新线路在用：清掉上次崩溃留下的临时目录
             }
 
             string id = $"update-{RandomToken(10)}"; // 临时会话 id（不是账号）

@@ -56,7 +56,7 @@ internal static class ClaudeScraper
   if (!loading(dev)) {
     const s = rowValue(dev, '时区');
     if (s !== null) {
-      if (/时区不一致|不推荐使用中国大陆时区/.test(s)) { r.timezone = 'bad'; r.timezoneDetail = s.replace(/\s+/g, ' ').slice(0, 80); }
+      if (/时区不一致|不推荐使用中国大陆时区/.test(s)) { r.timezone = 'bad'; r.timezoneDetail = s.replace(/\s+/g, ' ').slice(0, 160); }
       else if (s.includes('时区一致')) r.timezone = 'ok';
     }
   }

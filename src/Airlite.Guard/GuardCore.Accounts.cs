@@ -1,4 +1,4 @@
-// GuardCore.Accounts.cs — 账号启用开关（v0.5）：手动开关、出事自动停用、环境符合时自动开启。
+﻿// GuardCore.Accounts.cs — 账号启用开关（v0.5）：手动开关、出事自动停用、环境符合时自动开启。
 using System.Text.Json.Nodes;
 
 namespace Airlite.Guard;
@@ -50,7 +50,8 @@ internal sealed partial class GuardCore
     internal static bool IsAccountProblem(string? kind) => kind is not null && AccountKinds.Contains(kind);
 
     /// <summary>
-    /// 出事后要不要自动停用账号。账号自己的问题才停；但只开线路（反代用）的会话因为出口 IP 漂移（exit-ip）、
+    /// 出事后要不要自动停用账号。账号自己的问题才停；但只开线路（反代用）的会话因为出口 IP 漂移（运行中发现是 exit-ip，
+    /// 漂移后自动重开时在出口核对一步撞上绑定是 exit-changed——同一件事）、
     /// 或沿用的 Claude 通过记录和当前出口 IP 对不上（claude-check 且 IP 不符）而停时，不停用账号：
     /// 线路重开必然走到 Claude 这一步、IP 不符就锁住，等人用浏览器重新检测（v12 第 3 条，docs/09 只开线路模式）。
     /// 停用会把它交给“自动开启”在新 IP 上后台重测放行，等于绕过了这把锁；出口复原后也开不回来。
@@ -60,7 +61,7 @@ internal sealed partial class GuardCore
     /// <param name="claudeIpMismatch">锁在 Claude 这一步是因为出口 IP 和通过记录不同（不是过期、不是没通过）。</param>
     /// <returns>是否自动停用。</returns>
     internal static bool AutoDisables(string? kind, bool relayLine, bool claudeIpMismatch) =>
-        IsAccountProblem(kind) && !(relayLine && (kind == "exit-ip" || (kind == "claude-check" && claudeIpMismatch)));
+        IsAccountProblem(kind) && !(relayLine && (kind is "exit-ip" or "exit-changed" || (kind == "claude-check" && claudeIpMismatch)));
 
     /// <summary>账号是不是开着。</summary>
     /// <param name="config">工作区配置。</param>
@@ -103,7 +104,7 @@ internal sealed partial class GuardCore
 
         if (config["expectedExit"] is not JsonObject)
         {
-            return "还没确认出口：先打开一次浏览器确认";
+            return "还没确认出口：在账号详情做一次检测，通过后自动记住出口";
         }
 
         return needsAck ? "有待确认的安全事件：先在账号详情确认" : null;
@@ -262,7 +263,7 @@ internal sealed partial class GuardCore
             }
 
             sessions.TryGetValue(id, out Session? existing);
-            if (existing is { Probe: true } or { LineOnly: false } || existing is not null && (existing.NeedsAck || existing.PendingBind is not null))
+            if (existing is { Probe: true } or { LineOnly: false } || existing is not null && existing.NeedsAck)
             {
                 continue; // 正在测；浏览器开着（进入时做过现场检测，出口探测一直在跑）；或有待确认的安全事件（已经锁着）
             }

@@ -17,9 +17,6 @@ internal enum Gate
     /// <summary>Claude 检测中：第 5 步展开成格子。</summary>
     Claude,
 
-    /// <summary>首次出口确认。</summary>
-    Bind,
-
     /// <summary>已放行：门开，露出浏览器。</summary>
     Open,
 
@@ -42,7 +39,7 @@ internal enum TrayState
     /// <summary>有工作区已放行、没有要留意的：绿。</summary>
     Ok,
 
-    /// <summary>有工作区在检测或等确认出口：黄。</summary>
+    /// <summary>有工作区在检测：黄。</summary>
     Warn,
 
     /// <summary>有工作区没过或被熔断：红。</summary>
@@ -68,11 +65,6 @@ internal static class GateLogic
         if (session is null)
         {
             return status.O("lastStops").O(id)?.B("needsAck") == true ? Gate.Fused : Gate.Locked;
-        }
-
-        if (session.O("pendingBind") is not null)
-        {
-            return Gate.Bind;
         }
 
         return session.S("state") switch
@@ -101,7 +93,6 @@ internal static class GateLogic
         Gate.Locked => "浏览器没开",
         Gate.Checking => "检测中",
         Gate.Claude => "Claude 检测中",
-        Gate.Bind => "确认出口",
         Gate.Open => "浏览器已放行",
         Gate.Line => "反代线路在用",
         Gate.Fail => "要你处理",
@@ -119,7 +110,7 @@ internal static class GateLogic
             TrayState one = gate switch // 这个工作区的颜色
             {
                 Gate.Fail or Gate.Fused => TrayState.Bad,
-                Gate.Checking or Gate.Claude or Gate.Bind => TrayState.Warn,
+                Gate.Checking or Gate.Claude => TrayState.Warn,
                 Gate.Open or Gate.Line => TrayState.Ok,
                 _ => TrayState.Idle,
             };

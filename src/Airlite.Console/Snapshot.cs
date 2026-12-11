@@ -78,7 +78,7 @@ internal sealed class Snapshot
             return ("已关闭", Tone.Idle);
         }
 
-        if (session.B("needsAck") || session.O("pendingBind") is not null)
+        if (session.B("needsAck"))
         {
             return ("要你处理", Tone.Bad);
         }

@@ -1,4 +1,4 @@
-// GuardCore.NodeCheck.cs — 节点完整检测（v0.5）：每个节点临时开一个隔离环境（自己的 Mihomo + 后台无窗口浏览器、全新资料目录），
+﻿// GuardCore.NodeCheck.cs — 节点完整检测（v0.5）：每个节点临时开一个隔离环境（自己的 Mihomo + 后台无窗口浏览器、全新资料目录），
 // 走完和进账号一样的检测流水线（规则 → 网卡 → 线路 → 出口 → Claude 检测页全部项目），测完整个目录删掉。
 using System.Text.Json.Nodes;
 using Airlite.Core.Lines;
@@ -22,7 +22,7 @@ internal sealed partial class GuardCore
     private static readonly HashSet<string> NodeFaultKinds = ["claude-check", "verify", "path", "exit-ip", "exit-changed", "node-down", "process"];
 
     /// <summary>排队等测的节点（id、名字），受 sync 保护。</summary>
-    private readonly List<(string NodeId, string Name, string Version)> nodeQueue = [];
+    private readonly List<(string NodeId, string Name, string Version, int Attempt)> nodeQueue = [];
 
     /// <summary>正在测的检测会话 id → 节点名字，受 sync 保护。</summary>
     private readonly Dictionary<string, string> nodeActive = [];
@@ -35,6 +35,9 @@ internal sealed partial class GuardCore
 
     /// <summary>本轮被本机环境打断的原因（null = 没打断），受 sync 保护。</summary>
     private string? nodeAborted;
+
+    /// <summary>排队的节点为什么还没开始（槽位满等，null = 没在等），受 sync 保护。</summary>
+    private string? nodeWaiting;
 
     /// <summary>槽位满时的重试定时器。</summary>
     private Timer? nodeRetry;
@@ -65,9 +68,10 @@ internal sealed partial class GuardCore
             nodeDone = 0;
             nodePassed = 0;
             nodeAborted = null;
+            nodeWaiting = null;
             foreach ((string id, string name, string _, string version) in WithChainFronts(targets))
             {
-                nodeQueue.Add((id, name, version));
+                nodeQueue.Add((id, name, version, 1));
             }
 
             Log.Write($"节点完整检测开始：{nodeQueue.Count} 个节点，同时测 {NodeCheckParallel} 个");
@@ -119,7 +123,11 @@ internal sealed partial class GuardCore
                 ["total"] = nodeTotal,
                 ["passed"] = nodePassed,
                 ["current"] = new JsonArray(nodeActive.Values.Select(n => (JsonNode)n).ToArray()),
+                ["queued"] = new JsonArray(nodeQueue.Select(q => (JsonNode)q.NodeId).ToArray()), // 排队中的节点（界面逐个显示“排队”）
+                ["active"] = new JsonArray(nodeActiveNodes.Values.Select(n => (JsonNode)n).ToArray()), // 正在测的节点
+                ["live"] = LiveNodeSteps(), // 正在测的节点各走到哪一步
                 ["aborted"] = nodeAborted,
+                ["waiting"] = nodeQueue.Count > 0 ? nodeWaiting : null, // 排队卡住的原因（界面写在排队的节点上）
             };
         }
     }
@@ -262,7 +270,7 @@ internal sealed partial class GuardCore
                 return; // 剩下的都在等前置节点：前置测完（会话关掉）会再次进来
             }
 
-            (string nodeId, string name, string version) = nodeQueue[next];
+            (string nodeId, string name, string version, int attempt) = nodeQueue[next];
             string id = $"nodecheck-{RandomToken(10)}"; // 检测会话 id（不是账号）
             JsonObject config = new()
             {
@@ -271,6 +279,7 @@ internal sealed partial class GuardCore
                 ["nodeId"] = nodeId,
                 ["nodeVersion"] = version,
                 ["exitPolicy"] = "fixed-ip",
+                ["attempt"] = attempt,
             }; // 临时配置（只在内存里）
             try
             {
@@ -278,6 +287,7 @@ internal sealed partial class GuardCore
             }
             catch (InvalidOperationException error)
             {
+                nodeWaiting = error.Message;
                 Log.Write($"节点检测暂时开不了（{error.Message}），{NodeCheckRetryMs / 1000} 秒后再试");
                 nodeRetry?.Dispose();
                 nodeRetry = new Timer(_ =>
@@ -290,10 +300,11 @@ internal sealed partial class GuardCore
                 return;
             }
 
+            nodeWaiting = null;
             nodeQueue.RemoveAt(next);
             nodeActive[id] = name;
             nodeActiveNodes[id] = nodeId;
-            SetNodeCheckSafe(nodeId, new JsonObject { ["state"] = "running", ["at"] = DateTime.Now.ToString("O") }, version);
+            SetNodeCheckSafe(nodeId, new JsonObject { ["state"] = "running", ["at"] = DateTime.Now.ToString("O"), ["attempt"] = attempt }, version);
         }
     }
 
@@ -326,7 +337,24 @@ internal sealed partial class GuardCore
         }
 
         JsonObject record = NodeCheckRecord(claudePassed, items, recordKind, recordWhy, session.Exit, session.ClaudeScore); // 结论
-        SetNodeCheckSafe(session.Config["nodeId"]!.GetValue<string>(), record, session.Config["nodeVersion"]?.GetValue<string>());
+        record["steps"] = StepsJson(session);
+        int attempt = session.Config["attempt"]?.GetValue<int>() ?? 1; // 第几次测
+        string nodeId = session.Config["nodeId"]!.GetValue<string>(); // 节点
+        if (record["state"]!.GetValue<string>() != "passed" && attempt < NodeCheckAttempts && Transient(recordKind, claudePassed))
+        {
+            // 一时的网络问题（握手失败、超时、读不到检测页）不算节点不合格：排到队首重测，最多测 NodeCheckAttempts 次
+            nodeQueue.Insert(0, (nodeId, session.Config["name"]!.GetValue<string>()["节点检测：".Length..],
+                session.Config["nodeVersion"]?.GetValue<string>() ?? "", attempt + 1));
+            Log.Write($"节点检测 {session.Config["name"]}：第 {attempt} 次没测成（{recordWhy}），重测");
+            return;
+        }
+
+        if (attempt > 1)
+        {
+            record["attempts"] = attempt;
+        }
+
+        SetNodeCheckSafe(nodeId, record, session.Config["nodeVersion"]?.GetValue<string>());
         nodeDone++;
         if (record["state"]!.GetValue<string>() == "passed")
         {
@@ -335,6 +363,44 @@ internal sealed partial class GuardCore
 
         Log.Write($"节点检测 {session.Config["name"]}：{record["state"]}（{record["reason"]}）");
     }
+
+    /// <summary>正在测的节点各自的进度（调用方持有 sync）：节点 id → { attempt, steps[] }，界面逐个节点显示“第几步、在做什么”。</summary>
+    /// <returns>进度表。</returns>
+    private JsonObject LiveNodeSteps()
+    {
+        JsonObject live = []; // 进度表
+        foreach ((string sessionId, string nodeId) in nodeActiveNodes)
+        {
+            if (sessions.GetValueOrDefault(sessionId) is { } session)
+            {
+                live[nodeId] = new JsonObject
+                {
+                    ["attempt"] = session.Config["attempt"]?.GetValue<int>() ?? 1,
+                    ["steps"] = StepsJson(session),
+                };
+            }
+        }
+
+        return live;
+    }
+
+    /// <summary>一次节点检测最多测几次（一时的网络问题会重测）。</summary>
+    internal const int NodeCheckAttempts = 3;
+
+    /// <summary>这次没过是不是一时的网络问题（值得重测）：线路握手 / 超时 / 节点一时查不到出口 / 检测页没读全 / 出口端点结果不一致。
+    /// 检测页明确判了不通过（分数低、地区受限、泄露等）不重测。</summary>
+    /// <param name="kind">原因代号。</param>
+    /// <param name="claudePassed">检测页结论。</param>
+    /// <returns>是否重测。</returns>
+    internal static bool Transient(string? kind, bool? claudePassed) =>
+        kind is "verify" or "node-down" or "process" or "exit-ip" || kind == "claude-check" && claudePassed is null;
+
+    /// <summary>基础检测各步骤（规则、网卡、线路、出口、Claude）的状态和说明，节点结论里一起记下，界面逐项显示。</summary>
+    /// <param name="session">会话。</param>
+    /// <returns>步骤数组。</returns>
+    private static JsonArray StepsJson(Session session) =>
+        new(StepIds.Select(id => session.Steps.GetValueOrDefault(id)?.DeepClone()
+            ?? new JsonObject { ["id"] = id, ["state"] = "pending", ["detail"] = null }).ToArray());
 
     /// <summary>检测会话关掉之后（调用方持有 sync）：等浏览器收尾、删掉临时目录、腾出位置测下一个。</summary>
     /// <param name="session">检测会话。</param>
@@ -351,12 +417,13 @@ internal sealed partial class GuardCore
             }
 
             closing.ContinueWith(_ => { }).Wait(GracefulCloseMs + 5_000);
-            DeleteDirRetry(SessionDir(session));
             lock (sync)
             {
                 closingTasks.Remove(session.Id);
-                PumpNodeChecksLocked();
+                PumpNodeChecksLocked(); // 先放下一个开测：删目录可能要等句柄释放，不能拖住队列
             }
+
+            DeleteDirRetry(SessionDir(session)); // 每个检测会话的目录各不相同，和新开的会话互不干扰
         });
     }
 
@@ -417,16 +484,17 @@ internal sealed partial class GuardCore
 
         foreach (string dir in Directory.GetDirectories(NodeCheckRoot))
         {
-            DeleteDirRetry(dir, attempts: 1);
+            DeleteDirRetry(dir, patienceMs: 0);
         }
     }
 
-    /// <summary>删目录，被占用时重试（浏览器内核、Mihomo 刚退出时文件句柄可能还没放）。</summary>
+    /// <summary>删目录，被占用时按时间重试：浏览器内核、Mihomo 刚退出时，文件句柄可能还被杀毒软件等占着，机器忙时要好几秒。</summary>
     /// <param name="dir">目录。</param>
-    /// <param name="attempts">尝试次数。</param>
-    private static void DeleteDirRetry(string dir, int attempts = 10)
+    /// <param name="patienceMs">最多等多久（毫秒）；0 = 只试一次。</param>
+    private static void DeleteDirRetry(string dir, int patienceMs = 30_000)
     {
-        for (int i = 0; i < attempts && Directory.Exists(dir); i++)
+        long deadline = Environment.TickCount64 + patienceMs; // 截止时刻
+        while (Directory.Exists(dir))
         {
             try
             {
@@ -434,14 +502,13 @@ internal sealed partial class GuardCore
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                if (i == attempts - 1)
+                if (Environment.TickCount64 >= deadline)
                 {
                     Log.Write($"检测临时目录没删掉（下次检测开始时再删）：{Log.Redact(error.Message)}");
+                    return;
                 }
-                else
-                {
-                    Thread.Sleep(500);
-                }
+
+                Thread.Sleep(500);
             }
         }
     }

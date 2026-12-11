@@ -331,7 +331,7 @@ internal sealed class WorkspaceStore
         AppendEvent(id, "info", "从备份恢复");
     }
 
-    /// <summary>绑定出口（首次核对后由用户确认）。</summary>
+    /// <summary>绑定出口（第一次进入、Claude 检测通过后自动绑定）。时区一起记下（浏览器按它对齐）。</summary>
     /// <param name="id">工作区 id。</param>
     /// <param name="exit">出口。</param>
     public void Bind(string id, ExitInfo exit)
@@ -341,9 +341,27 @@ internal sealed class WorkspaceStore
             JsonObject workspace = Get(id); // 工作区
             workspace["expectedExit"] = new JsonObject
             {
-                ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn, ["boundAt"] = DateTime.Now.ToString("O"),
+                ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn, ["timezone"] = exit.Timezone,
+                ["boundAt"] = DateTime.Now.ToString("O"),
             };
             Save(workspace);
+        }
+    }
+
+    /// <summary>记下绑定出口的时区（检测页改正过时）。只在出口 IP 还是绑定的那个时改。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="ip">本次出口 IP。</param>
+    /// <param name="zone">时区。</param>
+    public void SetBoundZone(string id, string ip, string zone)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            if (workspace["expectedExit"] is JsonObject bound && bound["ip"]?.GetValue<string>() == ip)
+            {
+                bound["timezone"] = zone;
+                Save(workspace);
+            }
         }
     }
 
@@ -354,8 +372,9 @@ internal sealed class WorkspaceStore
     /// <param name="ip">检测时的出口 IP（没核对到出口时为空）。</param>
     /// <param name="items">各项（ClaudeCheck.Evaluate 的结果；没读到检测页时为空）。</param>
     /// <param name="summary">结论（人话）。</param>
+    /// <param name="steps">基础检测五步当时的状态（账号详情逐步显示；没有为 null）。</param>
     /// <returns>更新后的工作区。</returns>
-    public JsonObject RecordClaudeCheck(string id, bool? passed, string? ip, JsonArray items, string summary)
+    public JsonObject RecordClaudeCheck(string id, bool? passed, string? ip, JsonArray items, string summary, JsonArray? steps = null)
     {
         string now = DateTime.Now.ToString("O"); // 时间
         lock (sync)
@@ -363,7 +382,7 @@ internal sealed class WorkspaceStore
             JsonObject workspace = Get(id); // 工作区
             workspace["claudeLast"] = new JsonObject
             {
-                ["passed"] = passed, ["ip"] = ip, ["at"] = now, ["summary"] = summary, ["items"] = items.DeepClone(),
+                ["passed"] = passed, ["ip"] = ip, ["at"] = now, ["summary"] = summary, ["items"] = items.DeepClone(), ["steps"] = steps,
             };
             if (passed == true && ip is not null)
             {

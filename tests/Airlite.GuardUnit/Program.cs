@@ -43,9 +43,12 @@ r["score"] = 79;
 (p, items) = ClaudeCheck.Evaluate(r, "203.0.113.11", 80);
 Check("分数<门槛：不通过，只标分数", p == false && State(items, "score") == "fail" && State(items, "dns") == "ok");
 
-// IP 和出口不一致 → 不通过
+// IP 和通用出口不一致（机场对 Claude 走另一个落地出口）→ 这一项照样通过，说明里写清楚
 (p, items) = ClaudeCheck.Evaluate(Good(), "198.51.100.1", 80);
-Check("检测站 IP ≠ 出口：不通过", p == false && State(items, "ip") == "fail");
+Check("检测站 IP ≠ 通用出口：通过并注明另一个落地", p == true && State(items, "ip") == "ok"
+    && items.First(i => i!["id"]!.GetValue<string>() == "ip")!["evidence"]!.GetValue<string>().Contains("198.51.100.1"));
+
+ZoneTests.Run(Check);
 
 // 每个坏值都单独判不通过
 foreach ((string key, string bad) in new[] { ("region", "restricted"), ("dns", "leak"), ("webrtc", "leak"), ("claude", "blocked"), ("timezone", "bad") })
@@ -907,7 +910,7 @@ using (DohResolver loose = new([], allowLocal: true))
         Check("非账号问题：环境、规则、租约、用户、关闭 → 不停用",
             !new[] { "env", "rules", "lease", "user", "console", "closed", "browser", "first-bind", null }.Any(GuardCore.IsAccountProblem));
 
-        // 属性：只开线路的会话因出口 IP 漂移、或 Claude 通过记录 IP 对不上而停，账号不停用（线路重开时锁在 Claude 这一步等人，v12 第 3 条）；
+        // 属性：只开线路的会话因出口 IP 漂移（运行中 exit-ip，重开时 exit-changed）、或 Claude 通过记录 IP 对不上而停，账号不停用（线路重开时锁在 Claude 这一步等人，v12 第 3 条）；
         // 其余情况和“账号自己的问题就停用”完全一致。旧代码对 exit-ip / claude-check 一律停用，交给自动开启在新 IP 上后台放行。
         string?[] lockKinds = [null, "claude-check", "exit-ip", "exit-changed", "path", "node-down", "process", "env", "rules", "user", "closed", "first-bind"]; // 原因
         Random rng = new(20261211); // 固定种子
@@ -917,7 +920,7 @@ using (DohResolver loose = new([], allowLocal: true))
             string? kind = lockKinds[rng.Next(lockKinds.Length)]; // 随机原因
             bool relayLine = rng.Next(2) == 0; // 只开线路会话
             bool mismatch = rng.Next(2) == 0; // IP 对不上
-            bool keepsLock = relayLine && (kind == "exit-ip" || (kind == "claude-check" && mismatch)); // 该留给 Claude 锁处理
+            bool keepsLock = relayLine && (kind is "exit-ip" or "exit-changed" || (kind == "claude-check" && mismatch)); // 该留给锁处理（等人确认或重新检测）
             if (GuardCore.AutoDisables(kind, relayLine, mismatch) != (GuardCore.IsAccountProblem(kind) && !keepsLock))
             {
                 wrong++;
@@ -927,6 +930,8 @@ using (DohResolver loose = new([], allowLocal: true))
         Check("属性：只开线路 IP 漂移 / Claude 结果 IP 对不上 → 不停用账号（锁线路等人）；其余按账号问题停用", wrong == 0);
         Check("只开线路：Claude 通过记录过期（不是 IP 不符）照样停用账号", GuardCore.AutoDisables("claude-check", true, false));
         Check("浏览器会话：出口 IP 变了照样停用账号", GuardCore.AutoDisables("exit-ip", false, false));
+        Check("只开线路：漂移后重开撞上出口绑定（exit-changed）不停用账号：确认后线路能按只开线路重开", !GuardCore.AutoDisables("exit-changed", true, false));
+        Check("浏览器会话：出口和绑定不符照样停用账号", GuardCore.AutoDisables("exit-changed", false, false));
     }
     finally
     {

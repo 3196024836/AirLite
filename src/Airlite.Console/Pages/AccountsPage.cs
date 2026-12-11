@@ -13,7 +13,13 @@ namespace AirLite.Gui.Pages;
 /// </summary>
 internal sealed class AccountsPage : UserControl, IPage
 {
-    /// <summary>账号卡（两列等宽等高）。</summary>
+    /// <summary>账号卡每张最窄多宽（再窄就换行少一列）。</summary>
+    private const double CardMin = 420;
+
+    /// <summary>账号卡最多几列。</summary>
+    private const int CardMaxColumns = 3;
+
+    /// <summary>账号卡（等宽等高，列数按页面宽度自适应：窄屏 1 列、常见 2 列、超宽 3 列）。</summary>
     private readonly UniformGrid cards = new() { Columns = 2 }; // 卡片
 
     /// <summary>头部大状态的位置（有账号时才放）。</summary>
@@ -32,6 +38,13 @@ internal sealed class AccountsPage : UserControl, IPage
         page.Children.Add(Blocks.Head("全部账号", "点卡片进详情；黄、红的卡片右下角有「下一步」按钮，红色「!」表示这个账号有事要处理。", add));
         page.Children.Add(hero);
         page.Children.Add(cards);
+        cards.SizeChanged += (_, e) =>
+        {
+            if (e.WidthChanged)
+            {
+                FitColumns();
+            }
+        };
         Content = Blocks.Page(page);
         usageTimer.Tick += async (_, _) => await RefreshUsageAsync();
         Loaded += (_, _) => usageTimer.Start();
@@ -65,13 +78,23 @@ internal sealed class AccountsPage : UserControl, IPage
         }
     }
 
+    /// <summary>按页面宽度定账号卡列数（宽度变了或卡片数变了时调）。</summary>
+    /// <param name="count">账号数；不给就用上次的。</param>
+    private void FitColumns(int? count = null)
+    {
+        accountCount = count ?? accountCount;
+        cards.Columns = LayoutLogic.Columns(cards.ActualWidth > 0 ? cards.ActualWidth : page.ActualWidth, CardMin, accountCount, CardMaxColumns);
+    }
+
+    private int accountCount; // 上次画的账号数（空页面是 0，列数为 1）
+
     /// <summary>画全部卡片。</summary>
     /// <param name="snapshot">快照。</param>
     private void Render(Snapshot snapshot)
     {
         cards.Children.Clear();
         List<JsonObject> configs = snapshot.Configs.Where(c => !Snapshot.IsDiscarded(c)).ToList(); // 账号
-        cards.Columns = configs.Count == 0 ? 1 : 2;
+        FitColumns(configs.Count);
         hero.Content = null;
         if (configs.Count == 0)
         {
@@ -256,15 +279,19 @@ internal sealed class AccountsPage : UserControl, IPage
         if (buttonText.Length > 0)
         {
             ReadyLogic.Route route = ReadyLogic.AccountRoute(verdict!); // 下一步去向
-            Button next = Kit.Button("", buttonText, "btnNext_" + id, (_, _) =>
+            bool check = ReadyLogic.AccountKey(verdict) == "confirmExit"; // 下一步是检测
+            Button next = Kit.Button("", buttonText, "btnNext_" + id, async (_, _) =>
             {
                 if (route.Kind == "env")
                 {
                     MainWindow.Current.Navigate("env");
+                    return;
                 }
-                else
+
+                MainWindow.Current.OpenAccount(id);
+                if (check)
                 {
-                    MainWindow.Current.OpenAccount(id);
+                    await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id }); // 下一步是检测：到详情页直接开测
                 }
             }, "GhostButton"); // 下一步
             next.HorizontalAlignment = HorizontalAlignment.Right;

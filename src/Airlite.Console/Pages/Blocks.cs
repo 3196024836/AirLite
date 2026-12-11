@@ -11,6 +11,9 @@ namespace AirLite.Gui.Pages;
 /// </summary>
 internal static class Blocks
 {
+    /// <summary>正在淡出换字的文本块 → 要换成的字（淡出途中又改回旧字时，靠它作废旧的那次，不会最后显示过期的字）。</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TextBlock, string> SwapTargets = new();
+
     /// <summary>页面外框：滚动 + 居中 + 页边距 32/24。</summary>
     /// <param name="body">页面内容（自上而下的卡片）。</param>
     /// <returns>滚动容器。</returns>
@@ -156,16 +159,21 @@ internal static class Blocks
     /// <param name="text">新文字。</param>
     public static void SwapText(TextBlock block, string text)
     {
-        if (block.Text == text)
+        string shown = SwapTargets.TryGetValue(block, out string? pending) ? pending : block.Text; // 正在换成的字（没在换就是当前字）
+        if (shown == text)
         {
             return;
         }
 
         if (block.Text.Length == 0 || Motion.Reduced || !block.IsVisible)
         {
+            SwapTargets.Remove(block); // 作废还没换完的那次
+            Motion.Set(block, UIElement.OpacityProperty, 1);
             block.Text = text;
             return;
         }
+
+        SwapTargets.AddOrUpdate(block, text);
 
         if (block.RenderTransform is not TranslateTransform move || move.IsFrozen)
         {
@@ -175,6 +183,12 @@ internal static class Blocks
 
         Motion.To(block, UIElement.OpacityProperty, 0, Motion.Fast, Motion.Out, null, () =>
         {
+            if (!SwapTargets.TryGetValue(block, out string? want) || want != text)
+            {
+                return; // 淡出途中又换了别的字（新那次会接着做）或已直接写好
+            }
+
+            SwapTargets.Remove(block);
             block.Text = text;
             Motion.To(block, UIElement.OpacityProperty, 1, Motion.Base, Motion.Out);
             Motion.To(move, TranslateTransform.YProperty, 0, Motion.Base, Motion.Out, 6);

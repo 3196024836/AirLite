@@ -276,7 +276,7 @@ internal sealed class PipeServer : IDisposable
             case "check.run":
                 return Ok(core.RunChecks());
             case "claude.recheck":
-                return Ok(core.ClaudeRecheck());
+                return Ok(core.ClaudeRecheck(request["id"]?.GetValue<string>()));
             case "log.tail":
                 return Ok(new JsonObject { ["items"] = Lines(Log.Tail(Limit(request, 200))) });
             case "settings.get":

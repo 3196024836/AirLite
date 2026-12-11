@@ -85,21 +85,14 @@
                             </StackPanel>
                         </DockPanel>
                         <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,0,0,16" />
-                        <TextBlock x:Name="TxtStepTarget" Style="{StaticResource FieldLabel}" Margin="0,0,0,8" Text="点“创建并打开”后在这里看进度" />
-                        <StackPanel x:Name="Steps" />
+                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
+                                   Text="创建后会跳到这个账号的详情页，自动做一次网络检测；不会弹窗，也不会自己打开浏览器。检测通过后出口自动记住，浏览器由你在详情页打开。" />
                         <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                            <Button x:Name="BtnCreate" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="OnCreate"
-                                    AutomationProperties.AutomationId="btnCreateOpen" AutomationProperties.Name="创建并打开">
+                            <Button x:Name="BtnCreate" Style="{StaticResource PrimaryButton}" Margin="0" Click="OnCreate"
+                                    AutomationProperties.AutomationId="btnCreateOpen" AutomationProperties.Name="创建并检测">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE768;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                    <TextBlock Text="创建并打开" />
-                                </StackPanel>
-                            </Button>
-                            <Button x:Name="BtnAckBind" Style="{StaticResource PrimaryButton}" Margin="0" Visibility="Collapsed" Click="OnAckBind"
-                                    AutomationProperties.AutomationId="btnAckBind" AutomationProperties.Name="确认绑定这个出口">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE73E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                    <TextBlock Text="确认绑定这个出口" />
+                                    <TextBlock Text="创建并检测" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>

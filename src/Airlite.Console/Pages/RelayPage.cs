@@ -147,7 +147,9 @@ internal sealed class RelayPage : UserControl, IPage
         DockPanel addressRow = new(); // 地址行
         DockPanel.SetDock(copy, Dock.Right);
         addressRow.Children.Add(copy);
-        addressRow.Children.Add(Blocks.Mono(address.Length > 0 ? address : "（读取中）"));
+        FrameworkElement addressText = Blocks.Mono(address.Length > 0 ? address : "（读取中）"); // 地址字（和按钮垂直居中）
+        addressText.VerticalAlignment = VerticalAlignment.Center;
+        addressRow.Children.Add(addressText);
         statusBody.Children.Add(Blocks.Field("地址", addressRow));
         string accessTitle = Modes.FirstOrDefault(m => m.Mode == relay.S("access")).Title ?? Modes[0].Title; // 访问方式
         statusBody.Children.Add(Blocks.Field("访问方式", Ui.Text(accessTitle, 13)));

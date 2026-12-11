@@ -27,11 +27,41 @@ internal sealed partial class BrowserForm
             return;
         }
 
-        string zone = new JsonObject { ["timezoneId"] = session.Timezone }.ToJsonString(); // 时区参数
+        string zone = new JsonObject { ["timezoneId"] = timezone }.ToJsonString(); // 时区参数
         await core.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", zone);
         core.GetDevToolsProtocolEventReceiver("Target.attachedToTarget").DevToolsProtocolEventReceived +=
             async (_, e) => await OnTargetAttachedAsync(core, e);
         await core.CallDevToolsProtocolMethodAsync("Target.setAutoAttach", AutoAttachParameters);
+    }
+
+    /// <summary>换时区（只改这个隔离浏览器，不动电脑时区）：所有标签页立即覆盖，之后新开的 Worker 也用新时区。
+    /// 已经在跑的 Worker 保留旧值，所以调用方随后要重新加载检测页。</summary>
+    /// <param name="zone">IANA 时区名。</param>
+    /// <returns>异步任务。</returns>
+    private async Task ChangeTimezoneAsync(string zone)
+    {
+        timezone = zone;
+        LogRaw(new JsonObject { ["event"] = "tzChanged", ["zone"] = zone });
+        if (Environment.GetEnvironmentVariable("AIRLITE_BROWSER_TZ_MODE") is "env")
+        {
+            return;
+        }
+
+        string parameters = new JsonObject { ["timezoneId"] = zone }.ToJsonString(); // 时区参数
+        foreach (BrowserTab tab in tabs.Pages.ToList())
+        {
+            if (tab.View.CoreWebView2 is { } core)
+            {
+                try
+                {
+                    await core.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", parameters);
+                }
+                catch (Exception error)
+                {
+                    LogRaw(new JsonObject { ["event"] = "tzChangeFailed", ["error"] = error.Message });
+                }
+            }
+        }
     }
 
     private const string AutoAttachParameters = "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}"; // 自动附加参数
@@ -48,7 +78,7 @@ internal sealed partial class BrowserForm
         string type = parameters["targetInfo"]?["type"]?.GetValue<string>() ?? "?"; // 目标类型
         try
         {
-            string zone = new JsonObject { ["timezoneId"] = session.Timezone }.ToJsonString(); // 时区参数
+            string zone = new JsonObject { ["timezoneId"] = timezone }.ToJsonString(); // 时区参数
             // 不对 service_worker 会话调用 Emulation：实测对它调用会让 Service Worker 注册失败（registration 为空）；
             // 不调用时 Service Worker 里的时区也等于覆盖值（推断：覆盖作用在同一渲染进程）。
             if (type != "service_worker")

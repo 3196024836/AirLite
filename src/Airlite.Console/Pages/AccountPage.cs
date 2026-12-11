@@ -18,6 +18,9 @@ internal sealed class AccountPage : UserControl, IPage
     /// <summary>页面内容。</summary>
     private readonly StackPanel page = new(); // 页面
 
+    /// <summary>网络检测卡（跨快照复用，状态变了才动）。</summary>
+    private readonly NetCheckCard netCheck = new(); // 网络检测
+
     /// <summary>额度刷新定时器（页面可见时 60 秒一次）。</summary>
     private readonly DispatcherTimer usageTimer = new() { Interval = TimeSpan.FromSeconds(60) }; // 额度定时
 
@@ -134,6 +137,7 @@ internal sealed class AccountPage : UserControl, IPage
         problems.AddRange(Expiry.Collect([config], MainWindow.Current.RenewWarnDays).Select(e => e.Text));
 
         page.Children.Add(Header(config, session, problems, ready, GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused));
+        page.Children.Add(netCheck.Update(config, ready, session));
         page.Children.Add(Steps(config, ready, session, bound));
         page.Children.Add(QuotaCard(config, bound));
         page.Children.Add(Settings(config, session));
@@ -157,7 +161,8 @@ internal sealed class AccountPage : UserControl, IPage
         string id = config.S("id"); // 账号 id
         StackPanel body = new(); // 内容
         DockPanel head = new(); // 头像 + 名字 + 状态
-        (string stateText, Tone stateTone) = session.B("lineOnly") ? ("反代线路开着", Tone.Ok) : Snapshot.Describe(session); // 浏览器状态
+        (string stateText, Tone stateTone) = session.B("probe") ? ("正在做网络检测", Tone.Warn)
+            : session.B("lineOnly") ? ("反代线路开着", Tone.Ok) : Snapshot.Describe(session); // 浏览器状态
         Border pill = Kit.Pill(session is null ? "浏览器没开" : stateText, stateTone); // 状态
         pill.VerticalAlignment = VerticalAlignment.Center;
         Ui.Ids(pill, "pillSession_" + id, stateText);
@@ -411,7 +416,8 @@ internal sealed class AccountPage : UserControl, IPage
 
             if (await UpdateAsync(id, changes))
             {
-                MainWindow.Current.Info("节点已保存，下次打开时重新确认出口");
+                MainWindow.Current.Info("节点已保存，正在用新节点重新检测");
+                await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id }); // 换了节点：自动测一次新出口
             }
         }); // 保存节点
         saveNode.IsEnabled = !open;

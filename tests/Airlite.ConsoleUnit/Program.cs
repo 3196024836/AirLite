@@ -34,16 +34,8 @@ JsonObject Status(JsonObject? session = null, JsonObject? stop = null) => new()
     ["lastStops"] = stop is null ? new JsonObject() : new JsonObject { ["w1"] = stop },
 };
 
-JsonObject Session(string state, int pid = 0, bool bind = false, bool lineOnly = false)
-{
-    JsonObject session = new() { ["id"] = "w1", ["state"] = state, ["browserPid"] = pid, ["lineOnly"] = lineOnly }; // 会话
-    if (bind)
-    {
-        session["pendingBind"] = new JsonObject { ["ip"] = "203.0.113.1" };
-    }
-
-    return session;
-}
+JsonObject Session(string state, int pid = 0, bool firstEntry = false, bool lineOnly = false) =>
+    new() { ["id"] = "w1", ["state"] = state, ["browserPid"] = pid, ["lineOnly"] = lineOnly, ["firstEntry"] = firstEntry }; // 会话
 
 Check("没配置 → Empty", GateLogic.Decide(Status(), "w1", false) == Gate.Empty);
 Check("空 id → Empty", GateLogic.Decide(Status(), "", true) == Gate.Empty);
@@ -59,7 +51,8 @@ Check("Open 只开线路后又开了浏览器 → Open", GateLogic.Decide(Status
 Check("只开线路还在检测 → Checking", GateLogic.Decide(Status(Session("Verifying", 0, false, true)), "w1", true) == Gate.Checking);
 Check("只开线路没过 → Fail", GateLogic.Decide(Status(Session("Locked", 0, false, true)), "w1", true) == Gate.Fail);
 Check("Locked 会话 → Fail", GateLogic.Decide(Status(Session("Locked")), "w1", true) == Gate.Fail);
-Check("待确认出口优先 → Bind", GateLogic.Decide(Status(Session("Open", 42, true)), "w1", true) == Gate.Bind);
+Check("第一次进入不用人确认出口：Claude 检测中就是 Claude，通过就是 Open", GateLogic.Decide(Status(Session("Checking", 0, true)), "w1", true) == Gate.Claude
+    && GateLogic.Decide(Status(Session("Open", 42, true)), "w1", true) == Gate.Open);
 Check("别的工作区的会话不算", GateLogic.Decide(Status(Session("Open", 42)), "w2", true) == Gate.Locked);
 Check("status 为 null 不崩", GateLogic.Decide(null, "w1", true) == Gate.Locked);
 Check("StopAt 取 lastStops.at", GateLogic.StopAt(Status(null, new JsonObject { ["at"] = "T1" }), "w1") == "T1");
@@ -69,7 +62,7 @@ Check("托盘：没有工作区 → 灰", GateLogic.TrayOf([]) == TrayState.Idle
 Check("托盘：单个工作区逐项映射",
     GateLogic.TrayOf([Gate.Empty]) == TrayState.Idle && GateLogic.TrayOf([Gate.Locked]) == TrayState.Idle
     && GateLogic.TrayOf([Gate.Checking]) == TrayState.Warn && GateLogic.TrayOf([Gate.Claude]) == TrayState.Warn
-    && GateLogic.TrayOf([Gate.Bind]) == TrayState.Warn && GateLogic.TrayOf([Gate.Open]) == TrayState.Ok && GateLogic.TrayOf([Gate.Line]) == TrayState.Ok
+    && GateLogic.TrayOf([Gate.Open]) == TrayState.Ok && GateLogic.TrayOf([Gate.Line]) == TrayState.Ok
     && GateLogic.TrayOf([Gate.Fail]) == TrayState.Bad && GateLogic.TrayOf([Gate.Fused]) == TrayState.Bad);
 {
     Random trayRandom = new(20261209); // 固定种子，失败可复现
@@ -389,7 +382,7 @@ string all = string.Join("\n", sources.Select(File.ReadAllText)); // 全部源�
 string[] requiredIds =
 [
     "winMain", "browserFrame", "btnStopAll", "btnAckAlert", "btnDismissError", "dotConnection",
-    "txtAlert", "txtConnection", "txtError", "txtInfo", "btnEnter", "btnBind", "btnReverify", "btnAckStop", "btnBusy",
+    "txtAlert", "txtConnection", "txtError", "txtInfo", "btnEnter", "btnReverify", "btnAckStop", "btnBusy",
     "txtClaudeCount", "alertBanner", "gateCard", "btnTheme", "chkReduceMotion",
     "pillEnv", "txtEnvTop", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers", // v3 外壳：环境状态常驻
     "txtEnvState", "btnRecheck", "noteEnvLocked", "swRelayMaster", "btnAddAccount", // v3 环境门（v4：横幅撤掉，反代开关并进首页总开关）
@@ -747,7 +740,7 @@ Check("界面 logo（BrandMark）是生成的、已并进 App.xaml、侧栏在�
 }
 
 NodeFilterTests.Run((name, ok, detail) => Check(name, ok, detail)); // 节点筛选与延迟文字
-string linesPage = File.ReadAllText(Path.Combine(consoleDir, "Pages", "LinesPage.xaml.cs")); // 订阅页源码
+string linesPage = File.ReadAllText(Path.Combine(consoleDir, "Pages", "LinesPage.xaml.cs")) + File.ReadAllText(Path.Combine(consoleDir, "Pages", "NodeView.cs")); // 订阅页源码（节点行在 NodeView）
 Check("节点详情的结论行走 NodeFilter.Verdict（合格的不写“原因”、不标红）", linesPage.Contains("NodeFilter.Verdict(state,") && !linesPage.Contains("\"原因：\" + check.S(\"reason\")"), "");
 string motionSource = File.ReadAllText(Path.Combine(consoleDir, "Motion.cs")); // 动效源码
 System.Text.RegularExpressions.Match heartFps = System.Text.RegularExpressions.Regex.Match(motionSource, @"HeartFrameRate = (\d+);"); // 心跳帧率常量
@@ -770,6 +763,9 @@ bool idleOnlyWhileScanning = idleDots.All(line => line.Contains("scan ?", String
 Check("首页状态灯：灰灯不常驻在真色灯下面（真色灯底色半透明，会透出灰点把勾染脏）", idleOnlyWhileScanning, string.Join(" | ", idleDots));
 ReadyTests.Run((name, ok, detail) => Check(name, ok, detail)); // 三色灯与下一步映射
 HomeTests.Run((name, ok, detail) => Check(name, ok, detail)); // 首页逐项清单
+NetCheckTests.Run((name, ok, detail) => Check(name, ok, detail)); // 账号网络检测
+NodeLiveTests.Run((name, ok, detail) => Check(name, ok, detail)); // 订阅页完整检测
+LayoutTests.Run((name, ok, detail) => Check(name, ok, detail)); // 自适应排版
 Console.WriteLine($"通过 {passed}，失败 {failed}");
 return failed == 0 ? 0 : 1;
 

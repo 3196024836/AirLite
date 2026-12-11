@@ -7,24 +7,18 @@ namespace AirLite.Gui.Pages;
 
 /// <summary>
 /// 开始使用页（原型 16/17）：三步横向向导。第 1 步起名配色，第 2 步选节点和出口策略（卡片单选），
-/// 第 3 步核对摘要、创建并打开，下面的验收进度由每秒快照驱动。
+/// 第 3 步核对摘要、创建：建好就跳到账号详情页自动做网络检测（不弹窗、不开浏览器）。
 /// </summary>
 public partial class StartPage : UserControl, IPage
 {
     /// <summary>向导三步的名字。</summary>
     private static readonly string[] WizardNames = ["起名配色", "线路与出口", "创建并验收"]; // 向导步骤
 
-    /// <summary>验收进度的五步。</summary>
-    private static readonly string[] StepNames = ["创建", "起线路", "核对出口", "等你确认绑定", "打开浏览器"]; // 验收步骤
-
     /// <summary>可选的工作区颜色（用户数据，不随主题变；第一个是默认蓝）。</summary>
     private static readonly string[] Palette = ["#4F8EF7", "#A855F7", "#F97316", "#10B981", "#EC4899", "#EAB308"]; // 色板
 
     /// <summary>向导当前在第几步（0 起）。</summary>
     private int wizard; // 向导位置
-
-    /// <summary>当前跟踪的工作区 id；空表示还没创建。</summary>
-    private string trackedId = ""; // 跟踪的工作区
 
     /// <summary>是否正在创建中，避免重复点击。</summary>
     private bool busy; // 忙碌标记
@@ -38,20 +32,15 @@ public partial class StartPage : UserControl, IPage
         InitializeComponent();
         BuildSwatches();
         ShowWizard(0, false);
-        RenderSteps(null);
     }
 
     /// <summary>页面显示时读节点列表和默认出口策略。</summary>
     public void OnShown() => _ = LoadFormAsync();
 
-    /// <summary>收到新快照时更新验收进度。</summary>
+    /// <summary>这页不跟快照（创建完就离开）。</summary>
     /// <param name="snapshot">快照。</param>
     void IPage.OnSnapshot(Snapshot snapshot)
     {
-        if (trackedId.Length > 0)
-        {
-            RenderSteps(snapshot);
-        }
     }
 
     /// <summary>出口策略卡片下面的一句话说明。</summary>
@@ -285,62 +274,7 @@ public partial class StartPage : UserControl, IPage
         return length == 0 || length > 40 ? "名称要填 1 到 40 个字。" : null;
     }
 
-    /// <summary>按状态重画验收进度的五步。</summary>
-    /// <param name="snapshot">快照；null 表示还没创建。</param>
-    private void RenderSteps(Snapshot? snapshot)
-    {
-        int current = 0; // 当前进行到第几步（0 起）
-        string problem = ""; // 卡住的原因
-        bool showAck = false; // 是否显示确认绑定按钮
-        if (trackedId.Length > 0)
-        {
-            current = 1;
-            JsonObject? session = snapshot?.Session(trackedId); // 会话状态
-            if (session is not null)
-            {
-                string state = session.S("state"); // 状态
-                if (state == "Open")
-                {
-                    current = StepNames.Length;
-                }
-                else if (session["pendingBind"] is not null)
-                {
-                    current = 3;
-                    showAck = true;
-                }
-                else if (state == "Verifying")
-                {
-                    current = session["exit"] is not null ? 2 : 1;
-                }
-                else if (state == "Locked")
-                {
-                    problem = session.S("hint").Length > 0 ? session.S("hint") : session.S("reason");
-                }
-            }
-        }
-
-        Steps.Children.Clear();
-        Steps.Visibility = trackedId.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        for (int i = 0; i < StepNames.Length; i++)
-        {
-            string mark = i < current ? "done" : i == current ? (problem.Length > 0 ? "failed" : "active") : "todo"; // 这一步状态
-            DockPanel row = Kit.StepRow(i + 1, StepNames[i], mark); // 一行
-            Ui.Ids(row, "step_" + (i + 1), StepNames[i] + (mark == "done" ? "（完成）" : mark == "todo" ? "（未开始）" : "（进行中）"));
-            Steps.Children.Add(row);
-        }
-
-        if (problem.Length > 0)
-        {
-            TextBlock why = Ui.Text(problem, 12, Tone.Bad); // 卡住原因
-            why.Margin = new Thickness(Kit.StepCircleSize + 12, 4, 0, 0); // 和步骤文字左端对齐
-            why.TextWrapping = TextWrapping.Wrap;
-            Steps.Children.Add(why);
-        }
-
-        BtnAckBind.Visibility = showAck ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    /// <summary>创建工作区并打开。</summary>
+    /// <summary>创建工作区，跳到详情页做网络检测。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnCreate(object sender, RoutedEventArgs e)
@@ -385,15 +319,11 @@ public partial class StartPage : UserControl, IPage
                 return;
             }
 
-            trackedId = created.S("id");
-            TxtStepTarget.Text = "验收进度：" + name;
-            RenderSteps(MainWindow.Current.Latest);
-            MainWindow.Current.Info($"已创建 {name}，正在打开…");
-            JsonNode? opened = await MainWindow.Current.EnterAsync(trackedId); // 打开结果
-            if (opened is not null)
-            {
-                MainWindow.Current.Info($"{name} 已发出打开请求，按下面的步骤继续。");
-            }
+            string id = created.S("id"); // 新账号
+            await MainWindow.Current.WaitSnapshotAsync(s => s.Config(id) is not null, TimeSpan.FromSeconds(5)); // 等快照里有它，详情页才画得出来
+            MainWindow.Current.OpenAccount(id);
+            await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id }); // 不开浏览器：后台做一次网络检测
+            MainWindow.Current.Info($"已创建 {name}，正在做网络检测；通过后点“打开浏览器”。");
         }
         finally
         {
@@ -406,16 +336,4 @@ public partial class StartPage : UserControl, IPage
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private void OnOpenMigrate(object sender, RoutedEventArgs e) => MainWindow.Current.Navigate("migrate");
-
-    /// <summary>确认首次出口绑定（workspace.ack）。</summary>
-    /// <param name="sender">按钮。</param>
-    /// <param name="e">事件。</param>
-    private async void OnAckBind(object sender, RoutedEventArgs e)
-    {
-        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.ack", ["id"] = trackedId }); // 响应
-        if (data is not null)
-        {
-            MainWindow.Current.Info(data.S("message").Length > 0 ? data.S("message") : "已确认绑定。");
-        }
-    }
 }

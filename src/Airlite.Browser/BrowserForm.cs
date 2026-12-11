@@ -37,6 +37,7 @@ internal sealed partial class BrowserForm : Form
     private bool checkSent; // 本轮检测读数已交
     private DateTime checkSince = DateTime.Now; // 本轮检测开始时刻
     private string lastReadings = string.Empty; // 上一次抓到的完整读数（连续两次一致才交，避免页面还在变）
+    private string timezone; // 当前时区（起始按出口；Claude 检测页说不一致时 Guard 会让它改成 Claude 出口的时区）
 
     /// <summary>创建主窗口。</summary>
     /// <param name="session">会话参数。</param>
@@ -47,6 +48,7 @@ internal sealed partial class BrowserForm : Form
     public BrowserForm(SessionInfo session, GuardClient guard, string workspace, long parentHwnd = 0, bool hidden = false)
     {
         this.session = session;
+        timezone = session.Timezone;
         this.guard = guard;
         this.workspace = workspace;
         this.hidden = hidden;
@@ -862,6 +864,16 @@ internal sealed partial class BrowserForm : Form
             JsonObject request = new() { ["cmd"] = "browser.claudeCheck", ["workspace"] = workspace, ["readings"] = readings }; // 请求
             JsonObject response = await Task.Run(() => guard.Call(request)); // 响应
             LogEvent("claudeVerdict", tab, response.ToJsonString());
+            JsonNode? verdict = response["data"] ?? response; // 判定
+            if (verdict["retry"]?.GetValue<bool>() == true && verdict["timezone"]?.GetValue<string>() is { Length: > 0 } zone)
+            {
+                await ChangeTimezoneAsync(zone); // 时区对齐到 Claude 出口后重新加载检测页再测
+                checkSent = false;
+                lastReadings = string.Empty;
+                checkSince = DateTime.Now;
+                tab.ShowingCheck = false;
+                ApplyToTab(tab);
+            }
         }
         catch (Exception error)
         {

@@ -1,4 +1,4 @@
-// GuardCore.Ready.cs — 首页裁决：本机防护（决定反代总开关能不能开）+ 订阅和各账号检测项（只提示）。
+﻿// GuardCore.Ready.cs — 首页裁决：本机防护（决定反代总开关能不能开）+ 订阅和各账号检测项（只提示）。
 
 using System.Text.Json.Nodes;
 
@@ -280,7 +280,7 @@ internal sealed partial class GuardCore
             "login" => (light, step, "未登录 Claude：去登录"),
             "authorize" => (light, step, "未授权反代：去授权"),
             "node" => (light, step, blocker!.StartsWith("选的节点") ? "节点不在了：换一个节点" : "未选节点：去选节点"),
-            "confirmExit" => (light, step, "未确认出口：打开一次浏览器确认"),
+            "confirmExit" => (light, step, "还没检测过：做一次检测"),
             "ack" => ("red", step, blocker!),
             _ when lastFailed => ("red", "recheck", "检测没通过：看哪一项没过，换节点或重新检测"),
             _ when autoOff => ("red", "enable", $"已自动停用：{space["disabledReason"]!.GetValue<string>()}"),
