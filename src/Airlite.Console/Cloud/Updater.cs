@@ -1,5 +1,4 @@
 using System.IO;
-using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -24,9 +23,9 @@ public enum UpdateStatus
 
 /// <summary>可下载的新版本信息。</summary>
 /// <param name="Version">新版本号。</param>
-/// <param name="ReleaseNotes">发布说明（最多 2000 字）。</param>
+/// <param name="ReleaseNotes">发布说明（最多 2000 字）；取不到时是指向发布页的一句话。</param>
 /// <param name="AssetName">安装包文件名。</param>
-/// <param name="Size">安装包大小（字节）。</param>
+/// <param name="Size">安装包大小（字节）；检查阶段不知道时为 0，下载时从响应头取。</param>
 /// <param name="Sha256">安装包 SHA-256（小写十六进制）。</param>
 /// <param name="DownloadUrl">下载地址。</param>
 public sealed record UpdateInfo(Version Version, string ReleaseNotes, string AssetName, long Size, string Sha256, string DownloadUrl);
@@ -38,12 +37,18 @@ public sealed record UpdateInfo(Version Version, string ReleaseNotes, string Ass
 public sealed record UpdateCheckResult(UpdateStatus Status, string Message, UpdateInfo? Info);
 
 /// <summary>
-/// 软件更新：从 GitHub Release 查最新版本，选安装包并取得 SHA-256，下载时边下边校验，不匹配就删除。
-/// 没有校验值一律拒绝更新。
+/// 软件更新。不调 GitHub API 查版本（匿名每个 IP 每小时只有 60 次，机场出口 IP 上人人共用，忙的节点直接 403）：
+/// 改访问 github.com/{repo}/releases/latest 看跳转得到 tag，再按发布工作流固定的文件名拼出安装包和 .sha256 的下载地址。
+/// 发布说明才用 API，而且尽力而为，失败不影响更新。
+/// 两条线路依次试：线路一是控制台自己的 HttpClient（走系统代理），线路二是让 Guard 去取（不受 WFP 限制）。
+/// 下载后一定核对 SHA-256，不匹配就删除；没有校验值一律拒绝更新。
 /// </summary>
 public sealed class Updater
 {
-    /// <summary>默认 API 基址。</summary>
+    /// <summary>默认网页基址（版本跳转和下载走这里，不限流）。</summary>
+    public const string DefaultWebBase = "https://github.com"; // 默认网页基址
+
+    /// <summary>默认 API 基址（只用来取发布说明）。</summary>
     public const string DefaultApiBase = "https://api.github.com"; // 默认 API 基址
 
     /// <summary>默认仓库。</summary>
@@ -55,8 +60,8 @@ public sealed class Updater
     /// <summary>发布说明最大字数。</summary>
     public const int MaxNotesLength = 2000; // 发布说明上限
 
-    /// <summary>校验文件（.sha256 / SHA256SUMS）最大字节数。</summary>
-    private const long MaxHashFileBytes = 1024 * 1024; // 校验文件上限
+    /// <summary>取发布说明的最长等待（秒）。</summary>
+    private const int NotesTimeoutSeconds = 8; // 发布说明超时
 
     /// <summary>User-Agent。</summary>
     private const string UserAgent = "AirLite-Updater"; // 请求标识
@@ -64,8 +69,14 @@ public sealed class Updater
     /// <summary>64 位十六进制。</summary>
     private static readonly Regex HexRegex = new("^[0-9a-fA-F]{64}$", RegexOptions.Compiled); // SHA-256 格式
 
-    /// <summary>HTTP 客户端（调用方传入）。</summary>
-    private readonly HttpClient _http; // HTTP 客户端
+    /// <summary>tag 里能出现的字符（拼下载地址前先卡死，防止跳转地址里夹带路径）。</summary>
+    private static readonly Regex TagRegex = new(@"^[0-9A-Za-z][0-9A-Za-z.+\-]*$", RegexOptions.Compiled); // tag 格式
+
+    /// <summary>跳转地址里的 tag 部分。</summary>
+    private static readonly Regex TagInPathRegex = new(@"/releases/tag/([^/?#]+)", RegexOptions.Compiled); // 跳转路径
+
+    /// <summary>网页基址。</summary>
+    private readonly string _webBase; // 网页基址
 
     /// <summary>API 基址。</summary>
     private readonly string _apiBase; // API 基址
@@ -76,17 +87,90 @@ public sealed class Updater
     /// <summary>是否允许 http://127.0.0.1 下载地址（仅测试用）。</summary>
     private readonly bool _allowLoopbackHttp; // 允许本机 http
 
+    /// <summary>按顺序尝试的线路。</summary>
+    private readonly List<IUpdateRoute> _routes = new(); // 线路列表
+
     /// <summary>创建更新器。</summary>
-    /// <param name="http">HTTP 客户端。</param>
-    /// <param name="apiBase">API 基址，默认 GitHub。</param>
+    /// <param name="http">HTTP 客户端。必须关闭自动重定向（AllowAutoRedirect=false）：更新器自己逐跳跟随并检查每一跳。</param>
+    /// <param name="webBase">网页基址，默认 GitHub。</param>
+    /// <param name="apiBase">API 基址，默认 GitHub；只用来取发布说明。</param>
     /// <param name="repo">仓库 owner/name。</param>
     /// <param name="allowLoopbackHttp">是否允许 http://127.0.0.1 地址（仅测试用，默认关）。</param>
-    public Updater(HttpClient http, string apiBase = DefaultApiBase, string repo = DefaultRepo, bool allowLoopbackHttp = false)
+    /// <param name="guard">线路二：通过 Guard 取；为 null 就只有线路一。</param>
+    public Updater(
+        HttpClient http, string webBase = DefaultWebBase, string apiBase = DefaultApiBase, string repo = DefaultRepo,
+        bool allowLoopbackHttp = false, IGuardUpdateChannel? guard = null)
     {
-        _http = http;
+        _webBase = CloudHttp.TrimBase(webBase);
         _apiBase = CloudHttp.TrimBase(apiBase);
         _repo = repo;
         _allowLoopbackHttp = allowLoopbackHttp;
+        List<UpdateLine> lines = new() { new UpdateLine(UpdateRouteKind.SystemProxy, "system-proxy", null, false, false, true) }; // 候选线路
+        if (guard is not null)
+        {
+            lines.Add(new UpdateLine(UpdateRouteKind.Direct, "guard-direct", null, false, false, true));
+            lines.Add(new UpdateLine(UpdateRouteKind.Node, "guard-node", null, true, false, true)); // 具体用哪个节点由 Guard 现挑（合格且没被账号占用）
+        }
+
+        foreach (UpdateLine line in UpdateRoutePlan.Plan(lines)) // 按计划顺序建线路
+        {
+            _routes.Add(line.Kind == UpdateRouteKind.SystemProxy
+                ? new HttpUpdateRoute(http, IsUrlAllowed, UserAgent)
+                : new GuardUpdateRoute(guard!, line.Kind == UpdateRouteKind.Node));
+        }
+    }
+
+    /// <summary>用已排好的线路创建更新器（线路计划由 <see cref="UpdateRoutePlan"/> 产出，节点线路的具体传输由调用方提供）。</summary>
+    /// <param name="routes">按顺序要试的线路，至少一条。</param>
+    /// <param name="webBase">网页基址。</param>
+    /// <param name="apiBase">API 基址。</param>
+    /// <param name="repo">仓库 owner/name。</param>
+    /// <param name="allowLoopbackHttp">是否允许 http://127.0.0.1 地址（仅测试用）。</param>
+    internal Updater(IReadOnlyList<IUpdateRoute> routes, string webBase, string apiBase, string repo, bool allowLoopbackHttp)
+    {
+        if (routes.Count == 0)
+        {
+            throw new CloudException("没有可用的更新线路。");
+        }
+
+        _webBase = CloudHttp.TrimBase(webBase);
+        _apiBase = CloudHttp.TrimBase(apiBase);
+        _repo = repo;
+        _allowLoopbackHttp = allowLoopbackHttp;
+        _routes.AddRange(routes);
+    }
+
+    /// <summary>开发时把更新源换成本机测试源的环境变量名。</summary>
+    public const string SourceEnvName = "AIRLITE_UPDATE_BASE"; // 测试源环境变量
+
+    /// <summary>
+    /// 解析测试源：只在开发管道上、且值恰好是 http://127.0.0.1:端口（不带路径）时生效，其余一律忽略（正式版不会被环境变量改道）。
+    /// </summary>
+    /// <param name="value">环境变量的值，可为 null。</param>
+    /// <param name="devPipe">当前连的是不是开发管道。</param>
+    /// <returns>本机测试源基址；不生效返回 null。</returns>
+    public static string? ResolveSource(string? value, bool devPipe)
+    {
+        if (!devPipe || string.IsNullOrWhiteSpace(value) || !Uri.TryCreate(value.Trim(), UriKind.Absolute, out Uri? uri))
+        {
+            return null;
+        }
+
+        bool plain = uri.Scheme == Uri.UriSchemeHttp && uri.Host == "127.0.0.1" && !uri.IsDefaultPort && uri.AbsolutePath == "/"
+            && string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.UserInfo); // 只认 http://127.0.0.1:端口
+        return plain ? CloudHttp.TrimBase(uri.GetLeftPart(UriPartial.Authority)) : null;
+    }
+
+    /// <summary>创建界面用的更新器：不管更新源是 GitHub 还是开发时的本机测试源，都走同一套线路计划（系统代理 → Guard 直连 → Guard 经节点）。本机测试源只在 Guard 也是开发模式时才放行。</summary>
+    /// <param name="http">HTTP 客户端（必须关闭自动重定向）。</param>
+    /// <param name="guard">Guard 通道。</param>
+    /// <param name="devPipe">当前连的是不是开发管道。</param>
+    /// <param name="sourceValue">环境变量 <see cref="SourceEnvName"/> 的值。</param>
+    /// <returns>更新器。</returns>
+    public static Updater Create(HttpClient http, IGuardUpdateChannel? guard, bool devPipe, string? sourceValue)
+    {
+        string? local = ResolveSource(sourceValue, devPipe); // 本机测试源
+        return local is null ? new Updater(http, guard: guard) : new Updater(http, local, local, DefaultRepo, true, guard);
     }
 
     /// <summary>把 v1.2.3 / 1.2.3 / 1.2.3-beta 解析成版本号（缺的段补 0）。</summary>
@@ -128,83 +212,63 @@ public sealed class Updater
     /// <summary>检查有没有新版本。</summary>
     /// <param name="current">当前版本。</param>
     /// <param name="token">取消令牌。</param>
-    /// <returns>检查结果；网络故障抛 <see cref="CloudException"/>。</returns>
+    /// <returns>检查结果；所有线路都失败时抛 <see cref="CloudException"/>，消息说明哪条线路的哪个域名为什么失败。</returns>
     public async Task<UpdateCheckResult> CheckAsync(Version current, CancellationToken token = default)
     {
-        string url = $"{_apiBase}/repos/{_repo}/releases/latest"; // 请求地址
-        JsonObject release; // 发布信息
-        using (HttpResponseMessage response = await CloudHttp.SendAsync(
-            _http, CloudHttp.CreateRequest(HttpMethod.Get, url, UserAgent, "application/vnd.github+json"),
-            HttpCompletionOption.ResponseContentRead, token).ConfigureAwait(false))
+        string latestUrl = $"{_webBase}/{_repo}/releases/latest"; // 最新版跳转地址
+        RouteReply latest = await OnRoutesAsync(
+            "检查更新", r => r.GetAsync(latestUrl, false, token), reply => Judge(reply, expectRedirect: true)).ConfigureAwait(false); // 跳转回复
+        if (latest.Status == 404)
         {
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                return new UpdateCheckResult(UpdateStatus.NoRelease, "还没有发布任何版本，暂时没有可用更新。", null);
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                throw await CloudHttp.DescribeAsync(response, "检查更新", token).ConfigureAwait(false);
-            }
-
-            release = CloudHttp.ParseObject(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+            return new UpdateCheckResult(UpdateStatus.NoRelease, "还没有发布任何版本，暂时没有可用更新。", null);
         }
 
-        string tag = CloudHttp.Str(release, "tag_name") ?? string.Empty; // 版本标签
-        if (!TryParseTag(tag, out Version latest))
+        Match tagMatch = TagInPathRegex.Match(latest.Location ?? string.Empty); // 从跳转地址取 tag
+        string tag = tagMatch.Success ? Uri.UnescapeDataString(tagMatch.Groups[1].Value) : string.Empty; // 版本标签
+        if (!TagRegex.IsMatch(tag) || !TryParseTag(tag, out Version newest))
         {
             throw new CloudException($"最新发布的版本号“{tag}”格式无法识别，请稍后再试。");
         }
 
-        if (latest <= Normalize(current))
+        if (newest <= Normalize(current))
         {
             return new UpdateCheckResult(UpdateStatus.UpToDate, "已是最新版本。", null);
         }
 
-        string notes = CloudHttp.Str(release, "body") ?? string.Empty; // 发布说明
-        if (notes.Length > MaxNotesLength)
-        {
-            notes = notes[..MaxNotesLength];
-        }
-
-        List<JsonObject> assets = (release["assets"] as JsonArray)?.OfType<JsonObject>().ToList() ?? new List<JsonObject>(); // 附件列表
-        JsonObject? asset = PickInstaller(assets); // 选中的安装包
-        if (asset == null)
-        {
-            return Reject($"新版本 {latest} 没有提供安装包，暂时不能自动更新。");
-        }
-
-        string name = CloudHttp.Str(asset, "name") ?? string.Empty; // 安装包名
-        string downloadUrl = CloudHttp.Str(asset, "browser_download_url") ?? string.Empty; // 下载地址
-        long size = CloudHttp.Int(asset, "size") ?? 0; // 安装包大小
+        string name = $"AirLite-Setup-{tag.TrimStart('v', 'V')}.exe"; // 安装包名（发布工作流固定的写法）
+        string downloadUrl = $"{_webBase}/{_repo}/releases/download/{tag}/{name}"; // 下载地址
         if (!IsUrlAllowed(downloadUrl))
         {
             return Reject("新版本的下载地址不是安全的 https 地址，已拒绝更新。");
         }
 
-        if (size > MaxAssetBytes)
+        string shaUrl = downloadUrl + ".sha256"; // 校验文件地址
+        RouteReply shaReply = await OnRoutesAsync(
+            "取校验值", r => r.GetAsync(shaUrl, true, token), reply => Judge(reply, expectRedirect: false)).ConfigureAwait(false); // 校验文件回复
+        if (shaReply.Status == 404)
         {
-            return Reject("新版本的安装包超过 500MB，已拒绝更新。");
+            return Reject($"新版本 {newest} 没有提供安装包或 SHA-256 校验值，暂时不能自动更新。");
         }
 
-        string? sha = await FindHashAsync(asset, assets, name, token).ConfigureAwait(false); // 校验值
+        string? sha = ParseHash(shaReply.Text, name, false); // 校验值
         if (sha == null)
         {
-            return Reject("新版本没有提供 SHA-256 校验值，为了安全已拒绝更新。");
+            return Reject("新版本的 SHA-256 校验文件格式不对，为了安全已拒绝更新。");
         }
 
-        UpdateInfo info = new(latest, notes, name, size, sha, downloadUrl); // 新版本信息
-        return new UpdateCheckResult(UpdateStatus.UpdateAvailable, $"发现新版本 {latest}。", info);
+        string notes = await FetchNotesAsync(tag, token).ConfigureAwait(false); // 发布说明
+        UpdateInfo info = new(newest, notes, name, 0, sha, downloadUrl); // 新版本信息
+        return new UpdateCheckResult(UpdateStatus.UpdateAvailable, $"发现新版本 {newest}。", info);
     }
 
-    /// <summary>下载安装包到目标目录，边下边算 SHA-256，匹配才改成正式文件名。</summary>
+    /// <summary>下载安装包到目标目录：依次试各条线路，下完进入“校验中”核对 SHA-256，匹配才改成正式文件名。</summary>
     /// <param name="info">新版本信息。</param>
     /// <param name="targetDir">目标目录（不存在会创建）。</param>
-    /// <param name="progress">进度 0~1，可为 null。</param>
-    /// <param name="token">取消令牌。</param>
-    /// <returns>下载好的安装包完整路径。</returns>
+    /// <param name="progress">进度（阶段、百分比、速度、剩余时间），可为 null。</param>
+    /// <param name="token">取消令牌；取消时抛 <see cref="OperationCanceledException"/>，并已删除没下完的文件。</param>
+    /// <returns>下载好并核对通过的安装包完整路径。</returns>
     public async Task<string> DownloadAsync(
-        UpdateInfo info, string targetDir, IProgress<double>? progress = null, CancellationToken token = default)
+        UpdateInfo info, string targetDir, IProgress<UpdateProgress>? progress = null, CancellationToken token = default)
     {
         if (!IsUrlAllowed(info.DownloadUrl))
         {
@@ -229,72 +293,156 @@ public sealed class Updater
 
         Directory.CreateDirectory(targetDir);
         string finalPath = Path.Combine(targetDir, safeName); // 正式文件路径
-        string partPath = finalPath + ".part"; // 临时文件路径
+        string? produced = null; // 线路交付的文件（可能在 Guard 目录里）
+        UpdateProgressTracker tracker = new(progress); // 进度跟踪
         try
         {
-            string actual; // 实际 SHA-256
-            using (HttpResponseMessage response = await CloudHttp.SendAsync(
-                _http, CloudHttp.CreateRequest(HttpMethod.Get, info.DownloadUrl, UserAgent, "application/octet-stream"),
-                HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
+            produced = await OnRoutesAsync(
+                "下载安装包",
+                r =>
+                {
+                    tracker.Start(r.Name);
+                    InlineProgress<(long Done, long Total)> relay = new(t => tracker.Report(t.Done, t.Total)); // 线路进度转给跟踪器
+                    return r.DownloadAsync(info.DownloadUrl, safeName, info.Sha256, MaxAssetBytes, targetDir, relay, token);
+                },
+                _ => null).ConfigureAwait(false);
+            long length = new FileInfo(produced).Length; // 安装包大小
+            tracker.Verifying(length);
+            if (!IsInside(produced, targetDir))
             {
-                if (!response.IsSuccessStatusCode)
-                {
-                    throw await CloudHttp.DescribeAsync(response, "下载安装包", token).ConfigureAwait(false);
-                }
-
-                long? length = response.Content.Headers.ContentLength; // 服务器声明的长度
-                if (length > MaxAssetBytes)
-                {
-                    throw new CloudException("安装包超过 500MB，已拒绝下载。");
-                }
-
-                double total = length ?? (info.Size > 0 ? info.Size : 0); // 进度分母
-                using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); // 哈希计算器
-                await using (Stream input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false)) // 网络流
-                await using (FileStream output = new(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true)) // 临时文件流
-                {
-                    byte[] buffer = new byte[81920]; // 读缓冲
-                    long done = 0; // 已下载字节
-                    while (true)
-                    {
-                        int read = await input.ReadAsync(buffer, token).ConfigureAwait(false); // 本次读到的字节
-                        if (read == 0)
-                        {
-                            break;
-                        }
-
-                        done += read;
-                        if (done > MaxAssetBytes)
-                        {
-                            throw new CloudException("安装包超过 500MB，已中止下载。");
-                        }
-
-                        hash.AppendData(buffer, 0, read);
-                        await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-                        if (total > 0)
-                        {
-                            progress?.Report(Math.Min(1.0, done / total));
-                        }
-                    }
-                }
-
-                actual = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+                // Guard 目录里的文件：先拷到自己的目录再核对，避免“核对完、使用前”被换掉
+                string local = finalPath + ".part"; // 本机临时文件
+                File.Copy(produced, local, true);
+                produced = local;
             }
 
+            string actual = await HashFileAsync(produced, token).ConfigureAwait(false); // 实际 SHA-256
             if (!string.Equals(actual, info.Sha256, StringComparison.OrdinalIgnoreCase))
             {
                 throw new CloudException("安装包校验失败（文件可能被篡改或下载不完整），已删除，请稍后重试。");
             }
 
-            File.Move(partPath, finalPath, true);
-            progress?.Report(1.0);
-            return finalPath;
+            File.Move(produced, finalPath, true);
+            produced = finalPath;
+
+            tracker.Ready(length);
+            return produced;
         }
         catch
         {
-            TryDelete(partPath);
+            HttpUpdateRoute.TryDelete(finalPath + ".part");
+            if (produced is not null)
+            {
+                HttpUpdateRoute.TryDelete(produced);
+            }
+
             throw;
         }
+    }
+
+    /// <summary>依次试每条线路：回复被 judge 判为失败（返回原因）或线路抛 <see cref="CloudException"/> 就换下一条；全失败时抛出一句话总结。</summary>
+    /// <typeparam name="T">线路操作的返回类型。</typeparam>
+    /// <param name="what">在做什么（写进失败说明），如“检查更新”。</param>
+    /// <param name="action">对某条线路执行的操作。</param>
+    /// <param name="judge">判断回复：返回 null 表示接受，返回文字表示这条线路失败的原因。</param>
+    /// <returns>第一条成功线路的结果。</returns>
+    private async Task<T> OnRoutesAsync<T>(string what, Func<IUpdateRoute, Task<T>> action, Func<T, string?> judge)
+    {
+        List<string> failures = new(); // 各线路的失败原因
+        foreach (IUpdateRoute route in _routes) // 逐条线路
+        {
+            try
+            {
+                T result = await action(route).ConfigureAwait(false); // 本线路结果
+                string? reason = judge(result); // 失败原因
+                if (reason is null)
+                {
+                    return result;
+                }
+
+                failures.Add($"{route.Name}{reason}");
+            }
+            catch (CloudException ex)
+            {
+                failures.Add($"{route.Name}：{ex.Message}");
+            }
+        }
+
+        string tail = _routes.Count < 2 ? "（Guard 线路不可用）" : string.Empty; // 没有第二条线路的提示
+        throw new CloudException($"{what}失败，{string.Join("；", failures)}{tail}。请稍后重试，或换个节点。");
+    }
+
+    /// <summary>判断一次小请求的回复：能用返回 null，否则返回写着域名和原因的失败说明。</summary>
+    /// <param name="reply">回复。</param>
+    /// <param name="expectRedirect">是否期望得到跳转（查最新版本时为 true）。</param>
+    /// <returns>null 表示接受。</returns>
+    private static string? Judge(RouteReply reply, bool expectRedirect)
+    {
+        if (reply.Status == 404)
+        {
+            return null;
+        }
+
+        bool good = expectRedirect ? reply.Status is >= 300 and < 400 && reply.Location is not null : reply.Status is >= 200 and < 300; // 是否符合预期
+        return good ? null : $"：{reply.Host} {HttpUpdateRoute.Reason(reply.Status)}";
+    }
+
+    /// <summary>尽力取发布说明（用 API，可能被限流）：任何失败都不报错，退回“详见发布页”。</summary>
+    /// <param name="tag">版本标签。</param>
+    /// <param name="token">取消令牌。</param>
+    /// <returns>发布说明文字，最多 2000 字。</returns>
+    private async Task<string> FetchNotesAsync(string tag, CancellationToken token)
+    {
+        string fallback = $"详见 GitHub 发布页：{_webBase}/{_repo}/releases/tag/{tag}"; // 取不到时的说明
+        string url = $"{_apiBase}/repos/{_repo}/releases/tags/{tag}"; // API 地址
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(token); // 限时
+        limit.CancelAfter(TimeSpan.FromSeconds(NotesTimeoutSeconds));
+        foreach (IUpdateRoute route in _routes) // 逐条线路
+        {
+            try
+            {
+                RouteReply reply = await route.GetAsync(url, true, limit.Token).ConfigureAwait(false); // API 回复
+                if (reply.Status != 200)
+                {
+                    continue;
+                }
+
+                string body = CloudHttp.Str(CloudHttp.ParseObject(reply.Text), "body") ?? string.Empty; // 说明正文
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    return fallback;
+                }
+
+                return body.Length > MaxNotesLength ? body[..MaxNotesLength] : body;
+            }
+            catch (Exception ex) when ((ex is CloudException or OperationCanceledException) && !token.IsCancellationRequested)
+            {
+                // 说明只是锦上添花：这条线路不行就试下一条，都不行用 fallback
+            }
+        }
+
+        return fallback;
+    }
+
+    /// <summary>算文件 SHA-256。</summary>
+    /// <param name="path">文件路径。</param>
+    /// <param name="token">取消令牌。</param>
+    /// <returns>小写十六进制。</returns>
+    private static async Task<string> HashFileAsync(string path, CancellationToken token)
+    {
+        await using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true); // 文件流
+        byte[] hash = await SHA256.HashDataAsync(stream, token).ConfigureAwait(false); // 哈希
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>文件是不是在目录里面（用来判断能不能改名；Guard 目录里的文件我们改不了名）。</summary>
+    /// <param name="file">文件路径。</param>
+    /// <param name="dir">目录。</param>
+    /// <returns>在目录里返回 true。</returns>
+    private static bool IsInside(string file, string dir)
+    {
+        string root = Path.GetFullPath(dir).TrimEnd('\\', '/') + Path.DirectorySeparatorChar; // 目录全路径
+        return Path.GetFullPath(file).StartsWith(root, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>构造“拒绝更新”的结果。</summary>
@@ -303,24 +451,6 @@ public sealed class Updater
     private static UpdateCheckResult Reject(string message)
     {
         return new UpdateCheckResult(UpdateStatus.Rejected, message, null);
-    }
-
-    /// <summary>尽力删除文件，失败忽略。</summary>
-    /// <param name="path">文件路径。</param>
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // 删不掉就留着，下次下载会覆盖
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // 同上
-        }
     }
 
     /// <summary>地址是否允许：https，或（开关打开时）http://127.0.0.1。</summary>
@@ -339,98 +469,6 @@ public sealed class Updater
         }
 
         return _allowLoopbackHttp && uri.Scheme == Uri.UriSchemeHttp && uri.Host == "127.0.0.1";
-    }
-
-    /// <summary>选安装包：优先 AirLite-Setup*.exe，其次任意 .exe/.msi。</summary>
-    /// <param name="assets">附件列表。</param>
-    /// <returns>选中的附件或 null。</returns>
-    private static JsonObject? PickInstaller(List<JsonObject> assets)
-    {
-        foreach (JsonObject a in assets) // 逐个附件
-        {
-            string n = CloudHttp.Str(a, "name") ?? string.Empty; // 附件名
-            if (n.StartsWith("AirLite-Setup", StringComparison.OrdinalIgnoreCase) && n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                return a;
-            }
-        }
-
-        foreach (JsonObject a in assets) // 逐个附件
-        {
-            string n = CloudHttp.Str(a, "name") ?? string.Empty; // 附件名
-            if (n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
-            {
-                return a;
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>按顺序找 SHA-256：digest 字段、同名 .sha256、SHA256SUMS(.txt)。</summary>
-    /// <param name="asset">安装包附件。</param>
-    /// <param name="assets">全部附件。</param>
-    /// <param name="name">安装包名。</param>
-    /// <param name="token">取消令牌。</param>
-    /// <returns>小写十六进制，找不到返回 null。</returns>
-    private async Task<string?> FindHashAsync(JsonObject asset, List<JsonObject> assets, string name, CancellationToken token)
-    {
-        string? digest = CloudHttp.Str(asset, "digest"); // digest 字段
-        if (digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-        {
-            string digestHex = digest[7..]; // 十六进制部分
-            if (HexRegex.IsMatch(digestHex))
-            {
-                return digestHex.ToLowerInvariant();
-            }
-        }
-
-        JsonObject? single = assets.FirstOrDefault(a => string.Equals(CloudHttp.Str(a, "name"), name + ".sha256", StringComparison.OrdinalIgnoreCase)); // 同名 .sha256
-        if (single != null)
-        {
-            string? singleText = await FetchSmallTextAsync(single, token).ConfigureAwait(false); // 文件内容
-            string? singleHex = singleText == null ? null : ParseHash(singleText, name, false); // 解析结果
-            if (singleHex != null)
-            {
-                return singleHex;
-            }
-        }
-
-        JsonObject? sums = assets.FirstOrDefault(a =>
-        {
-            string n = CloudHttp.Str(a, "name") ?? string.Empty; // 附件名
-            return n.Equals("SHA256SUMS", StringComparison.OrdinalIgnoreCase) || n.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase);
-        }); // 汇总校验文件
-        if (sums != null)
-        {
-            string? sumsText = await FetchSmallTextAsync(sums, token).ConfigureAwait(false); // 文件内容
-            return sumsText == null ? null : ParseHash(sumsText, name, true);
-        }
-
-        return null;
-    }
-
-    /// <summary>下载一个小文本附件（校验文件）；地址不安全或过大返回 null。</summary>
-    /// <param name="asset">附件。</param>
-    /// <param name="token">取消令牌。</param>
-    /// <returns>文本或 null。</returns>
-    private async Task<string?> FetchSmallTextAsync(JsonObject asset, CancellationToken token)
-    {
-        string url = CloudHttp.Str(asset, "browser_download_url") ?? string.Empty; // 附件地址
-        if (!IsUrlAllowed(url))
-        {
-            return null;
-        }
-
-        using HttpResponseMessage response = await CloudHttp.SendAsync(
-            _http, CloudHttp.CreateRequest(HttpMethod.Get, url, UserAgent, "application/octet-stream"),
-            HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); // 响应
-        if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaxHashFileBytes)
-        {
-            return null;
-        }
-
-        return await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
     }
 
     /// <summary>从校验文件文本里找出指定文件的哈希（“hash  文件名”或“hash *文件名”行）。</summary>

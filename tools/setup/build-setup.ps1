@@ -5,7 +5,7 @@
 #   2. 按 tools\setup\deps.json 下载 Mihomo、CLIProxyAPI（固定版本，核对 SHA-256）；WebView2 运行时太大，不打进包，安装时再下载并核对。
 #   3. 连同 tools\install 的脚本、LICENSE、第三方说明打成 payload.zip，追加到安装器外壳末尾：
 #      [外壳 exe][payload.zip][SHA-256 32 字节][长度 8 字节小端][魔数 AIRLSET1]
-#   4. 用生成的安装包跑一次 --verify 自检。
+#   4. 用生成的安装包跑一次 --verify 自检（无界面，设 __COMPAT_LAYER=RunAsInvoker 免 UAC）。
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Out,
@@ -130,6 +130,8 @@ $hash = Get-Sha256 $setup
 [IO.File]::WriteAllText("$setup.sha256", "$hash  $Name`n", $Utf8)
 
 # ---- 4. 自检 ----
-& $setup --verify --quiet | Out-Host
+# 安装包 manifest 要求管理员；自检只读文件，用 RunAsInvoker 让它在当前身份下直接跑，不弹 UAC。
+$env:__COMPAT_LAYER = 'RunAsInvoker'
+try { & $setup --verify --quiet | Out-Host } finally { Remove-Item Env:\__COMPAT_LAYER -ErrorAction SilentlyContinue }
 if ($LASTEXITCODE -ne 0) { throw "安装包自检失败（--verify 退出码 $LASTEXITCODE）" }
 Write-Host ("[打包] 完成：{0}（{1:N1} MB）SHA-256 {2}" -f $setup, ((Get-Item $setup).Length / 1MB), $hash)

@@ -122,7 +122,7 @@ internal sealed class PipeServer : IDisposable
             }
 
             response["role"] = role.ToString();
-            bool quiet = command is "status" or "browser.state" && response["ok"]?.GetValue<bool>() == true; // 高频轮询不记成功
+            bool quiet = command is "status" or "browser.state" or "update.status" or "lines.checkStatus" or "cloudflared.status" && response["ok"]?.GetValue<bool>() == true; // 高频轮询不记成功
             if (!quiet)
             {
                 Log.Write($"管道请求：pid={clientPid} 角色={role} 命令={command} 结果={(response["ok"]?.GetValue<bool>() == true ? "成功" : response["error"])}");
@@ -209,19 +209,53 @@ internal sealed class PipeServer : IDisposable
                 return Ok(core.Lines.List());
             case "lines.test":
                 return Ok(core.TestNodes(request["ids"]?.AsArray().Select(n => n!.GetValue<string>()).ToList()));
+            case "lines.check": // 节点完整检测：每个节点临时隔离环境，基础检测 + Claude 检测页全部项目
+                return Ok(core.StartNodeCheck(request["source"]?.GetValue<string>()));
+            case "lines.checkStatus":
+                return Ok(core.NodeCheckStatus());
+            case "update.fetch": // 小请求：取版本跳转、.sha256、发布说明（只许 GitHub 白名单域名）
+                return Ok(UpdateFetcher.For(policy.DataDir, devMode, core).FetchAsync(Str(request, "url"),
+                    request["follow"]?.GetValue<bool>() ?? true, ReadVia(request)).GetAwaiter().GetResult());
+            case "update.start": // 后台下载安装包到 <DataDir>\update，边下边算 SHA-256
+                return Ok(UpdateFetcher.For(policy.DataDir, devMode, core).Start(Str(request, "url"), Str(request, "name"),
+                    Str(request, "sha256"), request["maxBytes"]?.GetValue<long>() ?? 0, ReadVia(request)));
+            case "update.status": // 进度：state、bytes、total、error、path
+                return Ok(UpdateFetcher.For(policy.DataDir, devMode, core).Status());
+            case "update.cancel": // 取消下载并删掉 .part
+                return Ok(UpdateFetcher.For(policy.DataDir, devMode, core).Cancel());
+            case "cloudflared.start": // 一键：没有就下载并校验 cloudflared，再起免费随机域名隧道（已在跑则重启，地址会变）
+                return Ok(Cloudflared.For(policy.DataDir, devMode).Start(core.Settings.Get()["relayPort"]!.GetValue<int>()));
+            case "cloudflared.status": // 状态；带 since 和 waitMs 时等到状态变化（或超时）才返回，界面不用定时轮询
+                return Ok(Cloudflared.For(policy.DataDir, devMode).WaitChange(request["since"]?.GetValue<long>() ?? -1,
+                    TimeSpan.FromMilliseconds(Math.Clamp(request["waitMs"]?.GetValue<int>() ?? 0, 0, 25_000))));
+            case "cloudflared.stop": // 停隧道（也取消正在进行的下载）
+                return Ok(Cloudflared.For(policy.DataDir, devMode).Stop());
+            case "residential.import":
+                return Ok(core.Lines.ImportResidential(Str(request, "text"), request["mode"]?.GetValue<string>(),
+                    request["chain"]?.GetValue<string>(), clientPid));
+            case "residential.remove":
+                return Ok(new JsonObject { ["removed"] = core.Lines.RemoveResidential(Str(request, "id"), clientPid) });
             case "audit.tail":
                 return Ok(new JsonObject { ["items"] = Lines(core.Vault.AuditTail(Limit(request, 100))) });
             case "workspace.create":
-                return Ok(core.Workspaces.Create(request["workspace"]?.AsObject() ?? throw new InvalidDataException("缺少 workspace"),
-                    core.Settings.Get()));
+                JsonObject createInput = request["workspace"]?.AsObject() ?? throw new InvalidDataException("缺少 workspace"); // 新账号配置
+                core.RequireQualifiedNode(createInput["nodeId"]?.GetValue<string>()); // 账号只许用通过完整检测的固定节点
+                return Ok(core.Workspaces.Create(createInput, core.Settings.Get()));
             case "workspace.list":
                 return Ok(new JsonObject { ["items"] = core.Workspaces.List() });
             case "workspace.update":
                 string updateId = Str(request, "id"); // 工作区 id
-                JsonObject updated = core.Workspaces.Update(updateId,
-                    request["changes"]?.AsObject() ?? throw new InvalidDataException("缺少 changes"), core.IsOpen(updateId)); // 改后的配置
+                JsonObject changes = request["changes"]?.AsObject() ?? throw new InvalidDataException("缺少 changes"); // 要改的项
+                if (changes.ContainsKey("nodeId"))
+                {
+                    core.RequireQualifiedNode(changes["nodeId"]?.GetValue<string>()); // 换节点也只许换成合格的
+                }
+
+                JsonObject updated = core.Workspaces.Update(updateId, changes, core.IsOpen(updateId)); // 改后的配置
                 core.SyncRelayLines("改了账号设置"); // 反代开关可能变了
                 return Ok(updated);
+            case "workspace.enable":
+                return Ok(core.SetAccountEnabled(Str(request, "id"), request["enabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 enabled")));
             case "workspace.discard":
                 string discardId = Str(request, "id"); // 工作区 id
                 JsonObject discarded = core.Workspaces.SetDiscarded(discardId, true, core.IsOpen(discardId)); // 放弃后的配置
@@ -260,7 +294,7 @@ internal sealed class PipeServer : IDisposable
                 bool relayOn = request["enabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 enabled"); // 要开还是关
                 if (relayOn)
                 {
-                    core.RequireRelayReady(); // 环境检测没过、或就绪五步没全过，不许开反代（关总是允许）
+                    core.RequireRelayReady(); // 只看本机防护（环境闸门、反代程序）；没有账号通过也能开，只是暂时没账号可用（关总是允许）
                 }
 
                 JsonObject relayState = core.Relay.SetEnabled(relayOn); // 反代状态
@@ -289,6 +323,28 @@ internal sealed class PipeServer : IDisposable
                 return Ok(core.Relay.Usage(request["refresh"]?.GetValue<bool>() ?? false));
             case "relay.probe":
                 return Ok(core.Relay.Probe(request["model"]?.GetValue<string>()));
+            case "relay.keys":
+                return Ok(core.Relay.KeyListJson());
+            case "relay.keyCreate":
+                return Ok(core.Relay.KeyCreate(Str(request, "name")));
+            case "relay.keySetDisabled":
+                return Ok(core.Relay.KeySetDisabled(Str(request, "id"), request["disabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 disabled")));
+            case "relay.keyRename":
+                return Ok(core.Relay.KeyRename(Str(request, "id"), Str(request, "name")));
+            case "relay.keyDelete":
+                return Ok(core.Relay.KeyDelete(Str(request, "id")));
+            case "relay.keyDetail":
+                return Ok(core.Relay.KeyDetail(Str(request, "id")));
+            case "relay.optionsSet":
+                return Ok(core.Relay.OptionsSet(Str(request, "access"), request["baseUrl"]?.GetValue<string>() ?? "", request["domain"]?.GetValue<string>() ?? ""));
+            case "relay.detectTailscale":
+                return Ok(core.Relay.DetectTailscale());
+            case "relay.checkReachable":
+                return Ok(core.Relay.CheckReachable(Str(request, "url")));
+            case "backup.preview":
+                return Ok(core.Backups.Preview(Str(request, "path"), Str(request, "passphrase")));
+            case "backup.detect":
+                return Ok(Backup.Detect(Str(request, "path")));
             case "test.scheduleNow":
                 return Ok(core.Relay.RunScheduleNow());
             case "backup.run":
@@ -306,7 +362,7 @@ internal sealed class PipeServer : IDisposable
                 return Ok(core.Migration.Preview(Str(request, "dir"), request["backup"]?.GetValue<string>()));
             case "migrate.apply":
                 return Ok(core.Migration.Apply(Str(request, "ticket"),
-                    request["emails"]?.AsArray().Select(e => e!.GetValue<string>()).ToList(), clientPid));
+                    request["emails"]?.AsArray().Select(e => e!.GetValue<string>()).ToList(), Migration.ApplyParts.From(request), clientPid));
             case "migrate.discard":
                 return Ok(core.Migration.Discard(Str(request, "ticket")));
             case "migrate.relayCutover":
@@ -353,6 +409,18 @@ internal sealed class PipeServer : IDisposable
             case "test.network":
                 core.SimulateNetworkChange();
                 return Ok(core.Status());
+            case "test.setNodeCheck":
+                core.Lines.SetCheck(Str(request, "id"), new JsonObject
+                {
+                    ["state"] = request["state"]?.GetValue<string>() ?? "passed",
+                    ["reason"] = "测试直接标记",
+                    ["at"] = DateTimeOffset.UtcNow.ToString("O"),
+                });
+                return Ok(new JsonObject());
+            case "test.agePass":
+                return Ok(core.Workspaces.AgeClaudePass(Str(request, "id"), request["minutes"]?.GetValue<int>() ?? 0));
+            case "test.autoEnableNow":
+                return Ok(core.AutoEnableTick(ignoreBackoff: true));
             case "test.envFault":
                 core.SetEnvFault(request["on"]?.GetValue<bool>() ?? true);
                 return Ok(core.RunChecks());
@@ -467,6 +535,16 @@ internal sealed class PipeServer : IDisposable
     /// <returns>值。</returns>
     private static string Str(JsonObject request, string field) =>
         request[field]?.GetValue<string>() ?? throw new InvalidDataException($"缺少 {field}");
+
+    /// <summary>取更新走哪条线路（via）：不给或 "direct" = Guard 直连，"node" = 经合格节点；别的值一律拒绝。</summary>
+    /// <param name="request">请求。</param>
+    /// <returns>线路。</returns>
+    private static UpdateVia ReadVia(JsonObject request) => request["via"]?.GetValue<string>() switch
+    {
+        null or "direct" => UpdateVia.Direct,
+        "node" => UpdateVia.Node,
+        var other => throw new InvalidDataException($"不认识的更新线路：{other}"),
+    };
 
     /// <summary>取 limit 参数（默认值，范围 1–1000）。</summary>
     /// <param name="request">请求。</param>

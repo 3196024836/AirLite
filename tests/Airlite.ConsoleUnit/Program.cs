@@ -204,7 +204,7 @@ Check("托盘：单个工作区逐项映射",
             wrong.Add($"IsReady={HealthLogic.IsReady(health)}");
         }
 
-        if (!truthReady && (text.Contains("正常", StringComparison.Ordinal) || text.Contains("就绪 ·", StringComparison.Ordinal) || text.StartsWith("全部就绪", StringComparison.Ordinal)))
+        if (!truthReady && (text.Contains("正常", StringComparison.Ordinal) || text.Contains("已通过", StringComparison.Ordinal) || text.Contains("能用", StringComparison.Ordinal) || text.Contains("反代能开", StringComparison.Ordinal) || text.Contains("反代已开", StringComparison.Ordinal)))
         {
             wrong.Add($"没就绪却说「{text}」");
         }
@@ -244,9 +244,9 @@ Check("托盘：单个工作区逐项映射",
     Check("属性：2 万组随机状态，没全部就绪绝不说“正常/就绪”、托盘不绿、开关不能开；开着永远能关", bad == 0, $"{bad} 组反例，第一组：{firstBad}");
     JsonObject readyRelay = new() { ["enabled"] = false, ["ready"] = new JsonObject { ["ready"] = true, ["steps"] = new JsonArray() } }; // 就绪
     JsonObject passStatus = new() { ["env"] = new JsonObject { ["state"] = "pass" } }; // 环境通过
-    Check("就绪时开关可开、文字是「全部就绪 · 可以开反代」",
+    Check("就绪时开关可开、文字是「本机防护已通过 · 反代能开」",
         HealthLogic.CanToggle(HealthLogic.Of(passStatus, readyRelay, true), false, false, true)
-        && HealthLogic.Headline(HealthLogic.Of(passStatus, readyRelay, true), 0) == "全部就绪 · 可以开反代");
+        && HealthLogic.Headline(HealthLogic.Of(passStatus, readyRelay, true), 0) == "本机防护已通过 · 反代能开");
 }
 
 // ---------- 4. 深浅主题键一致 ----------
@@ -287,7 +287,7 @@ Dictionary<string, string> styleTargets = Directory.GetFiles(Path.Combine(consol
     .ToDictionary(p => p.Key, p => p.Type); // 样式名 → 目标类型
 Dictionary<string, string[]> derived = new()
 {
-    ["ToggleButton"] = ["ToggleButton", "CheckBox", "RadioButton"], ["Control"] = ["*"], ["FrameworkElement"] = ["*"],
+    ["ToggleButton"] = ["ToggleButton", "CheckBox", "RadioButton", "ActionSwitch"], ["CheckBox"] = ["ActionSwitch"], ["Control"] = ["*"], ["FrameworkElement"] = ["*"],
 }; // 目标类型 → 也能用的派生控件
 List<(string File, string Control, string Key)> uses = [];
 foreach (string file in sources.Where(f => f.EndsWith(".cs", StringComparison.Ordinal)))
@@ -393,8 +393,8 @@ string[] requiredIds =
     "txtClaudeCount", "alertBanner", "gateCard", "btnTheme", "chkReduceMotion",
     "pillEnv", "txtEnvTop", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers", // v3 外壳：环境状态常驻
     "txtEnvState", "btnRecheck", "noteEnvLocked", "swRelayMaster", "btnAddAccount", // v3 环境门（v4：横幅撤掉，反代开关并进首页总开关）
-    "btnBackAccounts", "btnBrowserBack", "txtBarRelay", "txtCardRelay", "btnBackAccount", "btnCopyConfig", "btnProbe", "btnSaveQuota", // v4 账号详情、浏览器顶条、反代页
-    "btnTestAll", "chkAutostart", "btnCheckUpdate", "btnMigrate", // v3 订阅、设置
+    "btnBackAccounts", "btnBrowserBack", "txtBarRelay", "txtCardRelay", "btnBackAccount", "btnCopyAddress", "btnCopyFreshKey", "btnSaveQuota", // v4 账号详情、浏览器顶条、反代页
+    "btnTestAll", "chkAutostart", "btnCheckUpdate", "btnOpenBackup", "chkAutoEnable", // v3 订阅、设置
 ]; // 12.1 必须保留的编号
 List<string> lost = requiredIds.Where(id => !all.Contains($"\"{id}\"", StringComparison.Ordinal)).ToList(); // 丢了的
 Check("12.1 自动化编号全部还在", lost.Count == 0, string.Join(", ", lost));
@@ -571,9 +571,6 @@ Check("界面 logo（BrandMark）是生成的、已并进 App.xaml、侧栏在�
     DateTime t = DateTime.UtcNow; // 时刻
     Check("第一次点永远不执行；连点三次只执行一次", !once.Click("k", t) && once.Click("k", t.AddSeconds(1)) && !once.Click("k", t.AddSeconds(2)));
 
-    string settings = File.ReadAllText(Path.Combine(consoleDir, "Pages", "SettingsPage.xaml.cs")); // 设置页源码
-    Check("删除密钥、覆盖已有密钥都过 TwiceGate", settings.Contains("deleteGate.Confirm(name", StringComparison.Ordinal)
-        && settings.Contains("vaultNames.Contains(name) && !putGate.Confirm(name", StringComparison.Ordinal));
     string guardDir = Path.Combine(root, "src", "Airlite.Guard"); // Guard 源码
     string[] leftovers = [.. Directory.GetFiles(guardDir, "*.cs", SearchOption.TopDirectoryOnly)
         .Concat(Directory.GetFiles(consoleDir, "*.cs", SearchOption.AllDirectories).Where(f => !f.Contains(@"\obj\", StringComparison.Ordinal)))
@@ -660,6 +657,119 @@ Check("界面 logo（BrandMark）是生成的、已并进 App.xaml、侧栏在�
     Check("字符串数组字段不用 Arr 读（会数成 0）", wrong.Count == 0, string.Join("、", wrong));
 }
 
+// 总开关三态：开着永远能关；锁着（条件不满足）且是关的，点了不改值；其余点一下翻转
+{
+    Random random = new(20261211); // 固定种子
+    List<string> bad = []; // 反例
+    for (int i = 0; i < 20000; i++)
+    {
+        bool enabled = random.Next(2) == 0; // 现在开着
+        bool locked = random.Next(2) == 0; // 条件不满足
+        SwitchState state = SwitchLogic.Of(enabled, locked); // 三态
+        bool next = SwitchLogic.Click(enabled, locked); // 点一下后的值
+        bool lockedOff = !enabled && locked;
+        if (enabled && (state != SwitchState.On || next))
+        {
+            bad.Add($"开着却关不掉：locked={locked}");
+        }
+        else if (lockedOff && (state != SwitchState.Locked || next || !SwitchLogic.Blocked(enabled, locked)))
+        {
+            bad.Add("锁着的开关被点开了");
+        }
+        else if (!enabled && !locked && (state != SwitchState.Off || !next || SwitchLogic.Blocked(enabled, locked)))
+        {
+            bad.Add("没锁的关着开关打不开");
+        }
+    }
+
+    Check("总开关三态：两万组随机，开着永远能关、锁着点不开、没锁点得开", bad.Count == 0, string.Join("；", bad.Take(3)));
+}
+
+// 提示条归属：只有可见、且发出提示的页面不是目标页面时才清掉；同页换页（目标相同）不清
+{
+    Random random = new(20261212); // 固定种子
+    string[] pages = ["env", "accounts", "account", "enter", "relay"]; // 页面键
+    List<string> bad = []; // 反例
+    for (int i = 0; i < 20000; i++)
+    {
+        bool visible = random.Next(2) == 0; // 提示条可见
+        string owner = pages[random.Next(pages.Length)]; // 发出提示的页面
+        string target = pages[random.Next(pages.Length)]; // 要去的页面
+        if (ToastLogic.ShouldClear(visible, owner, target) != (visible && owner != target))
+        {
+            bad.Add($"{visible}/{owner}/{target}");
+        }
+    }
+
+    Check("提示条归属：看不见的不用清，本页的不清，别页的一定清", bad.Count == 0 && !ToastLogic.ShouldClear(true, "env", "env") && ToastLogic.ShouldClear(true, "env", "accounts"), string.Join("；", bad.Take(3)));
+}
+
+// 账号锁死动画：没锁不播；只有亲眼看到“没锁→锁”且没开减少动效才播砸锁，其余直接画终态
+{
+    Random random = new(20261213); // 固定种子
+    bool?[] previous = [null, false, true]; // 上次状态
+    List<string> bad = []; // 反例
+    for (int i = 0; i < 20000; i++)
+    {
+        bool? before = previous[random.Next(previous.Length)]; // 上次
+        bool locked = random.Next(2) == 0; // 现在锁着
+        bool reduced = random.Next(2) == 0; // 减少动效
+        LockPlay plan = LockLogic.Plan(before, locked, reduced); // 方案
+        LockPlay want = !locked ? LockPlay.None : before == false && !reduced ? LockPlay.Drop : LockPlay.Still; // 期望
+        if (plan != want || (reduced && plan == LockPlay.Drop) || (!locked && plan != LockPlay.None))
+        {
+            bad.Add($"{before}/{locked}/{reduced} → {plan}");
+        }
+    }
+
+    Check("账号锁死动画：两万组随机，减少动效绝不播，首次看到直接终态，没锁不画锁", bad.Count == 0, string.Join("；", bad.Take(3)));
+}
+
+// ---------- 点了就叫 Guard 做事的开关：读屏切换不能绕过 ----------
+// 根因：普通 CheckBox 的 UIA 切换只改勾选外观、不触发 Click，也绕过锁（反代总开关看着关了，其实还开着）。
+// 规律：控制台源码里，凡是接了 Click 的开关都得是 ActionSwitch（它让读屏切换等同点一下）。
+{
+    List<string> plain = []; // 接了 Click 却还是普通 CheckBox 的变量
+    foreach (string file in Directory.GetFiles(consoleDir, "*.cs", SearchOption.AllDirectories).Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
+    {
+        string text = File.ReadAllText(file); // 源码
+        foreach (Match declared in Regex.Matches(text, @"\bCheckBox\s+(\w+)\s*="))
+        {
+            string name = declared.Groups[1].Value; // 变量名
+            if (Regex.IsMatch(text, $@"\b{name}\.Click\s*\+="))
+            {
+                plain.Add($"{Path.GetFileName(file)}:{name}");
+            }
+        }
+    }
+
+    Check("接 Click 的开关都是 ActionSwitch（读屏切换也走 Click 和锁）", plain.Count == 0, string.Join(", ", plain));
+}
+
+NodeFilterTests.Run((name, ok, detail) => Check(name, ok, detail)); // 节点筛选与延迟文字
+string linesPage = File.ReadAllText(Path.Combine(consoleDir, "Pages", "LinesPage.xaml.cs")); // 订阅页源码
+Check("节点详情的结论行走 NodeFilter.Verdict（合格的不写“原因”、不标红）", linesPage.Contains("NodeFilter.Verdict(state,") && !linesPage.Contains("\"原因：\" + check.S(\"reason\")"), "");
+string motionSource = File.ReadAllText(Path.Combine(consoleDir, "Motion.cs")); // 动效源码
+System.Text.RegularExpressions.Match heartFps = System.Text.RegularExpressions.Regex.Match(motionSource, @"HeartFrameRate = (\d+);"); // 心跳帧率常量
+string mainWindowSource = File.ReadAllText(Path.Combine(consoleDir, "MainWindow.xaml.cs")); // 主窗口源码
+Check("实时防护心跳限帧（≤24 帧/秒，不按 WPF 默认 60 帧白耗 CPU）", heartFps.Success && int.Parse(heartFps.Groups[1].Value) <= 24 && mainWindowSource.Contains("Motion.HeartFrameRate)"), heartFps.Value);
+string interactSource = File.ReadAllText(Path.Combine(consoleDir, "Interact.cs")); // 开关动效源码（只给 CheckBox 挂处理器）
+string controlsXaml = File.ReadAllText(Path.Combine(consoleDir, "Themes", "Controls.xaml")); // 控件样式
+int switchStart = controlsXaml.IndexOf("x:Key=\"SwitchCheck\"", StringComparison.Ordinal); // 开关样式起点
+string switchStyle = switchStart < 0 ? "" : controlsXaml[switchStart..controlsXaml.IndexOf("</Style>", switchStart, StringComparison.Ordinal)]; // 开关样式整段
+List<string> partNames = System.Text.RegularExpressions.Regex.Matches(interactSource, @"FindName\(""(\w+)""").Select(m => m.Groups[1].Value).Distinct().ToList(); // Interact 要找的模板部件
+List<string> missingParts = partNames.Where(n => !switchStyle.Contains($"x:Name=\"{n}\"")).ToList(); // 开关样式里缺的部件（缺了就静默不画，比如锁）
+Check("开关样式有 Interact 要的全部部件（锁住状态真能画出锁）", partNames.Contains("lockMark") && missingParts.Count == 0, "缺：" + string.Join(",", missingParts));
+List<string> loadedClassHandlers = Directory.EnumerateFiles(consoleDir, "*.cs", SearchOption.AllDirectories)
+    .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
+    .Where(f => System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(f), @"RegisterClassHandler\([^;]*LoadedEvent")).Select(Path.GetFileName).ToList()!; // 挂了 Loaded 类处理器的文件
+Check("不靠 Loaded 类处理器（WPF 不给它广播，锁住的开关加载后不画锁）", loadedClassHandlers.Count == 0 && interactSource.Contains("box.Loaded += once"), string.Join(",", loadedClassHandlers));
+string envPageSource = File.ReadAllText(Path.Combine(consoleDir, "Pages", "EnvPage.cs")); // 首页源码
+List<string> idleDots = Regex.Matches(envPageSource, @"[^\n]*Blocks\.Dot\(Tone\.Idle[^\n]*").Select(m => m.Value.Trim()).ToList(); // 首页里画灰灯的行
+bool idleOnlyWhileScanning = idleDots.All(line => line.Contains("scan ?", StringComparison.Ordinal)) && envPageSource.Contains("Motion.To(waiting, OpacityProperty, 0", StringComparison.Ordinal); // 灰灯只在扫描时垫、亮灯时退掉
+Check("首页状态灯：灰灯不常驻在真色灯下面（真色灯底色半透明，会透出灰点把勾染脏）", idleOnlyWhileScanning, string.Join(" | ", idleDots));
+ReadyTests.Run((name, ok, detail) => Check(name, ok, detail)); // 三色灯与下一步映射
+HomeTests.Run((name, ok, detail) => Check(name, ok, detail)); // 首页逐项清单
 Console.WriteLine($"通过 {passed}，失败 {failed}");
 return failed == 0 ? 0 : 1;
 

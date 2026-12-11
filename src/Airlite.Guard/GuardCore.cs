@@ -70,6 +70,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     private readonly Dictionary<string, Session> sessions = []; // 打开中的会话（按工作区 id）
     private readonly List<Session> closingSessions = []; // 正在正常退出的会话（等浏览器把 Cookie 等写盘）
     private readonly Dictionary<string, Task> closingTasks = []; // 各工作区的收尾任务；重开前等它结束
+    private readonly HashSet<string> opening = []; // 用户正在点「打开浏览器」的工作区：等上一个会话收尾期间，后台不许给它开只开线路或检测会话
 
     private WfpWatch? watch; // 规则看守
     private string? alertReason; // 全局警报（规则篡改）；非空时不许打开或复验
@@ -100,6 +101,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         Vault = new Vault(policy.DataDir);
         Lines = new LineStore(policy.DataDir, Vault);
         Workspaces = new WorkspaceStore(policy.DataDir);
+        Lines.NodeUsers = AccountsUsingNode; // 删住宅 IP 前查有没有账号在用（GuardCore.NodeCheck.cs）
         Settings = new SettingsStore(policy.DataDir, ports);
         Relay = new RelayHost(policy, wfpEnabled, launchAsConsoleUser, activeKeys, Vault, Settings, this) { UsageUrl = usageUrl };
         Migration = new Migration(this);
@@ -140,6 +142,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         watchdogThread.Start();
         Relay.Start();
         Backups.Start();
+        StartAutoEnable();
         envTimer = new Timer(_ => OnRecheckTimer());
         try
         {
@@ -157,6 +160,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     {
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         envTimer?.Dispose();
+        autoTimer?.Dispose();
         lock (sync)
         {
             foreach (Session session in sessions.Values.ToList())
@@ -247,7 +251,6 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <returns>工作区状态。</returns>
     public JsonObject OpenWorkspace(string id, JsonObject? browserTest, long parentHwnd = 0, string? theme = null)
     {
-        Task previous; // 上一次关闭的收尾
         lock (sync)
         {
             if (theme is not null)
@@ -255,10 +258,46 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 uiTheme = CheckTheme(theme);
             }
 
+            opening.Add(id); // 等收尾期间，后台的反代线路、定期重检、自动开启都不许抢先给它开会话（否则又占回槽位）
+        }
+
+        try
+        {
+            for (int round = 1; ; round++)
+            {
+                if (OpenWorkspaceOnce(id, browserTest, parentHwnd, round) is { } opened)
+                {
+                    return opened;
+                }
+            }
+        }
+        finally
+        {
+            lock (sync)
+            {
+                opening.Remove(id);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 打开一次：先等这个工作区上一次关闭的收尾（浏览器写盘、占着槽位），再开会话。
+    /// 碰上只开线路、后台检测的会话就收掉；它的浏览器内核还在收尾时返回 null，由调用方等收尾后再来一轮。
+    /// </summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="browserTest">浏览器测试参数（可空）。</param>
+    /// <param name="parentHwnd">放浏览器的容器窗口句柄。</param>
+    /// <param name="round">第几轮（只有第 1 轮会因为刚收掉的会话还在收尾而要求重来）。</param>
+    /// <returns>工作区状态；null = 刚收掉的会话还在收尾，等它结束再来一轮。</returns>
+    private JsonObject? OpenWorkspaceOnce(string id, JsonObject? browserTest, long parentHwnd, int round)
+    {
+        Task previous; // 上一次关闭的收尾
+        lock (sync)
+        {
             previous = closingTasks.GetValueOrDefault(id) ?? Task.CompletedTask;
         }
 
-        previous.Wait(GracefulCloseMs + 3000); // 上一个浏览器还在写盘时先等它，避免同一资料目录被两个内核同时打开
+        previous.Wait(GracefulCloseMs + 3000); // 上一个浏览器还在写盘时先等它，避免同一资料目录被两个内核同时打开，也等它把槽位让出来
         lock (sync)
         {
             if (import?.Workspace == id)
@@ -293,7 +332,11 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     return SessionJson(existing);
                 }
 
-                CloseSessionLocked(existing, "改为打开浏览器"); // 收掉只开线路的会话，按浏览器模式从头检测（含现场 Claude 检测）
+                CloseSessionLocked(existing, "改为打开浏览器"); // 收掉只开线路或后台检测的会话，按浏览器模式从头检测（含现场 Claude 检测）
+                if (round == 1 && closingTasks.TryGetValue(id, out Task? closing) && !closing.IsCompleted)
+                {
+                    return null; // 后台检测的浏览器内核还在收尾、占着槽位和资料目录：等它结束再开
+                }
             }
 
             RequireOpenable();
@@ -313,9 +356,17 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <param name="parentHwnd">控制台里放浏览器的容器窗口（0 = 顶层窗口）。</param>
     /// <param name="lineOnly">只开线路（反代用，不开浏览器）。</param>
     /// <param name="probe">只做 Claude 检测（首页「重新检测」）：浏览器内核后台无窗口，判完就关。</param>
+    /// <param name="nodeCheck">节点检测会话（不属于任何账号）。</param>
+    /// <param name="updateLine">更新专用线路（同时是节点检测会话；线路通了就进入 Open，不做 Claude 检测，也不写节点检测结论）。</param>
     /// <returns>新会话。</returns>
-    private Session StartSessionLocked(string id, JsonObject config, JsonObject? browserTest, long parentHwnd, bool lineOnly, bool probe = false)
+    private Session StartSessionLocked(string id, JsonObject config, JsonObject? browserTest, long parentHwnd, bool lineOnly, bool probe = false,
+        bool nodeCheck = false, bool updateLine = false)
     {
+        if (lineOnly && opening.Contains(id))
+        {
+            throw new InvalidOperationException("用户正在打开这个账号的浏览器，后台线路和检测让路"); // 后台调用方都接这个异常、只记日志
+        }
+
         int slot = PickSlot(); // 视图槽位（用完会抛：必须在清掉上次停下记录之前，免得待确认的安全事件被抹掉）
         ushort port = PickPort(); // 入口端口
         lastStops.Remove(id);
@@ -325,6 +376,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             ParentHwnd = parentHwnd,
             LineOnly = lineOnly,
             Probe = probe,
+            NodeCheck = nodeCheck,
+            UpdateLine = updateLine,
         }; // 新会话
         sessions[id] = session;
         if (config["relay"]?["enabled"]?.GetValue<bool>() == true && Relay.Configured)
@@ -337,10 +390,10 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         }
 
         Log.AddSecret(session.Password);
-        string mode = probe ? "，只做 Claude 检测（后台无窗口）" : lineOnly ? "，只开线路给反代用" : ""; // 打开方式
+        string mode = updateLine ? "，更新专用临时线路（只开线路，不做 Claude 检测）" : probe ? "，只做 Claude 检测（后台无窗口）" : lineOnly ? "，只开线路给反代用" : ""; // 打开方式
         Log.Write($"打开工作区 {id}（{config["name"]}）{mode}：槽位 {slot}，入口端口 {port}"
             + (session.RelayPort != 0 ? $"，反代入口 {session.RelayPort}" : ""));
-        Workspaces.AppendEvent(id, "info", probe ? "首页重新检测：走专属线路做 Claude 检测（不开浏览器窗口）"
+        WsEvent(session, "info", probe ? "首页重新检测：走专属线路做 Claude 检测（不开浏览器窗口）"
             : lineOnly ? "自动打开专属线路（反代用，不开浏览器）" : "打开工作区");
         new Thread(() => ExitLoop(session)) { IsBackground = true, Name = $"exit-probe-{id}" }.Start();
         StartVerifyLocked(session, "opening", lineOnly ? "只开线路：正在逐项检测" : "进入工作区：正在逐项检测");
@@ -490,11 +543,11 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         }
     }
 
-    /// <summary>账号配置上该不该开专属线路：自己开了反代、没放弃、选了节点、已确认出口绑定（首次确认必须人来点）。</summary>
+    /// <summary>账号配置上该不该开专属线路：账号开关开着、自己开了反代、没放弃、选了节点、已确认出口绑定（首次确认必须人来点）。</summary>
     /// <param name="config">工作区配置。</param>
     /// <returns>是否该开。</returns>
     private static bool LineWanted(JsonObject config) =>
-        config["relay"]?["enabled"]?.GetValue<bool>() == true && config["status"]?.GetValue<string>() != "discarded"
+        IsEnabled(config) && config["relay"]?["enabled"]?.GetValue<bool>() == true && config["status"]?.GetValue<string>() != "discarded"
         && config["nodeId"]?.GetValue<string>() is { Length: > 0 } && config["expectedExit"] is JsonObject;
 
     /// <summary>反代线路非安全原因停了：排一次自动重检（通过后 SyncRelayLines 重开），间隔 5 s 起翻倍、60 s 封顶。调用方持有 sync。</summary>
@@ -644,9 +697,11 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             int minScore = Settings.Get()["claudeMinScore"]?.GetValue<int>() ?? ClaudeCheck.DefaultMinScore; // 最低分
             (bool? passed, JsonArray items) = ClaudeCheck.Evaluate(readings, session.Exit?.Ip, minScore);
             session.ClaudeItems = items;
+            session.ClaudePassed = passed;
+            session.ClaudeScore = readings["score"] is JsonValue scoreValue && scoreValue.TryGetValue(out int scoreNumber) ? scoreNumber : null;
             string summary = ClaudeCheck.Summary(passed, items); // 结论
             Log.Write($"{session.Id} {summary}");
-            if (session.Exit is { } checkedExit)
+            if (session.Exit is { } checkedExit && !session.NodeCheck)
             {
                 // 记下这次的结论和各项读数（首页逐项显示）；通过时记出口（只开线路据此沿用），明确没通过就作废旧的通过记录。
                 session.Config = Workspaces.RecordClaudeCheck(session.Id, passed, checkedExit.Ip, items, summary);
@@ -655,7 +710,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             if (passed == true)
             {
                 SetStep(session, "claude", "ok", $"{items.Count} 项全部通过");
-                Workspaces.AppendEvent(session.Id, "info", summary);
+                WsEvent(session, "info", summary);
                 session.CheckTimer?.Dispose();
                 session.CheckTimer = null;
                 if (session.Probe)
@@ -665,7 +720,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 }
 
                 EnterOpenLocked(session);
-                Workspaces.AppendEvent(session.Id, "info", $"已进入：出口 {session.Exit?.Ip} {session.Exit?.Country}");
+                WsEvent(session, "info", $"已进入：出口 {session.Exit?.Ip} {session.Exit?.Country}");
             }
             else
             {
@@ -776,7 +831,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     {
         lock (sync)
         {
-            Session? primary = sessions.Values.OrderBy(s => s.Sequence).FirstOrDefault(); // 兼容字段取的会话
+            Session? primary = sessions.Values.Where(s => !s.NodeCheck).OrderBy(s => s.Sequence).FirstOrDefault(); // 兼容字段取的会话
             JsonObject status = new()
             {
                 ["guardPid"] = Environment.ProcessId,
@@ -790,7 +845,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 ["lastStops"] = new JsonObject(lastStops.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value.DeepClone()))),
                 ["consoleAttached"] = consoleProcess is not null,
                 ["env"] = EnvironmentJson(),
-                ["workspaces"] = new JsonArray(sessions.Values.Where(s => !s.Raw).OrderBy(s => s.Sequence)
+                ["workspaces"] = new JsonArray(sessions.Values.Where(s => !s.Raw && !s.NodeCheck).OrderBy(s => s.Sequence)
                     .Select(s => (JsonNode)SessionJson(s)).ToArray()),
                 ["state"] = (primary?.State ?? GuardState.Locked).ToString(),
                 ["lockClass"] = primary is null ? LockClass.Environment.ToString()
@@ -835,7 +890,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 throw new InvalidOperationException("不是本工作区的浏览器");
             }
 
-            string folder = Workspaces.DirectoryOf(id); // 工作区目录
+            string folder = SessionDir(session); // 会话目录（节点检测是临时目录）
             JsonObject config = session.Config; // 配置
             JsonObject? exit = config["expectedExit"] as JsonObject; // 绑定出口
             string? country = exit?["country"]?.GetValue<string>(); // 国家
@@ -1026,9 +1081,9 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     return;
                 }
 
-                IPAddress address = resolver.Resolve(node.Server); // 节点 IP
-                using TcpClient client = new(address.AddressFamily); // 试连
-                if (!client.ConnectAsync(address, node.Port).Wait(3_000))
+                DialPlan dial = NodePin.PinForDial(node, resolver.Resolve); // 实际直连的一跳（链式住宅是前置节点，不是住宅服务器）
+                using TcpClient client = new(dial.Address.AddressFamily); // 试连
+                if (!client.ConnectAsync(dial.Address, dial.Port).Wait(3_000))
                 {
                     throw new TimeoutException("3 秒内连不上");
                 }
@@ -1126,7 +1181,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 Add("测试故障", false, "测试打开了环境故障（test.envFault）", "关掉测试故障", true);
             }
 
-            foreach (Session session in sessions.Values.Where(s => !s.Raw).OrderBy(s => s.Sequence))
+            foreach (Session session in sessions.Values.Where(s => !s.Raw && !s.NodeCheck).OrderBy(s => s.Sequence))
             {
                 string name = $"工作区「{session.Config["name"]?.GetValue<string>()}」"; // 显示名
                 bool ok = session.State == GuardState.Open; // 是否正常
@@ -1183,7 +1238,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         {
             session.AlertLocked = false;
             session.NeedsAck = false;
-            Workspaces.AppendEvent(session.Id, "info", "安全警报已确认");
+            WsEvent(session, "info", "安全警报已确认");
             if (!session.Raw)
             {
                 StartVerifyLocked(session, "opening", "安全警报确认后重新检测");
@@ -1214,15 +1269,15 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             Workspaces.Bind(session.Id, exit);
             session.Config = Workspaces.Get(session.Id);
             session.PendingBind = null;
-            Workspaces.AppendHistory(session.Id, exit, "用户确认绑定");
-            Workspaces.AppendEvent(session.Id, "info", $"你确认绑定出口 {exit.Ip} {exit.Country} {exit.Asn}");
+            WsHistory(session, exit, "用户确认绑定");
+            WsEvent(session, "info", $"你确认绑定出口 {exit.Ip} {exit.Country} {exit.Asn}");
             Log.Write($"工作区 {session.Id} 出口已绑定：{exit.Ip} {exit.Country} {exit.Asn}");
             StartVerifyLocked(session, "opening", "出口已绑定，重新检测");
             return $"已绑定出口 {exit.Ip}，开始验收";
         }
 
         Log.Write($"工作区 {session.Id} 的安全类锁定已被确认");
-        Workspaces.AppendEvent(session.Id, "info", "你确认了安全事件");
+        WsEvent(session, "info", "你确认了安全事件");
         if (!session.Raw)
         {
             StartVerifyLocked(session, "opening", "安全事件确认后重新检测");
@@ -1327,13 +1382,14 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 return;
             }
 
-            IPAddress address = resolver.Resolve(node.Server); // 节点 IP
-            JsonObject pinned = NodePin.Pin(node, address); // 钉 IP 的节点
+            DialPlan dial = NodePin.PinForDial(node, resolver.Resolve); // 钉 IP（链式时前一跳也钉，Mihomo 只直连前一跳）
+            IPAddress address = dial.Address; // Mihomo 唯一直连的地址（放行和路径核对都按它）
+            JsonObject pinned = dial.Pinned; // 钉 IP 的节点
             string encoded = MihomoConfig.Encode(MihomoConfig.Build(pinned, session.Port, session.User, session.Password, nic?.Name,
                 session.RelayPort != 0 ? (session.RelayPort, session.RelayUser!, session.RelayPassword!) : null)); // 配置
             ManagedProgram mihomo = policy.ForSlot(ProgramRole.Mihomo, session.Slot); // 本槽位的 Mihomo
             VerifyBinary(mihomo);
-            string runDir = Path.Combine(Workspaces.DirectoryOf(session.Id), "mihomo"); // Mihomo 工作目录
+            string runDir = Path.Combine(SessionDir(session), "mihomo"); // Mihomo 工作目录
             Directory.CreateDirectory(runDir);
 
             lock (sync)
@@ -1352,7 +1408,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 if (wfpEnabled)
                 {
                     opened.Permits = new WfpPermits(policy, new PermitRequest(session.Port,
-                        [new ApprovedNode(address, node.Port, node.Transport)], session.RelayPort != 0, 0, BrowserToMihomo: false, Slot: session.Slot,
+                        [new ApprovedNode(address, dial.Port, dial.Transport)], session.RelayPort != 0, 0, BrowserToMihomo: false, Slot: session.Slot,
                         RelayPort: session.RelayPort), activeKeys);
                 }
 
@@ -1399,10 +1455,19 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     return;
                 }
 
+                if (session.NodeCheck)
+                {
+                    // 节点检测：这次核对到的出口就是基准（浏览器语言、时区按它；检测中出口一变就判不合格）
+                    session.Config["expectedExit"] = new JsonObject
+                    {
+                        ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn, ["timezone"] = exit.Timezone,
+                    };
+                }
+
                 if (session.Config["expectedExit"] is not JsonObject)
                 {
                     session.PendingBind = exit;
-                    Workspaces.AppendHistory(session.Id, exit, "首次核对，待确认");
+                    WsHistory(session, exit, "首次核对，待确认");
                     SetStep(session, "exit", "fail", $"第一次进入，待你确认出口 {exit.Ip} {exit.Country}");
                     LockLocked(session, LockClass.Security, "first-bind", $"首次出口待确认绑定：{exit.Ip} {exit.Country} {exit.Asn}");
                     return;
@@ -1411,7 +1476,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 string? mismatch = WorkspaceStore.CheckPolicy(session.Config, exit); // 不符原因
                 if (mismatch is not null)
                 {
-                    Workspaces.AppendHistory(session.Id, exit, "不符合绑定");
+                    WsHistory(session, exit, "不符合绑定");
                     SetStep(session, "exit", "fail", mismatch);
                     LockLocked(session, LockClass.Security, "exit-changed", mismatch);
                     return;
@@ -1420,17 +1485,29 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 session.Exit = exit;
                 session.LastFullTicks = Environment.TickCount64;
                 session.ProbeFailures = 0;
-                Workspaces.AppendHistory(session.Id, exit, "通过");
+                WsHistory(session, exit, "通过");
                 SetStep(session, "exit", "ok", $"{exit.Ip} {exit.Country}");
+                if (session.UpdateLine)
+                {
+                    // 5''. 更新专用线路：线路和出口都通了就够，不做 Claude 检测；Open 之后由更新下载器用，用完它自己关。
+                    EnterOpenLocked(session);
+                    Log.Write($"更新临时线路已通：{session.Id}（出口 {exit.Country}，用时 {Environment.TickCount64 - started} ms）");
+                    session.UpdateReady.TrySetResult(null);
+                    return;
+                }
+
                 if (session.LineOnly && !session.Probe)
                 {
                     // 5'. 只开线路：没有浏览器做不了现场检测，沿用浏览器模式下同一出口 IP 的通过记录；IP 不同就锁定（docs/09 只开线路模式）。
                     string? passedIp = session.Config["claudePassed"]?["ip"]?.GetValue<string>(); // 上次 Claude 检测通过时的出口
-                    if (passedIp != exit.Ip)
+                    bool expired = PassAgeMinutes(session.Config) is not { } age || age >= ClaudePassTtlMinutes; // 通过记录过期（有效期见 GuardCore.Accounts.cs）
+                    if (passedIp != exit.Ip || expired)
                     {
                         string why = passedIp is null ? "这个账号还没在浏览器里通过过 Claude 检测，先用浏览器进一次"
-                            : $"出口 {exit.Ip} 和上次 Claude 检测通过时（{passedIp}）不同，先用浏览器进一次重新检测"; // 原因
+                            : passedIp != exit.Ip ? $"出口 {exit.Ip} 和上次 Claude 检测通过时（{passedIp}）不同，先用浏览器进一次重新检测"
+                            : $"Claude 检测结果已超过 {ClaudePassTtlMinutes} 分钟有效期，要重新检测"; // 原因
                         SetStep(session, "claude", "fail", why);
+                        session.ClaudeIpMismatch = passedIp is not null && passedIp != exit.Ip && !expired; // 只是 IP 对不上：锁线路、不停用账号
                         LockLocked(session, LockClass.Environment, "claude-check", why);
                         return;
                     }
@@ -1438,7 +1515,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     SetStep(session, "claude", "ok", $"沿用浏览器检测结果（出口 {exit.Ip} 相同）");
                     EnterOpenLocked(session);
                     Log.Write($"工作区 {session.Id} 只开线路已通过（出口 {exit.Ip} {exit.Country}，用时 {Environment.TickCount64 - started} ms），反代可用");
-                    Workspaces.AppendEvent(session.Id, "info", $"专属线路已开（反代用）：出口 {exit.Ip} {exit.Country}");
+                    WsEvent(session, "info", $"专属线路已开（反代用）：出口 {exit.Ip} {exit.Country}");
                     return;
                 }
 
@@ -1582,7 +1659,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     if (probe.Ip != session.Exit?.Ip)
                     {
                         // 任何 IP 变化都熔断（比绑定策略更严：策略允许的同国换 IP 也停，重新检测后再进）
-                        Workspaces.AppendHistory(session.Id, probe, "运行中变化");
+                        WsHistory(session, probe, "运行中变化");
                         KillLocked(session, LockClass.Environment, "exit-ip", $"出口 IP 从 {session.Exit?.Ip} 变成了 {probe.Ip}");
                     }
                     else if (pathProblem is not null)
@@ -1595,7 +1672,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                         string? mismatch = WorkspaceStore.CheckPolicy(session.Config, full); // 不符原因
                         if (mismatch is not null || full.Ip != session.Exit?.Ip || full.Country != session.Exit?.Country)
                         {
-                            Workspaces.AppendHistory(session.Id, full, "运行中漂移");
+                            WsHistory(session, full, "运行中漂移");
                             KillLocked(session, LockClass.Security, "exit-changed",
                                 mismatch ?? $"出口从 {session.Exit?.Ip} {session.Exit?.Country} 变成了 {full.Ip} {full.Country}");
                         }
@@ -1690,7 +1767,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     session.LineOnly = true; // 从此按只开线路处理（反代不需要了就由 SyncRelayLines 关）
                     closingTasks[session.Id] = Task.Run(() => FinishBrowser(session.Id, job));
                     Log.Write($"工作区 {session.Id} 的浏览器已关闭，反代照常运行");
-                    Workspaces.AppendEvent(session.Id, "info", "浏览器已关闭，反代照常运行");
+                    WsEvent(session, "info", "浏览器已关闭，反代照常运行");
                     return;
                 }
 
@@ -1743,10 +1820,23 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         session.Generation++;
         session.Cancel.Cancel();
         session.Checker?.Dispose();
-        idleReason = why;
+        if (session.UpdateLine)
+        {
+            session.UpdateReady.TrySetResult(why); // 还在等线路通的更新下载器：没通就关了，带原因返回（已通则无效）
+        }
+
+        if (session.NodeCheck)
+        {
+            CloseNodeCheckLocked(session, why); // 收尾任务在 sync 释放后才读 closingTasks，下面登记的浏览器收尾它等得到
+        }
+        else
+        {
+            idleReason = why;
+        }
+
         if (!session.Raw)
         {
-            Workspaces.AppendEvent(session.Id, "info", $"工作区已关闭：{why}");
+            WsEvent(session, "info", $"工作区已关闭：{why}");
         }
 
         if (graceful && session.BrowserJob is not null)
@@ -1759,6 +1849,15 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         session.BrowserJob?.TerminateAll(2000);
         session.BrowserJob?.Dispose();
         Log.Write($"工作区 {session.Id} 已关闭：{why}");
+    }
+
+    /// <summary>节点检测会话关闭的收口（调用方持有 sync）：还没结论的记“没测完”，然后排收尾。</summary>
+    /// <param name="session">会话。</param>
+    /// <param name="why">原因。</param>
+    private void CloseNodeCheckLocked(Session session, string why)
+    {
+        RecordNodeCheckLocked(session, null, why);
+        AfterNodeCheckClosedLocked(session);
     }
 
     /// <summary>收尾（不持锁）：等浏览器 Job 里的进程自己退出，超时强杀，然后释放 Job。联网放行此时已撤。</summary>
@@ -1853,7 +1952,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 version++;
                 session.ChangedAt = DateTime.Now;
                 Log.Write($"安全类锁定：{session.Id} {why}");
-                Workspaces.AppendEvent(session.Id, "error", $"安全锁定：{why}");
+                WsEvent(session, "error", $"安全锁定：{why}");
             }
 
             return;
@@ -1863,6 +1962,11 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         session.CheckTimer?.Dispose();
         session.CheckTimer = null;
         TearDownNetworkLocked(session);
+        if (!session.Probe)
+        {
+            AutoDisableLocked(session, kind, why); // 账号自己的问题：联网部分撤完之后再停用账号（界面看到“已停用”时连接一定已经没了）
+        }
+
         session.State = GuardState.Locked;
         session.LockClass = session.NeedsAck ? LockClass.Security : newClass;
         if (!session.NeedsAck || newClass == LockClass.Security)
@@ -1882,10 +1986,10 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         Log.Write($"锁定 {session.Id}（{newClass}）：{why}");
         if (!session.Raw && kind != "closed")
         {
-            Workspaces.AppendEvent(session.Id, newClass == LockClass.Security ? "error" : "warn", $"锁定：{why}");
+            WsEvent(session, newClass == LockClass.Security ? "error" : "warn", $"锁定：{why}");
         }
 
-        if (session.Probe && !session.NeedsAck && kind != "closed")
+        if (session.Probe && (!session.NeedsAck || session.NodeCheck) && kind != "closed")
         {
             FinishProbeLocked(session, why); // 只检测的会话没通过（环境类）：记下原因就关，不自动重试
             return;
@@ -1903,12 +2007,20 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <param name="why">结论。</param>
     private void FinishProbeLocked(Session session, string why)
     {
+        if (session.NodeCheck)
+        {
+            RecordNodeCheckLocked(session, session.Kind, why); // 节点检测：结论写到节点上，不碰任何账号
+            CloseSessionLocked(session, session.UpdateLine ? $"更新线路没建成：{why}" : $"节点检测完成：{why}");
+            return;
+        }
+
         if (session.ClaudeItems is null)
         {
             JsonObject? record = TryRecordClaudeLocked(session, why); // 没读到检测页：只记原因
             session.Config = record ?? session.Config;
         }
 
+        ApplyProbeVerdictLocked(session, why); // 为启用而测：通过就启用；没通过而账号开着：停用
         CloseSessionLocked(session, $"Claude 检测完成：{why}");
         ThreadPool.QueueUserWorkItem(_ => SyncRelayLines("Claude 检测完成")); // 锁顺序 gate → sync：不在 sync 里调
     }
@@ -1944,7 +2056,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
 
         bool carryAck = session.NeedsAck && !session.AlertLocked && session.PendingBind is null; // 之前已有待确认的安全事件
         bool needsAck = carryAck || lockClass == LockClass.Security && kind != "rules"; // 是否要确认
-        if (!session.Raw)
+        RecordNodeCheckLocked(session, kind, why); // 节点检测会话：检测中出事 = 结论（非检测会话不做事）
+        if (!session.Raw && !session.NodeCheck)
         {
             lastStops[session.Id] = new JsonObject
             {
@@ -1954,11 +2067,16 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 ["at"] = DateTime.Now.ToString("O"),
                 ["needsAck"] = needsAck,
             };
-            Workspaces.AppendEvent(session.Id, lockClass == LockClass.Security ? "error" : "warn", $"已熔断：{why}");
+            WsEvent(session, lockClass == LockClass.Security ? "error" : "warn", $"已熔断：{why}");
         }
 
         Log.Write($"熔断 {session.Id}（{lockClass}/{kind}）：{why}");
         CloseSessionLocked(session, $"熔断：{why}");
+        if (!session.Probe)
+        {
+            AutoDisableLocked(session, kind, why); // 账号自己的问题：线路和反代通道先随会话收掉，再停用账号
+        }
+
         if (session.RelayPort != 0 && !needsAck && lockClass == LockClass.Environment && kind is not ("user" or "console"))
         {
             ScheduleLineRetryLocked($"{session.Id} {why}"); // 反代线路断了（环境类）：重检通过后 SyncRelayLines 自动重开
@@ -2037,10 +2155,13 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     {
         try
         {
-            return string.Join("|", NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-                .Select(n =>
+            return string.Join("|", NetPath.EachNic<string>(NetPath.AllInterfaces(), n =>
                 {
+                    if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    {
+                        return null;
+                    }
+
                     IPInterfaceProperties properties = n.GetIPProperties(); // 网卡属性
                     IEnumerable<string> addresses = properties.UnicastAddresses
                         .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
@@ -2053,7 +2174,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 })
                 .Order()) + "|routes:" + NetPath.DefaultRouteSignature();
         }
-        catch (NetworkInformationException)
+        catch (InvalidOperationException)
         {
             return "";
         }
@@ -2218,6 +2339,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         OperationCanceledException or TimeoutException => "超时没有回应",
         HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError } => "连不上",
         HttpRequestException { StatusCode: { } code } => $"出口查询返回 {(int)code}",
+        NetworkInformationException network => $"读网卡或网络信息时系统出错（错误码 {network.ErrorCode}），点「重新检测」再试；一直这样请把日志发给开发者",
         _ => Log.Redact(error.Message),
     };
 
@@ -2403,6 +2525,14 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         public long ParentHwnd { get; set; } // 控制台里放浏览器的容器窗口
         public bool LineOnly { get; set; } // 只开线路（反代用，不开浏览器）
         public bool Probe { get; set; } // 只做 Claude 检测：浏览器内核后台无窗口，判完就关（同时也是 LineOnly）
+        public bool NodeCheck { get; init; } // 节点完整检测会话：不属于任何账号，临时目录，结论写到节点上（同时也是 Probe）
+        public TaskCompletionSource<string?> UpdateReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously); // 更新线路：通了 = null，没通就关了 = 原因
+        public bool UpdateLine { get; init; } // 更新专用线路：借用节点检测会话的隔离方式（同时也是 NodeCheck），但不写节点检测结论，通了就 Open 给更新下载器用
+        public bool NodeRecorded { get; set; } // 节点检测结论已记
+        public bool? ClaudePassed { get; set; } // Claude 检测页结论
+        public int? ClaudeScore { get; set; } // 纯净度分数
+        public bool ClaudeIpMismatch { get; set; } // 只开线路锁在 Claude 这一步的原因是出口 IP 和通过记录不同（不停用账号，见 AutoDisables）
+        public string? EnableOnPass { get; set; } // 为启用账号而测：通过后由谁启用（"user" / "auto"），null = 普通复验
         public ushort RelayPort { get; set; } // 反代入口端口（0 = 没开）
         public string? RelayUser { get; set; } // 反代入口用户名
         public string? RelayPassword { get; set; } // 反代入口密码

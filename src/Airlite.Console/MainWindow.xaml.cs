@@ -2,6 +2,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using AirLite.Gui.Pages;
@@ -35,7 +36,7 @@ public partial class MainWindow : Window
     private readonly List<(string Key, string Title, string Glyph, UserControl Page, bool InNav)> pages = []; // 页面表
 
     /// <summary>隐藏页面高亮哪个导航。</summary>
-    private static readonly Dictionary<string, string> NavOf = new() { ["account"] = "accounts", ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings" }; // 隐藏页归属
+    private static readonly Dictionary<string, string> NavOf = new() { ["account"] = "accounts", ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings", ["backup"] = "settings" }; // 隐藏页归属
 
     /// <summary>进入页（检测卡 + 浏览器框，常驻）。</summary>
     private readonly EnterView enter; // 进入页
@@ -94,6 +95,22 @@ public partial class MainWindow : Window
     /// <summary>轮询取消源。</summary>
     private readonly CancellationTokenSource stop = new(); // 停止轮询
 
+    /// <summary>当前提示属于哪个页面（发出提示时的页面键）；换页时别的页面的提示被清掉。</summary>
+    private string infoOwner = ""; // 提示所属页面
+
+    /// <summary>实时保护指示（左栏品牌旁的小盾牌）的雷达波循环（横向放大、纵向放大、淡出各一支）；只在有浏览器开着时跑。</summary>
+    private Loop[] guardRadar = []; // 雷达波循环
+
+    /// <summary>雷达波扩到最大的倍数（14px 盾牌 → 约 34px 的圈）。</summary>
+    private const double RadarReach = 2.4;
+
+    /// <summary>雷达波刚荡出时的不透明度。</summary>
+    private const double RadarStart = 0.6;
+
+    /// <summary>雷达波一圈里“荡开”的那段时长；剩下的时间静止，节奏和 <see cref="Motion.Heart"/> 一致。</summary>
+    private const int RadarSpread = 1600;
+
+
     /// <summary>提示条自动消失计时器。</summary>
     private readonly DispatcherTimer infoTimer = new() { Interval = TimeSpan.FromSeconds(8) }; // 提示消失计时
 
@@ -114,12 +131,13 @@ public partial class MainWindow : Window
         pages.Add(("env", "首页", "\ue80f", new EnvPage(), true));
         pages.Add(("accounts", "账号", "\ue716", new AccountsPage(), true));
         pages.Add(("subs", "订阅", "\ue968", new LinesPage(), true));
-        pages.Add(("relay", "反代", "\ue71b", new SettingsPage(true), true));
-        pages.Add(("settings", "设置", "\ue713", new SettingsPage(false), true));
+        pages.Add(("relay", "反代", "\ue71b", new RelayPage(), true));
+        pages.Add(("settings", "设置", "\ue713", new SettingsPage(), true));
         pages.Add(("account", "账号详情", "", new AccountPage(), false));
         pages.Add(("enter", "浏览器", "", enter, false));
         pages.Add(("new", "添加账号", "", new StartPage(), false));
-        pages.Add(("migrate", "从 AirLock 导入", "", new MigratePage(), false));
+        pages.Add(("migrate", "旧版迁移", "", new MigratePage(), false));
+        pages.Add(("backup", "备份与导入", "", new BackupPage(), false));
         foreach ((string key, string title, string glyph, UserControl _, bool inNav) in pages.Where(p => p.InNav))
         {
             string captured = key; // 闭包用的键
@@ -144,6 +162,13 @@ public partial class MainWindow : Window
         NavPanel.SizeChanged += (_, _) => MoveIndicator(false);
         RailBottom.SizeChanged += (_, _) => MoveIndicator(false);
 
+        guardRadar =
+        [
+            new Loop(GuardMark, GuardWaveScale, ScaleTransform.ScaleXProperty, RadarCycle(1, RadarReach), "*", 1, Motion.HeartFrameRate),
+            new Loop(GuardMark, GuardWaveScale, ScaleTransform.ScaleYProperty, RadarCycle(1, RadarReach), "*", 1, Motion.HeartFrameRate),
+            new Loop(GuardMark, GuardWave, OpacityProperty, RadarCycle(RadarStart, 0), "*", 0, Motion.HeartFrameRate),
+        ];
+        Loaded += (_, _) => FpsLog.Start();
         infoTimer.Tick += (_, _) =>
         {
             infoTimer.Stop();
@@ -230,6 +255,12 @@ public partial class MainWindow : Window
     {
         SecretView.MaskAll();
         bool changed = key != currentKey; // 换页了
+        if (ToastLogic.ShouldClear(InfoBar.Visibility == Visibility.Visible, infoOwner, key))
+        {
+            infoTimer.Stop();
+            Motion.To(InfoBar, OpacityProperty, 0, Motion.Fast, Motion.Out, null, () => InfoBar.Visibility = Visibility.Collapsed); // 别的页面的提示不跟着走
+        }
+
         currentKey = key;
         Motion.Activate(key);
         TxtPageTitle.Text = pages.FirstOrDefault(p => p.Key == key).Title ?? "";
@@ -362,11 +393,12 @@ public partial class MainWindow : Window
     {
         if (id.Length > 0 && await CallAsync(new JsonObject { ["cmd"] = "workspace.close", ["id"] = id }) is not null)
         {
-            Info("浏览器已关闭，专属线路已断开");
             if (currentKey == "enter")
             {
                 Navigate("account");
             }
+
+            Info("浏览器已关闭，专属线路已断开"); // 先换页再提示：提示属于换到的页面
         }
     }
 
@@ -434,6 +466,11 @@ public partial class MainWindow : Window
         StatusRelay.Text = RelaySummary(relay);
         int open = latest.BrowserCount; // 开着的浏览器（只开线路的不算）
         StatusBrowsers.Text = $"浏览器 {open} 个开着";
+        GuardMark.Visibility = open > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (Loop wave in guardRadar)
+        {
+            wave.Wanted = open > 0;
+        }
         tray.SetRelay(relay?.B("enabled") == true, HealthLogic.IsReady(Health) || relay?.B("enabled") == true);
         UpdateTray(configs, envText);
     }
@@ -633,7 +670,7 @@ public partial class MainWindow : Window
         TrayState state = HealthLogic.Tray(Health, gates); // 托盘状态
         string text = GateLogic.TrayOf(gates) switch // 账号补充
         {
-            TrayState.Bad => " · 有账号要处理",
+            TrayState.Bad => " · 有账号有问题",
             TrayState.Warn => " · 账号检测中",
             _ => "",
         };
@@ -672,6 +709,7 @@ public partial class MainWindow : Window
     internal void Info(string text)
     {
         TxtInfo.Text = text;
+        infoOwner = currentKey;
         bool appearing = InfoBar.Visibility != Visibility.Visible; // 新出现
         InfoBar.Visibility = Visibility.Visible;
         Motion.To(InfoBar, OpacityProperty, 1, appearing ? Motion.Base : 0, Motion.Out, appearing ? 0 : null);
@@ -841,5 +879,18 @@ public partial class MainWindow : Window
         {
             Info(data.S("message").Length > 0 ? data.S("message") : id.Length == 0 ? "已确认警报" : "已确认，可以重新打开");
         }
+    }
+
+    /// <summary>雷达波一圈：前 <see cref="RadarSpread"/> 毫秒从起点缓出到终点，剩下的时间停在终点，周期 <see cref="Motion.Heart"/>。</summary>
+    /// <param name="from">起点。</param>
+    /// <param name="to">终点。</param>
+    /// <returns>循环动画。</returns>
+    private static DoubleAnimationUsingKeyFrames RadarCycle(double from, double to)
+    {
+        DoubleAnimationUsingKeyFrames cycle = new() { Duration = TimeSpan.FromMilliseconds(Motion.Heart), RepeatBehavior = RepeatBehavior.Forever }; // 一圈
+        cycle.KeyFrames.Add(new DiscreteDoubleKeyFrame(from, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        cycle.KeyFrames.Add(new EasingDoubleKeyFrame(to, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(RadarSpread)), Motion.Out));
+        cycle.KeyFrames.Add(new DiscreteDoubleKeyFrame(to, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(Motion.Heart))));
+        return cycle;
     }
 }

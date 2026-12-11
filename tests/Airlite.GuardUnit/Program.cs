@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 
 using Airlite.Guard;
 using Airlite.Guard.Wfp;
+using Airlite.GuardUnit;
 
 // Guard 纯逻辑单元测试（不联网、不开进程）：Claude 检测判定、虚拟网卡识别、反代入口配置。失败时退出码为 1。
 Console.OutputEncoding = Encoding.UTF8;
@@ -726,6 +727,430 @@ using (DohResolver loose = new([], allowLocal: true))
     }
 
     Check("--usage-url：正式服务（管 WFP）一律不收；开发实例只收本机 http(s) 地址" + string.Join(" | ", wrong), wrong.Count == 0);
+}
+
+// 订阅导入：显示名随便起（空格、中文、符号、emoji、长名、全新安装默认的「订阅 N」），用链接导入和刷新都不能失败；
+// 保管库键只由来源 id 决定，不含显示名。旧版按 sub:显示名 存的链接要能刷新，并迁到新键、删掉旧键。
+// 根因：旧代码拿显示名拼保管库键（sub:{name}），Vault.ValidateName 不许空格，全新安装粘贴链接默认名「订阅 1」必失败。
+{
+    string linesDir = Path.Combine(Path.GetTempPath(), "airlite-lines-" + Guid.NewGuid().ToString("N")); // 临时数据目录
+    System.Net.Sockets.TcpListener feed = new(System.Net.IPAddress.Loopback, 0); // 本机假订阅
+    feed.Start();
+    int feedPort = ((System.Net.IPEndPoint)feed.LocalEndpoint).Port; // 假订阅端口
+    using CancellationTokenSource feedStop = new(); // 停假订阅
+    _ = Task.Run(async () =>
+    {
+        byte[] body = Encoding.UTF8.GetBytes("trojan://pw-unit-test@203.0.113.7:443?sni=example.com#Node%20A\n"); // 一个节点
+        while (!feedStop.IsCancellationRequested)
+        {
+            using System.Net.Sockets.TcpClient c = await feed.AcceptTcpClientAsync(feedStop.Token);
+            using System.Net.Sockets.NetworkStream ns = c.GetStream();
+            byte[] buf = new byte[4096]; // 请求头（读到空行为止）
+            string head = string.Empty; // 已读
+            while (!head.Contains("\r\n\r\n"))
+            {
+                int n = await ns.ReadAsync(buf, feedStop.Token);
+                if (n == 0)
+                {
+                    break;
+                }
+
+                head += Encoding.ASCII.GetString(buf, 0, n);
+            }
+
+            byte[] resp = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"); // 响应头
+            await ns.WriteAsync(resp, feedStop.Token);
+            await ns.WriteAsync(body, feedStop.Token);
+        }
+    });
+    try
+    {
+        Vault vault = new(linesDir); // 保管库
+        LineStore lines = new(linesDir, vault); // 线路库
+        string url = $"http://127.0.0.1:{feedPort}/sub?token=abc"; // 订阅链接
+        Random nameRandom = new(20261211); // 固定种子
+        string[] parts = ["订阅", " ", "1", "机场", "A", "-", "_", ".", "·", "（", "）", "/", "\\", ":", "&", "#", "%", "'", "\"", "😀", "🇺🇸", "\t", "名", "x", "Z", "é"]; // 名字零件
+        int bad = 0; // 失败数
+        string firstFailure = string.Empty; // 第一个失败
+        List<string> names = ["订阅 1", "订阅 2", "My Airport", "😀", new string('长', 48)]; // 必测的名字
+        for (int i = 0; i < 150; i++)
+        {
+            StringBuilder b = new(); // 随机名字
+            int len = nameRandom.Next(1, 20); // 零件数
+            for (int k = 0; k < len; k++)
+            {
+                b.Append(parts[nameRandom.Next(parts.Length)]);
+            }
+
+            string n = b.ToString().Trim(); // 来源名
+            if (n.Length is > 0 and <= 48)
+            {
+                names.Add(n);
+            }
+        }
+
+        foreach (string n in names)
+        {
+            try
+            {
+                lines.Import(n, url, null, 0);
+                lines.Refresh(n, 0);
+                JsonObject src = lines.List()["sources"]!.AsArray().OfType<JsonObject>().First(x => x["name"]!.GetValue<string>() == n); // 来源
+                string key = src["vault"]!.GetValue<string>(); // 保管库键
+                if (key != LineStore.VaultKey(src["id"]!.GetValue<string>()) || vault.Get(key) != url)
+                {
+                    throw new InvalidDataException("保管库键不是 sub:来源id，或读回不一致：" + key);
+                }
+            }
+            catch (Exception e)
+            {
+                bad++;
+                firstFailure = firstFailure.Length > 0 ? firstFailure : $"「{n}」：{e.Message}";
+            }
+        }
+
+        Check($"订阅导入：{names.Count} 个随机显示名（含空格、符号、emoji、48 字长名）用链接导入并刷新全部成功，键只用来源 id {firstFailure}", bad == 0);
+        int subKeys = vault.List().OfType<JsonObject>().Count(v => v["name"]!.GetValue<string>().StartsWith("sub:", StringComparison.Ordinal)); // 订阅键数
+        Check("订阅导入：保管库里订阅键数 = 来源数（同名重导、刷新不留孤儿）", subKeys == lines.List()["sources"]!.AsArray().Count);
+
+        // 旧版数据：来源清单里记的是 sub:显示名
+        string legacyDir = Path.Combine(linesDir, "legacy"); // 另一份数据
+        Vault legacyVault = new(legacyDir); // 保管库
+        LineStore legacy = new(legacyDir, legacyVault); // 线路库
+        legacy.Import("old", url, null, 0);
+        string srcPath = Path.Combine(legacyDir, "lines", "sources.json"); // 来源清单
+        JsonArray arr = JsonNode.Parse(File.ReadAllText(srcPath))!.AsArray(); // 改成旧格式
+        legacyVault.Put("sub:old", "subscription", url, null, 0);
+        legacyVault.Delete(arr[0]!["vault"]!.GetValue<string>(), 0);
+        arr[0]!["vault"] = "sub:old";
+        File.WriteAllText(srcPath, arr.ToJsonString());
+        bool migrated; // 刷新成功并迁到新键
+        try
+        {
+            legacy.Refresh("old", 0);
+            JsonObject src = legacy.List()["sources"]!.AsArray().OfType<JsonObject>().Single(); // 来源
+            migrated = src["vault"]!.GetValue<string>() == LineStore.VaultKey(src["id"]!.GetValue<string>())
+                && legacyVault.Get("sub:old") is null && legacyVault.Get(src["vault"]!.GetValue<string>()) == url;
+        }
+        catch (Exception)
+        {
+            migrated = false;
+        }
+
+        Check("订阅导入：旧版 sub:显示名 的来源能刷新，并迁到 sub:来源id、删掉旧键", migrated);
+    }
+    finally
+    {
+        feedStop.Cancel();
+        feed.Stop();
+        Directory.Delete(linesDir, true);
+    }
+}
+
+// —— v0.5 账号启用开关：①②前提、状态灯、换节点二次确认、0.4 升级、自动停用只认账号自己的问题 ——
+{
+    string data = Path.Combine(Path.GetTempPath(), "airlite-guardunit-en-" + Guid.NewGuid().ToString("N")[..8]); // 临时数据根
+    try
+    {
+        WorkspaceStore store = new(data); // 工作区库
+        JsonObject made = store.Create(new JsonObject { ["name"] = "开关", ["nodeId"] = "node-a" }); // 新工作区
+        string id = made["id"]!.GetValue<string>(); // 它的 id
+        HashSet<string> none = [], bound = [id]; // 没绑 / 绑了 Claude 授权
+        Check("新建账号默认关着", made["enabled"]?.GetValue<bool>() == false);
+        Check("①没做：打不开，说第 ① 步", GuardCore.EnableBlocker(made, none, false)?.StartsWith("第 ① 步") == true);
+        Check("①做了②没做：打不开，说第 ② 步", GuardCore.EnableBlocker(made, bound, false)?.StartsWith("第 ② 步") == true);
+        made = store.Update(id, new JsonObject { ["relay"] = new JsonObject { ["enabled"] = true } });
+        Check("①②都做了、没确认出口：仍打不开", GuardCore.EnableBlocker(made, bound, false)?.Contains("确认出口") == true);
+        made["expectedExit"] = new JsonObject { ["ip"] = "203.0.113.11" };
+        Check("前提齐全：可以开；有待确认事件：打不开", GuardCore.EnableBlocker(made, bound, false) is null && GuardCore.EnableBlocker(made, bound, true) is not null);
+
+        (string light, string key, string text) = GuardCore.AccountLight(store.Get(id), false, "第 ② 步还没做：先授权反代", false, false, true);
+        Check("只差授权：卡片黄、写未授权反代、下一步是授权", light == "yellow" && key == "authorize" && text.StartsWith("未授权反代"));
+        (light, key, _) = GuardCore.AccountLight(store.Get(id), false, "第 ① 步还没做：先登录 Claude", false, false, true);
+        Check("刚添加没登录：卡片黄、下一步登录", light == "yellow" && key == "login");
+        JsonObject on = store.SetEnabled(id, true, "user", null); // 打开
+        Check("开着且本机防护通过：绿", GuardCore.AccountLight(on, true, null, false, false, true).Light == "green");
+        JsonObject off = store.SetEnabled(id, false, "auto", "出口变了"); // 自动停用
+        (light, key, text) = GuardCore.AccountLight(off, false, null, false, false, true);
+        Check("被自动停用：红、写原因、下一步打开开关", light == "red" && key == "enable" && text.Contains("出口变了"));
+        Check("自动停用不算手动关（自动开启会接手）；手动关算", !GuardCore.IsManualOff(off) && GuardCore.IsManualOff(store.SetEnabled(id, false, "user", "手动")));
+        Check("开关状态写进配置，重新加载还在", new WorkspaceStore(data).Get(id)["enabledBy"]?.GetValue<string>() == "user");
+
+        // 换节点：原来选过节点的，不带二次确认一律拒绝，配置不变
+        store.SetEnabled(id, true, "user", null);
+        WorkspaceStore keep = store; // 闭包用
+        Check("换节点不带二次确认：拒绝", ThrowsAny(() => keep.Update(id, new JsonObject { ["nodeId"] = "node-b" })));
+        Check("拒绝后节点和开关都没变", store.Get(id)["nodeId"]!.GetValue<string>() == "node-a" && store.Get(id)["enabled"]!.GetValue<bool>());
+        JsonObject moved = store.Update(id, new JsonObject { ["nodeId"] = "node-b", ["confirmNodeChange"] = true }); // 确认后换
+        Check("确认后换节点：出口绑定清掉、账号自动停用待重新检测",
+            moved["nodeId"]!.GetValue<string>() == "node-b" && moved["expectedExit"] is null && moved["enabled"]!.GetValue<bool>() == false
+            && moved["enabledBy"]!.GetValue<string>() == "auto");
+        JsonObject fresh = store.Create(new JsonObject { ["name"] = "首次选节点" }); // 没选过节点的
+        Check("第一次选节点不用二次确认", store.Update(fresh["id"]!.GetValue<string>(), new JsonObject { ["nodeId"] = "node-a" })["nodeId"]!.GetValue<string>() == "node-a");
+
+        // 0.4 升级：没有 enabled 字段时，原来开着反代且检测通过的保持在用，其余关着
+        string legacy = store.ConfigDirectoryOf(id); // 配置目录
+        JsonObject old = store.Get(id); // 旧版配置
+        old.Remove("enabled");
+        old.Remove("enabledBy");
+        old["relay"]!["enabled"] = true;
+        old["claudePassed"] = new JsonObject { ["ip"] = "203.0.113.11" };
+        File.WriteAllText(Path.Combine(legacy, "workspace.json"), old.ToJsonString());
+        Check("0.4 升级：开着反代且检测通过的账号保持启用", new WorkspaceStore(data).Get(id)["enabled"]?.GetValue<bool>() == true);
+        old.Remove("claudePassed");
+        File.WriteAllText(Path.Combine(legacy, "workspace.json"), old.ToJsonString());
+        Check("0.4 升级：没通过检测的账号先关着", new WorkspaceStore(data).Get(id)["enabled"]?.GetValue<bool>() == false);
+
+        // 自动停用只认账号自己的问题；本机环境、用户操作、关闭都不算
+        Check("账号问题：出口变了、节点断了、检测没过 → 停用",
+            new[] { "claude-check", "exit-ip", "exit-changed", "path", "node-down", "process" }.All(GuardCore.IsAccountProblem));
+        Check("非账号问题：环境、规则、租约、用户、关闭 → 不停用",
+            !new[] { "env", "rules", "lease", "user", "console", "closed", "browser", "first-bind", null }.Any(GuardCore.IsAccountProblem));
+
+        // 属性：只开线路的会话因出口 IP 漂移、或 Claude 通过记录 IP 对不上而停，账号不停用（线路重开时锁在 Claude 这一步等人，v12 第 3 条）；
+        // 其余情况和“账号自己的问题就停用”完全一致。旧代码对 exit-ip / claude-check 一律停用，交给自动开启在新 IP 上后台放行。
+        string?[] lockKinds = [null, "claude-check", "exit-ip", "exit-changed", "path", "node-down", "process", "env", "rules", "user", "closed", "first-bind"]; // 原因
+        Random rng = new(20261211); // 固定种子
+        int wrong = 0; // 不满足的组合数
+        for (int i = 0; i < 5000; i++)
+        {
+            string? kind = lockKinds[rng.Next(lockKinds.Length)]; // 随机原因
+            bool relayLine = rng.Next(2) == 0; // 只开线路会话
+            bool mismatch = rng.Next(2) == 0; // IP 对不上
+            bool keepsLock = relayLine && (kind == "exit-ip" || (kind == "claude-check" && mismatch)); // 该留给 Claude 锁处理
+            if (GuardCore.AutoDisables(kind, relayLine, mismatch) != (GuardCore.IsAccountProblem(kind) && !keepsLock))
+            {
+                wrong++;
+            }
+        }
+
+        Check("属性：只开线路 IP 漂移 / Claude 结果 IP 对不上 → 不停用账号（锁线路等人）；其余按账号问题停用", wrong == 0);
+        Check("只开线路：Claude 通过记录过期（不是 IP 不符）照样停用账号", GuardCore.AutoDisables("claude-check", true, false));
+        Check("浏览器会话：出口 IP 变了照样停用账号", GuardCore.AutoDisables("exit-ip", false, false));
+    }
+    finally
+    {
+        Directory.Delete(data, recursive: true);
+    }
+}
+
+// 属性测试（物理网卡 bug：有一块没绑 IPv4 的网卡就整个检测失败）：随机组合网卡列表，
+// 只要有一块合格的物理网卡就一定选中它（多块取跃点最小），哪块网卡读属性出错都只跳过那一块；一块都没有时报白话原因
+{
+    Random random = new(20261211); // 固定种子
+    NicKind[] kinds = Enum.GetValues<NicKind>(); // 所有种类
+    int nicFailures = 0; // 失败次数
+    string? firstNicFailure = null; // 第一个反例
+    for (int round = 0; round < 500; round++)
+    {
+        List<FakeNic> nics = []; // 本轮网卡
+        Dictionary<int, uint> metrics = []; // 跃点
+        int count = random.Next(1, 9); // 网卡数
+        for (int i = 0; i < count; i++)
+        {
+            nics.Add(new FakeNic(kinds[random.Next(kinds.Length)], i + 1));
+            metrics[i + 1] = (uint)random.Next(1, 100);
+        }
+
+        FakeNic? expected = nics.Where(n => n.Kind == NicKind.Good).MinBy(n => metrics[n.IndexValue]); // 应选中的
+        string outcome; // 结果
+        try
+        {
+            PhysicalNic picked = NetPath.PickPhysical(nics, metrics); // 选中的
+            outcome = expected is not null && metrics[picked.Index] == metrics[expected.IndexValue]
+                && nics.First(n => n.IndexValue == picked.Index).Kind == NicKind.Good ? "ok" : $"选错了：{picked.Name}";
+        }
+        catch (InvalidOperationException error) when (expected is null)
+        {
+            outcome = error.Message.Contains("物理网卡") && !error.Message.Contains("协议") ? "ok" : $"原因不是白话：{error.Message}";
+        }
+        catch (Exception error)
+        {
+            outcome = $"{error.GetType().Name}：{error.Message}";
+        }
+
+        if (outcome != "ok")
+        {
+            nicFailures++;
+            firstNicFailure ??= $"[{string.Join(",", nics.Select(n => n.Kind))}] → {outcome}";
+        }
+    }
+
+    Check($"选物理网卡：500 组随机网卡全对（失败 {nicFailures}，首个反例 {firstNicFailure}）", nicFailures == 0);
+    bool pickedGood; // 没绑 IPv4 的排前面时能否选中后面的好网卡
+    try
+    {
+        pickedGood = NetPath.PickPhysical([new FakeNic(NicKind.Ipv6Only, 1), new FakeNic(NicKind.Good, 2)], new() { [1] = 1, [2] = 5 }).Index == 2;
+    }
+    catch (Exception)
+    {
+        pickedGood = false;
+    }
+
+    Check("没绑 IPv4 的网卡排在合格网卡前面也能选中", pickedGood);
+}
+
+// 节点完整检测（v0.5）：合格 ⇔ Claude 检测页结论通过 且 每一项都是 ok；读到过检测页或节点自身出事 → 不合格；其余只算没测完
+{
+    string[] itemStates = ["ok", "fail", "unknown"]; // 单项状态
+    string?[] kinds = [null, "claude-check", "verify", "path", "exit-ip", "exit-changed", "node-down", "process", "browser", "rules", "nic", "closed"]; // 原因代号
+    bool?[] verdicts = [true, false, null]; // 检测页结论
+    Random random = new(20261211); // 固定种子
+    int recordBad = 0; // 违反不变量的组数
+    string? firstRecordBad = null; // 首个反例
+    for (int round = 0; round < 20000; round++)
+    {
+        int count = random.Next(0, 9); // 项数
+        JsonArray? pageItems = random.Next(5) == 0 ? null : new JsonArray(); // 检测项（有时根本没读到）
+        for (int i = 0; pageItems is not null && i < count; i++)
+        {
+            pageItems.Add(new JsonObject { ["id"] = $"i{i}", ["state"] = itemStates[random.Next(itemStates.Length)] });
+        }
+
+        bool? verdict = verdicts[random.Next(verdicts.Length)]; // 结论
+        string? kind = kinds[random.Next(kinds.Length)]; // 原因
+        string state = GuardCore.NodeCheckRecord(verdict, pageItems, kind, "测试", null, null)["state"]!.GetValue<string>(); // 实际结论
+        bool allOk = pageItems is { Count: > 0 } && pageItems.All(i => i!["state"]!.GetValue<string>() == "ok"); // 全部 ok
+        bool readPage = verdict is not null || pageItems is { Count: > 0 }; // 读到过检测页
+        bool nodeFault = kind is "claude-check" or "verify" or "path" or "exit-ip" or "exit-changed" or "node-down" or "process"; // 节点自身问题
+        string expected = verdict == true && allOk ? "passed" : readPage || nodeFault ? "failed" : "pending"; // 期望
+        if (state != expected)
+        {
+            recordBad++;
+            firstRecordBad ??= $"verdict={verdict} pageItems=[{string.Join(",", pageItems?.Select(i => i!["state"]) ?? [])}] kind={kind} → {state}，应为 {expected}";
+        }
+    }
+
+    Check($"属性：节点结论 2 万组随机（合格 ⇔ 检测页通过且每项 ok）全对（违反 {recordBad}，首个反例 {firstRecordBad}）", recordBad == 0);
+    JsonArray oneFail = new(); // 基础全过、检测页只有一项没过
+    for (int i = 0; i < 7; i++)
+    {
+        oneFail.Add(new JsonObject { ["id"] = $"i{i}", ["state"] = i == 3 ? "fail" : "ok" });
+    }
+
+    Check("基础检测全过但检测页一项没过 → 不合格（即使结论字段误报通过）",
+        GuardCore.NodeCheckRecord(true, oneFail, null, "x", null, 90)["state"]!.GetValue<string>() == "failed");
+    Check("本机浏览器起不来（没读到检测页）→ 没测完，不判节点不合格",
+        GuardCore.NodeCheckRecord(null, null, "browser", "x", null, null)["state"]!.GetValue<string>() == "pending");
+
+    JsonObject Node(string type, string name, string? state) => new()
+    {
+        ["type"] = type, ["name"] = name, ["check"] = state is null ? null : new JsonObject { ["state"] = state },
+    };
+    Check("合格节点：固定节点 + passed", GuardCore.IsQualifiedNode(Node("vmess", "香港 01", "passed")));
+    Check("不合格：failed / pending / running / 没测过",
+        new[] { "failed", "pending", "running", null }.All(st => !GuardCore.IsQualifiedNode(Node("vmess", "香港 01", st))));
+    Check("不合格：策略组即使标了 passed 也不能给账号用",
+        !GuardCore.IsQualifiedNode(Node("Selector", "自动选择", "passed")) && !GuardCore.IsQualifiedNode(Node("URLTest", "自动选择", "passed")));
+}
+
+LineTests.Run(Check); // 线路块：住宅 IP、策略组、检测重置、链式配置
+RelayBackupTests.Run(Check); // 反代多 key、外网识别、加密备份
+RelayLimitsTests.Run(Check); // 反代前门：监听地址、连接上限、空闲超时、停用 key 掐流
+CloudflaredTests.Run(Check); // Cloudflare 隧道：下载校验、启动取地址、重启、停止、哈希不对拒绝运行
+UpdateLineTests.Run(Check); // 更新专用节点线路：候选挑选、开发模式本机源、经节点换节点和关线路
+// 住宅链式钉 IP（v0.5）：Mihomo 唯一直连的是前一跳（机场节点），放行和路径核对必须用它；生成的配置里不能剩任何域名
+{
+    Random random = new(711); // 固定种子
+    string[] hopTypes = ["vless", "trojan", "ss", "hysteria2", "tuic", "vmess"]; // 前一跳类型
+    int chainBad = 0; // 违反的组数
+    string? firstChainBad = null; // 首个反例
+    for (int round = 0; round < 2000; round++)
+    {
+        bool chained = random.Next(3) != 0; // 是否链式
+        bool hopIsIp = random.Next(4) == 0; // 前一跳原本就写 IP
+        string resiServer = $"r{round}.resi.example"; // 住宅域名
+        string hopServer = hopIsIp ? $"198.51.100.{random.Next(1, 255)}" : $"h{round}.air.example"; // 前一跳地址
+        string hopType = hopTypes[random.Next(hopTypes.Length)]; // 前一跳类型
+        ushort hopPort = (ushort)random.Next(1, 65536); // 前一跳端口
+        Dictionary<string, System.Net.IPAddress> hosts = new()
+        {
+            [resiServer] = System.Net.IPAddress.Parse($"203.0.113.{random.Next(1, 255)}"),
+        }; // 假解析表
+        if (!hopIsIp)
+        {
+            hosts[hopServer] = System.Net.IPAddress.Parse($"192.0.2.{random.Next(1, 255)}");
+        }
+
+        System.Net.IPAddress Resolve(string host) => hosts.TryGetValue(host, out System.Net.IPAddress? ip) ? ip : System.Net.IPAddress.Parse(host);
+        JsonObject mihomo = new() { ["name"] = "住宅", ["type"] = "socks5", ["server"] = resiServer, ["port"] = 1080 }; // 住宅定义
+        if (chained)
+        {
+            mihomo[Airlite.Core.Lines.NodePin.ChainKey] = new JsonObject
+            {
+                ["name"] = "机场 1", ["type"] = hopType, ["server"] = hopServer, ["port"] = hopPort, ["tls"] = true,
+            };
+        }
+
+        Airlite.Core.Lines.NodeDef resiNode = new("住宅", "socks5", resiServer, 1080, 6, mihomo); // 节点
+        Airlite.Core.Lines.DialPlan plan = Airlite.Core.Lines.NodePin.PinForDial(resiNode, Resolve); // 方案
+        string config = MihomoConfig.Encode(MihomoConfig.Build(plan.Pinned, 6901, "u", "p", "以太网", null)); // 生成的配置（base64）
+        string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(config)); // 配置原文
+        bool serversAreIps = !decoded.Contains($"\"server\":\"{resiServer}\"") && !decoded.Contains($"\"server\":\"{hopServer}\"")
+            || hopIsIp && !decoded.Contains($"\"server\":\"{resiServer}\""); // 配置里 server 全是 IP
+        bool ok = chained
+            ? plan.Address.Equals(Resolve(hopServer)) && plan.Port == hopPort
+                && plan.Transport == Airlite.Core.Lines.NodeDef.TransportOf(hopType)
+                && plan.Pinned[Airlite.Core.Lines.NodePin.ChainKey]!["server"]!.GetValue<string>() == Resolve(hopServer).ToString()
+                && plan.Pinned["server"]!.GetValue<string>() == hosts[resiServer].ToString()
+            : plan.Address.Equals(hosts[resiServer]) && plan.Port == 1080 && plan.Transport == 6; // 期望
+        if (!ok || !serversAreIps)
+        {
+            chainBad++;
+            firstChainBad ??= $"chained={chained} hopIsIp={hopIsIp} type={hopType} → {plan.Address}:{plan.Port}/{plan.Transport} ipsOnly={serversAreIps}";
+        }
+    }
+
+    Check($"属性：2000 组随机住宅节点，链式时放行目标 = 前一跳 IP/端口/传输层、配置里 server 全钉成 IP（违反 {chainBad}，首个反例 {firstChainBad}）", chainBad == 0);
+}
+
+// 原子写遇到别的进程短暂占着文件（杀毒、索引扫描）：要等它放手后写成功，不能直接报 Access denied
+{
+    string atomicDir = Path.Combine(Path.GetTempPath(), "airlite-atomic-" + Guid.NewGuid().ToString("N")); // 临时目录
+    Directory.CreateDirectory(atomicDir);
+    try
+    {
+        Random atomicRandom = new(1211); // 固定种子
+        int atomicBad = 0; // 失败组数
+        string atomicFirst = string.Empty; // 首个反例
+        for (int round = 0; round < 40; round++)
+        {
+            string target = Path.Combine(atomicDir, $"f{round}.bin"); // 目标文件
+            File.WriteAllBytes(target, [1]);
+            bool holdTemp = atomicRandom.Next(2) == 0; // 占住临时文件还是目标文件
+            int holdMs = atomicRandom.Next(20, 400); // 占多久
+            string held = holdTemp ? target + ".tmp" : target; // 被占的文件
+            if (holdTemp)
+            {
+                File.WriteAllBytes(held, [0]);
+            }
+
+            FileStream scanner = new(held, FileMode.Open, FileAccess.Read, FileShare.Read); // 模拟扫描器：只读打开、不给删除共享
+            Task release = Task.Run(async () => { await Task.Delay(holdMs); scanner.Dispose(); }); // 过一会儿放手
+            byte[] payload = [(byte)round, 2, 3]; // 要写的内容
+            try
+            {
+                SecureStore.WriteAtomic(target, payload);
+                if (!File.ReadAllBytes(target).SequenceEqual(payload))
+                {
+                    throw new InvalidDataException("读回不一致");
+                }
+            }
+            catch (Exception e)
+            {
+                atomicBad++;
+                atomicFirst = atomicFirst.Length > 0 ? atomicFirst : $"占{(holdTemp ? "临时" : "目标")}文件 {holdMs}ms：{e.Message}";
+            }
+
+            release.Wait();
+        }
+
+        Check($"属性：40 组随机占用（目标或临时文件，20–400ms），原子写都等到放手后写成功、读回一致（失败 {atomicBad}，首个 {atomicFirst}）", atomicBad == 0);
+    }
+    finally
+    {
+        Directory.Delete(atomicDir, recursive: true);
+    }
 }
 
 Console.WriteLine($"通过 {passed}，失败 {failed}");

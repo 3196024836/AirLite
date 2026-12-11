@@ -57,7 +57,7 @@ internal interface IRelayHost
 /// CPA 只在“全局开 + 至少一个绑了账号的工作区已进入”时运行；工作区停下时 GuardCore 先杀 Mihomo、撤 P4，
 /// 这里随后用管理接口停用账号、改文件。授权文件静态加密存放，运行时才解到运行目录，停时读回、删明文。
 /// </summary>
-internal sealed class RelayHost : IDisposable
+internal sealed partial class RelayHost : IDisposable
 {
     public const string ClientKeyName = "cpa:client-key"; // 保管库里客户端 key 的名字
     private const string Blackhole = "http://127.0.0.1:9"; // 黑洞代理：连不上，杂项请求一律失败
@@ -122,7 +122,13 @@ internal sealed class RelayHost : IDisposable
         loginDir = Path.Combine(rootDir, "login");
         schedulePath = Path.Combine(rootDir, "schedule.json");
         worker = new Thread(WorkerLoop) { IsBackground = true, Name = "relay-sync" };
+        NetworkChange.NetworkAddressChanged += OnAddressChanged;
     }
+
+    /// <summary>网卡地址变了（如 Tailscale 上线/下线）：叫醒同步线程，按新地址重定前门监听。</summary>
+    /// <param name="sender">来源。</param>
+    /// <param name="args">参数。</param>
+    private void OnAddressChanged(object? sender, EventArgs args) => wake.Set();
 
     /// <summary>绑了 Claude 账号的工作区（只开线路模式判定用；取 gate，调用方不能持有 GuardCore.sync）。</summary>
     /// <returns>工作区 id 集合。</returns>
@@ -183,6 +189,7 @@ internal sealed class RelayHost : IDisposable
     /// <summary>停止：停 CPA、读回令牌、删明文。</summary>
     public void Dispose()
     {
+        NetworkChange.NetworkAddressChanged -= OnAddressChanged;
         stop.Cancel();
         wake.Set();
         worker.Join(5000);
@@ -232,6 +239,10 @@ internal sealed class RelayHost : IDisposable
                 ["stored"] = File.Exists(storePath),
                 ["authorizing"] = login is null ? null : LoginJson(login),
                 ["schedule"] = ScheduleJson(),
+                ["access"] = Options.Access,
+                ["address"] = EffectiveBaseUrl(Options.ToJson(), current["relayPort"]!.GetValue<int>()),
+                ["keyCount"] = Keys.Count,
+                ["rejected"] = front?.Rejected ?? 0,
             };
         }
     }
@@ -546,20 +557,16 @@ internal sealed class RelayHost : IDisposable
     /// <returns>配置。</returns>
     public JsonObject ClientConfig()
     {
-        string? key = vault.Get(ClientKeyName); // 客户端 key：只读不生成（第一次开反代时才生成，新装时这里是空的）
-        if (key is not { Length: > 0 })
-        {
-            return new JsonObject { ["hasKey"] = false, ["baseUrl"] = null, ["keyName"] = ClientKeyName, ["keyMasked"] = null, ["envText"] = null };
-        }
-
-        string baseUrl = $"http://127.0.0.1:{settings.Get()["relayPort"]!.GetValue<int>()}"; // 地址
+        JsonObject list = KeyListJson(); // key 列表、选项、地址
+        string baseUrl = list["address"]!.GetValue<string>(); // 地址
+        bool hasKey = list["keys"]!.AsArray().Count > 0; // 有没有 key
         return new JsonObject
         {
-            ["hasKey"] = true,
+            ["hasKey"] = hasKey,
             ["baseUrl"] = baseUrl,
-            ["keyName"] = ClientKeyName,
-            ["keyMasked"] = Vault.Mask(key),
-            ["envText"] = $"ANTHROPIC_BASE_URL={baseUrl}\nANTHROPIC_AUTH_TOKEN={Vault.Mask(key)}",
+            ["keyName"] = null,
+            ["keyMasked"] = null,
+            ["envText"] = $"ANTHROPIC_BASE_URL={baseUrl}\nANTHROPIC_AUTH_TOKEN=<在 key 列表里生成的 key>",
         };
     }
 
@@ -983,10 +990,10 @@ internal sealed class RelayHost : IDisposable
             }
 
             int port = settings.Get()["relayPort"]!.GetValue<int>(); // 设置里的端口
-            if (job is not null && port != cpaPort)
+            if (job is not null && WantedFrontShape(port) != frontShape)
             {
-                ApplyLocked([]); // 端口改了：先停用全部账号，再换端口重启
-                StopCpaLocked($"端口改为 {port}");
+                ApplyLocked([]); // 端口或对外方式改了：先停用全部账号，再重启
+                StopCpaLocked($"端口或对外方式改为 {WantedFrontShape(port)}");
             }
 
             if (job is null)
@@ -1008,11 +1015,13 @@ internal sealed class RelayHost : IDisposable
         {
             VerifyBinary(cpa);
             string clientKey = EnsureClientKey(); // 客户端 key
-            cpaPort = (ushort)(settings.Get()["relayPort"]!.GetValue<int>());
-            if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(e => e.Port == cpaPort))
+            int publicPort = settings.Get()["relayPort"]!.GetValue<int>(); // 对外端口
+            if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(e => e.Port == publicPort))
             {
-                throw new InvalidOperationException($"反代端口 {cpaPort} 已被别的程序占用（AirLock 的反代可能还开着）");
+                throw new InvalidOperationException($"反代端口 {publicPort} 已被别的程序占用（旧版的反代可能还开着）");
             }
+
+            cpaPort = FreePort(); // CPA 只听内部随机回环端口，对外由前门接
 
             managementKey = RandomNumberGenerator.GetHexString(48, lowercase: true);
             Log.AddSecret(managementKey);
@@ -1039,8 +1048,9 @@ internal sealed class RelayHost : IDisposable
             using SafeAccessTokenHandle? token = launchAsConsoleUser ? UserSession.ConsoleUserToken() : null; // 用户令牌
             cpaPid = started.Launch(cpa.Path, $"-config \"{configPath}\" -local-model", token, null, Path.Combine(runDir, "cpa.log"));
             WaitForListener(cpaPort, 8000);
+            StartFrontLocked(publicPort);
             lastError = null;
-            Log.Write($"反代：CPA 已启动 pid={cpaPid} 端口 127.0.0.1:{cpaPort}，账号 {accounts.Count} 个，生效 {applied.Values.Count(v => v is not null)} 个（P5 已开）");
+            Log.Write($"反代：CPA 已启动 pid={cpaPid} 内部端口 127.0.0.1:{cpaPort}，前门 {frontShape}，账号 {accounts.Count} 个，生效 {applied.Values.Count(v => v is not null)} 个（P5 已开）");
         }
         catch (Exception error)
         {
@@ -1094,6 +1104,7 @@ internal sealed class RelayHost : IDisposable
             Log.Write($"反代：CPA 已停止（{why}）");
         }
 
+        StopFrontLocked();
         listenPermit?.Dispose();
         listenPermit = null;
         if (Directory.Exists(runDir))
@@ -1324,18 +1335,18 @@ internal sealed class RelayHost : IDisposable
         }
     }
 
-    /// <summary>取客户端 key；没有就随机生成一个存进保管库。</summary>
-    /// <returns>客户端 key。</returns>
+    /// <summary>取前门转给 CPA 用的内部 key；没有就随机生成一个存进保管库。</summary>
+    /// <returns>内部 key。</returns>
     private string EnsureClientKey()
     {
-        string? key = vault.Get(ClientKeyName); // 已有 key
+        string? key = vault.Get(FrontKeyName); // 已有内部 key
         if (key is { Length: > 0 })
         {
             return key;
         }
 
-        key = "sk-airlite-" + RandomNumberGenerator.GetHexString(40, lowercase: true);
-        vault.Put(ClientKeyName, "api-key", key, "反代客户端 key（AirLite 自动生成）", Environment.ProcessId);
+        key = "sk-airlite-int-" + RandomNumberGenerator.GetHexString(40, lowercase: true);
+        vault.Put(FrontKeyName, "api-key", key, "反代前门转给 CPA 的内部 key（AirLite 自动生成，客户端用不到）", Environment.ProcessId);
         Log.AddSecret(key);
         return key;
     }

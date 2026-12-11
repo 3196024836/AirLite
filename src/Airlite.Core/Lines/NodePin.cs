@@ -6,6 +6,35 @@ namespace Airlite.Core.Lines;
 /// <summary>把节点固定到某个 IP，同时保留 TLS 和传输层需要的原域名。</summary>
 public static class NodePin
 {
+    /// <summary>住宅链式时，前一跳（机场节点）的 Mihomo 定义在节点定义里的字段名。</summary>
+    public const string ChainKey = "airlite-chain";
+
+    /// <summary>
+    /// 给 Mihomo 用的完整钉 IP 方案：节点自己钉 IP；住宅链式时前一跳（机场节点）也钉 IP，
+    /// 并且 Mihomo 真正直连的是前一跳，所以放行和路径核对都要用前一跳的地址、端口、传输层。
+    /// </summary>
+    /// <param name="node">节点（链式时 Mihomo 定义里带 <see cref="ChainKey"/>）。</param>
+    /// <param name="resolve">域名解析（Guard 用 DoH，不经本机 DNS）。</param>
+    /// <returns>钉好 IP 的定义和 Mihomo 唯一直连的目标。</returns>
+    public static DialPlan PinForDial(NodeDef node, Func<string, IPAddress> resolve)
+    {
+        IPAddress address = resolve(node.Server); // 节点 IP
+        JsonObject pinned = Pin(node, address); // 钉 IP 的节点
+        if (pinned[ChainKey] is not JsonObject hop)
+        {
+            return new DialPlan(pinned, address, node.Port, node.Transport);
+        }
+
+        string hopType = hop["type"]?.GetValue<string>() ?? throw new InvalidDataException("链式前一跳缺 type"); // 前一跳类型
+        string hopServer = hop["server"]?.GetValue<string>() ?? throw new InvalidDataException("链式前一跳缺 server"); // 前一跳地址
+        ushort hopPort = ushort.TryParse(hop["port"]?.ToString(), out ushort parsed) && parsed > 0
+            ? parsed : throw new InvalidDataException("链式前一跳端口不对"); // 前一跳端口
+        NodeDef hopNode = new(hop["name"]?.GetValue<string>() ?? "chain", hopType, hopServer, hopPort, NodeDef.TransportOf(hopType), hop); // 前一跳
+        IPAddress hopAddress = resolve(hopServer); // 前一跳 IP
+        pinned[ChainKey] = Pin(hopNode, hopAddress);
+        return new DialPlan(pinned, hopAddress, hopPort, hopNode.Transport);
+    }
+
     /// <summary>返回 Mihomo 定义的副本，server 换成指定 IP；原 server 是域名时补齐 sni、servername、Host 等。</summary>
     /// <param name="node">原节点。</param>
     /// <param name="address">要固定的 IP。</param>
@@ -132,3 +161,10 @@ public static class NodePin
         _ => true,
     };
 }
+
+/// <summary>Mihomo 的钉 IP 方案。</summary>
+/// <param name="Pinned">钉好 IP 的 Mihomo 节点定义（链式时前一跳也已钉 IP）。</param>
+/// <param name="Address">Mihomo 唯一直连的地址（链式时是前一跳）。</param>
+/// <param name="Port">直连端口。</param>
+/// <param name="Transport">直连传输层：6 TCP，17 UDP。</param>
+public sealed record DialPlan(JsonObject Pinned, IPAddress Address, ushort Port, byte Transport);

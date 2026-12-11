@@ -185,16 +185,15 @@ internal sealed partial class GuardCore
     {
         try
         {
-            List<string> names = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-                .Where(n => n.GetIPProperties().GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork))
-                .Select(n => n.Name)
-                .ToList(); // 有网关的网卡
+            List<string> names = NetPath.EachNic<string>(NetPath.AllInterfaces(), n =>
+                    n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback
+                    && n.GetIPProperties().GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork) ? n.Name : null)
+                .ToList(); // 有网关的网卡（逐块读，哪块读不出只跳过那块）
             return names.Count > 0 ? (true, $"已连接：{string.Join("、", names)}") : (false, "没有已连接且带网关的网卡");
         }
-        catch (NetworkInformationException error)
+        catch (InvalidOperationException error)
         {
-            return (false, $"读不到网卡：{error.Message}");
+            return (false, error.Message);
         }
     }
 }

@@ -191,7 +191,7 @@ internal static class HealthLogic
     /// <returns>步数。</returns>
     public static int Missing(JsonObject? relay) => relay.O("ready").Arr("steps").Count(s => !s.B("ok"));
 
-    /// <summary>一句结论（首页大标题、顶栏胶囊、托盘提示共用）。只有就绪时才出现“正常”“就绪”。</summary>
+    /// <summary>一句结论（首页大标题、顶栏胶囊、托盘提示共用）。措辞对齐 ReadyLogic（本机防护 / 反代 / 还在准备）；只有本机防护通过时才出现“已通过”，没就绪绝不说“正常”“能用”。</summary>
     /// <param name="health">结论。</param>
     /// <param name="missing">没过的步数。</param>
     /// <returns>文字。</returns>
@@ -199,10 +199,10 @@ internal static class HealthLogic
     {
         Health.Connecting => "正在连接 Guard",
         Health.Checking => "正在检测环境",
-        Health.Locked => "环境异常 · 已锁死",
-        Health.NotReady => missing > 0 ? $"还没准备好 · 差 {missing} 步" : "还没准备好",
-        Health.Ready => "全部就绪 · 可以开反代",
-        _ => "全部就绪 · 反代已开",
+        Health.Locked => "本机防护没通过 · 反代已锁住",
+        Health.NotReady => missing > 0 ? $"还在准备 · 差 {missing} 步" : "还在准备",
+        Health.Ready => "本机防护已通过 · 反代能开",
+        _ => "本机防护已通过 · 反代已开",
     };
 
     /// <summary>就绪（可以开反代或已开）。</summary>

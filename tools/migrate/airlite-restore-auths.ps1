@@ -1,6 +1,6 @@
-﻿# airlock-restore-auths.ps1 — 解开 AirLite 生成的反代回退包（ALP1），把授权文件放回指定目录（05 §6.4）。PowerShell 5.1 可用。
+﻿# airlite-restore-auths.ps1 — 解开 AirLite 生成的反代回退包（ALP1），把授权文件放回指定目录（05 §6.4）。PowerShell 5.1 可用。
 # 用法：K（base64）从标准输入给：
-#   <K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlock-restore-auths.ps1 -Bundle <包> -OutDir <AirLock 的 CPA\auths>
+#   <K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlite-restore-auths.ps1 -Bundle <包> -OutDir <AirLock 的 CPA\auths>
 # 先验 tag 再解密；只写 auths/*.json，文件名不许带路径。已有同名文件先改名为 .bak-<时间>。
 
 param(
@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'airlock-export-profile.ps1') -LibraryOnly   # 复用加解密函数
+. (Join-Path $PSScriptRoot 'airlite-export-profile.ps1') -LibraryOnly   # 复用加解密函数
 
 $key = Read-KeyFromStdin   # K
 $plain = $null             # zip 明文

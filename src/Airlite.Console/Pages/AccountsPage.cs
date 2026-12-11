@@ -29,7 +29,7 @@ internal sealed class AccountsPage : UserControl, IPage
     public AccountsPage()
     {
         Button add = Kit.Button("\ue710", "添加账号", "btnAddAccount", (_, _) => MainWindow.Current.Navigate("new"), "PrimaryButton"); // 添加
-        page.Children.Add(Blocks.Head("全部账号", "点卡片进详情：登录、开反代、打开浏览器都在里面。红色「!」表示这个账号有事要处理。", add));
+        page.Children.Add(Blocks.Head("全部账号", "点卡片进详情；黄、红的卡片右下角有「下一步」按钮，红色「!」表示这个账号有事要处理。", add));
         page.Children.Add(hero);
         page.Children.Add(cards);
         Content = Blocks.Page(page);
@@ -86,10 +86,16 @@ internal sealed class AccountsPage : UserControl, IPage
         {
             JsonObject config = configs[i]; // 账号
             string id = config.S("id"); // 账号 id
-            List<string> problems = ready.FirstOrDefault(a => a.S("id") == id).Texts("problems"); // 问题
+            JsonObject? verdict = ready.FirstOrDefault(a => a.S("id") == id); // Guard 对这个账号的裁决（灯 + 下一步）
+            List<string> problems = verdict.Texts("problems"); // 问题
             problems.AddRange(expiring.Where(e => e.WorkspaceId == id).Select(e => e.Text));
+            if (ReadyLogic.LightOf(verdict) == ReadyLogic.Red && problems.Count == 0)
+            {
+                problems.Add(verdict.O("next").S("text"));
+            }
+
             attention += problems.Count > 0 ? 1 : 0;
-            Button card = Card(snapshot, config, problems); // 卡片
+            Grid card = Card(snapshot, config, problems, verdict); // 卡片
             card.Margin = new Thickness(i % 2 == 0 ? 0 : 8, 0, i % 2 == 0 ? 8 : 0, 16);
             cards.Children.Add(card);
         }
@@ -162,7 +168,7 @@ internal sealed class AccountsPage : UserControl, IPage
         title.HorizontalAlignment = HorizontalAlignment.Center;
         title.Margin = new Thickness(0, 12, 0, 4);
         body.Children.Add(title);
-        TextBlock hint = Ui.Text("点右上角「添加账号」，或在「设置 → 常规」里从 AirLock 导入。", 13, Tone.Muted); // 说明
+        TextBlock hint = Ui.Text("点右上角「添加账号」，或在「设置 → 常规」里从旧版导入。", 13, Tone.Muted); // 说明
         hint.HorizontalAlignment = HorizontalAlignment.Center;
         body.Children.Add(hint);
         Border card = Blocks.Card(body, "cardNoAccount", "还没有账号"); // 卡片
@@ -174,8 +180,9 @@ internal sealed class AccountsPage : UserControl, IPage
     /// <param name="snapshot">快照。</param>
     /// <param name="config">账号配置。</param>
     /// <param name="problems">要处理的问题（空 = 没问题）。</param>
-    /// <returns>可点的卡片（真按钮：键盘 Enter/空格、读屏、UIA Invoke 都能进详情）。</returns>
-    private static Button Card(Snapshot snapshot, JsonObject config, List<string> problems)
+    /// <param name="verdict">Guard 对这个账号的裁决（灯和下一步）；还没算出来为 null。</param>
+    /// <returns>卡片（整卡是真按钮：键盘 Enter/空格、读屏、UIA Invoke 都能进详情；右下角的「下一步」按钮盖在卡上，和整卡按钮是兄弟，不嵌套）。</returns>
+    private static Grid Card(Snapshot snapshot, JsonObject config, List<string> problems, JsonObject? verdict)
     {
         string id = config.S("id"); // 账号 id
         StackPanel body = new(); // 内容
@@ -202,7 +209,7 @@ internal sealed class AccountsPage : UserControl, IPage
         List<JsonObject> bound = snapshot.Relay.Arr("accounts").Where(a => a.S("workspace") == id).ToList(); // 绑定的 Claude 账号
         if (bound.Count == 0)
         {
-            body.Children.Add(Ui.Text("还没登录 Claude，点卡片去登录", 13, Tone.Faint));
+            body.Children.Add(Ui.Text("还没登录 Claude", 13, Tone.Faint));
         }
 
         for (int i = 0; i < bound.Count; i++)
@@ -212,13 +219,61 @@ internal sealed class AccountsPage : UserControl, IPage
             body.Children.Add(block);
         }
 
+        string light = ReadyLogic.LightOf(verdict); // 灯
+        string nextText = verdict.O("next").S("text"); // 下一步说明
+        StackPanel foot = new() { Margin = new Thickness(0, 16, 0, 0) }; // 底部：灯 + 缺哪一步
+        Border pill = Kit.Pill(ReadyLogic.LightWord(light), light switch { ReadyLogic.Green => Tone.Ok, ReadyLogic.Red => Tone.Bad, _ => Tone.Warn }); // 灯胶囊
+        pill.HorizontalAlignment = HorizontalAlignment.Left;
+        Ui.Ids(pill, "pill_" + id, $"{config.S("name")}：{ReadyLogic.LightWord(light)}");
+        foot.Children.Add(pill);
+        if (light != ReadyLogic.Green && nextText.Length > 0)
+        {
+            TextBlock need = Ui.Text(nextText, 13, light == ReadyLogic.Red ? Tone.Bad : Tone.Muted); // 缺哪一步
+            need.TextWrapping = TextWrapping.Wrap;
+            need.Margin = new Thickness(0, 8, 0, 0);
+            Ui.Ids(need, "txtNext_" + id, nextText);
+            foot.Children.Add(need);
+        }
+
+        string buttonText = verdict is null ? "" : ReadyLogic.AccountButton(verdict); // 下一步按钮字
+        if (buttonText.Length > 0)
+        {
+            foot.Children.Add(new Border { Height = 32, Margin = new Thickness(0, 8, 0, 0) }); // 给下一步按钮留位置
+        }
+
+        body.Children.Add(foot);
         Border card = Blocks.Card(body, "cardBody_" + id); // 卡片外观
         card.Margin = new Thickness(0); // 间距放在外层按钮上，焦点环才贴着卡片
         Interact.Hover(card);
         Button open = new() { Content = card, Style = (Style)Application.Current.FindResource("CardButton") }; // 整卡是一个按钮
         Ui.Ids(open, "card_" + id, config.S("name"));
         open.Click += (_, _) => MainWindow.Current.OpenAccount(id);
-        return open;
+        Grid cell = new(); // 整卡按钮 + 锁死遮罩 + 盖在右下角的下一步按钮
+        cell.Children.Add(open);
+        bool fused = GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused; // 锁死（熔断待确认）
+        string why = snapshot.Status.O("lastStops").O(id).S("reason"); // 锁死原因
+        LockFx.Veil("list_" + id, fused, why.Length > 0 ? why : "出口变了，确认后才能重新打开", cell, 1, "veil_" + id); // 整卡锁定
+        if (buttonText.Length > 0)
+        {
+            ReadyLogic.Route route = ReadyLogic.AccountRoute(verdict!); // 下一步去向
+            Button next = Kit.Button("", buttonText, "btnNext_" + id, (_, _) =>
+            {
+                if (route.Kind == "env")
+                {
+                    MainWindow.Current.Navigate("env");
+                }
+                else
+                {
+                    MainWindow.Current.OpenAccount(id);
+                }
+            }, "GhostButton"); // 下一步
+            next.HorizontalAlignment = HorizontalAlignment.Right;
+            next.VerticalAlignment = VerticalAlignment.Bottom;
+            next.Margin = new Thickness(0, 0, 16, 16);
+            cell.Children.Add(next);
+        }
+
+        return cell;
     }
 
     /// <summary>红色「!」：悬停列出要处理的事。</summary>

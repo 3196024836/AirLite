@@ -1,5 +1,5 @@
-﻿// MigratePage.xaml.cs — 从 AirLock 迁移（05 §6）：向导（预览 → 确认写入 → 核对 → 清理）、浏览资料搬家、反代切换与回退。
-// AirLock 只读；机密（订阅、令牌、客户端 key、资料包密钥）只在内存里经管道交给 Guard，不显示、不落盘。
+﻿// MigratePage.xaml.cs — 从 旧版迁移（05 §6）：向导（预览 → 确认写入 → 核对 → 清理）、浏览资料搬家、反代切换与回退。
+// 旧版只读；机密（订阅、令牌、客户端 key、资料包密钥）只在内存里经管道交给 Guard，不显示、不落盘。
 
 using System.Diagnostics;
 using System.IO;
@@ -11,7 +11,7 @@ using System.Windows.Controls;
 
 namespace AirLite.Gui.Pages;
 
-/// <summary>AirLock 迁移页。</summary>
+/// <summary>旧版迁移页。</summary>
 public partial class MigratePage : UserControl, IPage
 {
     /// <summary>向导步骤名。</summary>
@@ -30,7 +30,7 @@ public partial class MigratePage : UserControl, IPage
     public MigratePage()
     {
         InitializeComponent();
-        TxtDir.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AirLock");
+        TxtDir.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AirLock"); // [内部名] 旧版数据文件夹的真实名字
         RenderStepper(0, false);
     }
 
@@ -228,7 +228,7 @@ public partial class MigratePage : UserControl, IPage
         return card;
     }
 
-    /// <summary>确认写入：只迁勾选的账号；写完读回核对，Guard 同时清掉票据并再核对 AirLock 文件哈希。</summary>
+    /// <summary>确认写入：只迁勾选的账号；写完读回核对，Guard 同时清掉票据并再核对 旧版文件哈希。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnApply(object sender, RoutedEventArgs e)
@@ -241,7 +241,7 @@ public partial class MigratePage : UserControl, IPage
 
         try
         {
-            string question = $"写入：订阅进保管库、节点进线路、{emails.Count} 个账号建账号。AirLock 不会被改动。继续？"; // 确认
+            string question = $"写入：订阅进保管库、节点进线路、{emails.Count} 个账号建账号。旧版不会被改动。继续？"; // 确认
             if (emails.Count == 0 || MessageBox.Show(question, "确认写入", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
             {
                 return;
@@ -262,7 +262,7 @@ public partial class MigratePage : UserControl, IPage
             RenderStepper(3, false);
             RenderApplied(applied);
             bool ok = applied.B("ok"); // 读回全部一致
-            bool unchanged = applied.B("sourceUnchanged"); // AirLock 没变
+            bool unchanged = applied.B("sourceUnchanged"); // 旧版没变
             RenderStepper(ok ? (unchanged ? StepNames.Length : 4) : 3, !ok || !unchanged);
             await LoadWorkspacesAsync();
         }
@@ -292,7 +292,7 @@ public partial class MigratePage : UserControl, IPage
             Add(ResultPanel, text, "migrateResultWorkspace_" + index, bad.Count == 0 && workspace.B("ok") ? Tone.Ok : Tone.Bad);
         }
 
-        Add(ResultPanel, applied.B("sourceUnchanged") ? "清理：票据和内存明文已清；AirLock 文件哈希没变" : "AirLock 文件在迁移期间变了，请检查",
+        Add(ResultPanel, applied.B("sourceUnchanged") ? "清理：票据和内存明文已清；旧版文件哈希没变" : "旧版文件在迁移期间变了，请检查",
             "migrateResultSource", applied.B("sourceUnchanged") ? Tone.Ok : Tone.Bad);
     }
 
@@ -373,10 +373,10 @@ public partial class MigratePage : UserControl, IPage
     {
         string userData = TxtProfileDir.Text.Trim(); // Edge 资料目录
         string workspace = (CmbWorkspace.SelectedItem as ComboBoxItem)?.Tag as string ?? ""; // 目标工作区
-        string? script = FindTool("airlock-export-profile.ps1"); // 导出脚本
+        string? script = FindTool("airlite-export-profile.ps1"); // 导出脚本
         if (!Directory.Exists(userData) || workspace.Length == 0 || script is null)
         {
-            MainWindow.Current.ReportError(script is null ? "找不到导出脚本 tools\\migrate\\airlock-export-profile.ps1" : "先填 Edge 资料目录并选目标账号");
+            MainWindow.Current.ReportError(script is null ? "找不到导出脚本 tools\\migrate\\airlite-export-profile.ps1" : "先填 Edge 资料目录并选目标账号");
             return;
         }
 
@@ -499,12 +499,12 @@ public partial class MigratePage : UserControl, IPage
         Add(ProfilePanel, imported.B("ok") ? "搬家完成，资料包已删。" : "有不一致，见上面红字。", "profileDone", imported.B("ok") ? Tone.Ok : Tone.Bad, true);
     }
 
-    /// <summary>反代切换：用"停掉 AirLock 反代以后"的新备份重新预览，再把授权导入 AirLite 反代。</summary>
+    /// <summary>反代切换：用"停掉 旧版反代以后"的新备份重新预览，再把授权导入 AirLite 反代。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnCutover(object sender, RoutedEventArgs e)
     {
-        string question = "切换前请确认：AirLock 的反代已经停掉，并且停掉后点过「立即备份」。\n切换后由 AirLite 使用这些令牌，AirLock 那边不能再开反代。继续？"; // 确认
+        string question = "切换前请确认：旧版的反代已经停掉，并且停掉后点过「立即备份」。\n切换后由 AirLite 使用这些令牌，旧版那边不能再开反代。继续？"; // 确认
         if (MessageBox.Show(question, "切换反代", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK || !Begin())
         {
             return;
@@ -575,7 +575,7 @@ public partial class MigratePage : UserControl, IPage
         }
     }
 
-    /// <summary>回退：把 AirLite 当前授权按 AirLock 格式导出成加密包，写到下载目录；K 放剪贴板（30 秒后清掉）。</summary>
+    /// <summary>回退：把 AirLite 当前授权按 旧版格式导出成加密包，写到下载目录；K 放剪贴板（30 秒后清掉）。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnRollback(object sender, RoutedEventArgs e)
@@ -600,8 +600,8 @@ public partial class MigratePage : UserControl, IPage
             bool copied = await SecretClipboard.CopyAsync(result.S("key")); // K 进剪贴板
             Add(RelayPanel, $"已导出 {result.I("count")} 份授权：{path}", "rollbackPath", Tone.Ok);
             Add(RelayPanel, copied ? "解包密钥 K 已复制到剪贴板（30 秒后自动清掉）。" : "密钥没能放进剪贴板，请重试。", "rollbackKey", copied ? null : Tone.Bad);
-            string restorer = FindTool("airlock-restore-auths.ps1") ?? "airlock-restore-auths.ps1"; // 恢复脚本
-            Add(RelayPanel, $"把包和 {restorer} 拷进来宾，在来宾里：<K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlock-restore-auths.ps1 "
+            string restorer = FindTool("airlite-restore-auths.ps1") ?? "airlite-restore-auths.ps1"; // 恢复脚本
+            Add(RelayPanel, $"把包和 {restorer} 拷进来宾，在来宾里：<K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlite-restore-auths.ps1 "
                 + "-Bundle <包> -OutDir C:\\CPA\\auths；用完删掉包。", "rollbackHow", Tone.Muted);
         }
         finally

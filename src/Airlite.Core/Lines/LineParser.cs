@@ -335,7 +335,7 @@ public static partial class LineParser
         }
 
         o["name"] = unique;
-        r.Nodes.Add(new NodeDef(unique, type, server, port, (byte)(type is "hysteria" or "hysteria2" or "tuic" or "wireguard" ? 17 : 6), o));
+        r.Nodes.Add(new NodeDef(unique, type, server, port, NodeDef.TransportOf(type), o));
     }
 
     /// <summary>检查 server、port 和类型必需的凭据字段。</summary>

@@ -68,7 +68,7 @@ internal static class AirLockSecrets
             DataBlob input = new() { Size = cipher.Length, Data = pin.AddrOfPinnedObject() }; // 输入块
             if (!CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out output))
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "解不开 AirLock 的 secrets.xml（要用 AirLock 所在的 Windows 用户运行）");
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "解不开旧版的 secrets.xml（要用旧版所在的 Windows 用户运行）");
             }
 
             byte[] result = new byte[output.Size]; // 结果

@@ -144,6 +144,8 @@ internal sealed class WorkspaceStore
             },
             ["billing"] = request["billing"]?.DeepClone() ?? new JsonObject { ["account"] = "", ["renewAt"] = "", ["resets"] = 0, ["resetsExpireAt"] = "", ["fableResetsExpireAt"] = "" },
             ["status"] = "active",
+            ["enabled"] = false, // 新账号先关着：登录、授权反代、检测通过后再开
+            ["enabledBy"] = "auto",
             ["discardedAt"] = null,
             ["createdAt"] = DateTime.Now.ToString("O"),
         }; // 工作区
@@ -196,8 +198,20 @@ internal sealed class WorkspaceStore
                         throw new InvalidOperationException("工作区打开时不能换节点或出口策略，先关闭");
                     }
 
+                    bool hadNode = workspace["nodeId"]?.GetValue<string>() is { Length: > 0 }; // 原来选过节点（第一次选不算换）
+                    if (field == "nodeId" && hadNode && changes["confirmNodeChange"]?.GetValue<bool>() != true)
+                    {
+                        throw new InvalidOperationException("换节点要二次确认：出口 IP 一变，Claude 可能触发风控甚至封号");
+                    }
+
                     workspace["expectedExit"] = null;
                     workspace.Remove("claudePassed"); // Claude 检测通过记录跟着出口绑定一起作废
+                    if (workspace["enabled"]?.GetValue<bool>() == true)
+                    {
+                        workspace["enabled"] = false; // 换了出口：账号先停用，重新确认出口、检测通过后再开
+                        workspace["enabledBy"] = "auto";
+                        workspace["disabledReason"] = "换了节点或出口策略，要重新确认出口并通过检测";
+                    }
                 }
 
                 workspace[field] = value;
@@ -281,7 +295,7 @@ internal sealed class WorkspaceStore
             workspace["discardedAt"] = discarded ? DateTime.Now.ToString("O") : null;
             workspace["migration"] = migration.DeepClone();
             Save(workspace);
-            AppendEvent(id, "info", "从 AirLock 迁入" + (expectedIp is { Length: > 0 } ? "，期望出口沿用 AirLock 记录" : ""));
+            AppendEvent(id, "info", "从旧版迁入" + (expectedIp is { Length: > 0 } ? "，期望出口沿用旧版记录" : ""));
             return workspace;
         }
     }
@@ -361,6 +375,56 @@ internal sealed class WorkspaceStore
             }
 
             Save(workspace);
+            return workspace;
+        }
+    }
+
+    /// <summary>测试用：把 Claude 检测通过记录的时间往前拨（验证有效期和定期重检）。</summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="minutes">往前拨多少分钟。</param>
+    /// <returns>修改后的工作区。</returns>
+    public JsonObject AgeClaudePass(string id, int minutes)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            if (workspace["claudePassed"] is JsonObject pass)
+            {
+                pass["at"] = DateTime.Now.AddMinutes(-minutes).ToString("O");
+                Save(workspace);
+            }
+
+            return workspace;
+        }
+    }
+
+    /// <summary>
+    /// 账号启用开关（v0.5）：开 = 专属线路可以开、反代可以用它；关 = 线路收掉，它的全部联网（含反代通道）停止。
+    /// by = user（手动）或 auto（自动检测）；手动关掉的不会被“自动开启”打开。
+    /// </summary>
+    /// <param name="id">工作区 id。</param>
+    /// <param name="enabled">开还是关。</param>
+    /// <param name="by">谁改的：user / auto。</param>
+    /// <param name="reason">原因（关时写在卡片上）。</param>
+    /// <returns>更新后的工作区；状态没变时原样返回。</returns>
+    public JsonObject SetEnabled(string id, bool enabled, string by, string? reason)
+    {
+        lock (sync)
+        {
+            JsonObject workspace = Get(id); // 工作区
+            bool same = workspace["enabled"]?.GetValue<bool>() == enabled && workspace["enabledBy"]?.GetValue<string>() == by; // 没变
+            if (same && (enabled || workspace["disabledReason"]?.GetValue<string>() == reason))
+            {
+                return workspace;
+            }
+
+            workspace["enabled"] = enabled;
+            workspace["enabledBy"] = by;
+            workspace["disabledReason"] = enabled ? null : reason;
+            workspace["enabledAt"] = DateTime.Now.ToString("O");
+            Save(workspace);
+            string who = by == "user" ? "手动" : "自动"; // 人话
+            AppendEvent(id, enabled ? "info" : "warn", enabled ? $"{who}启用账号" : $"{who}停用账号：{reason}");
             return workspace;
         }
     }
@@ -486,6 +550,14 @@ internal sealed class WorkspaceStore
         billing["resetsExpireAt"] ??= "";
         billing["fableResetsExpireAt"] ??= "";
         workspace["status"] ??= "active";
+        if (!workspace.ContainsKey("enabled"))
+        {
+            // 0.4 升级上来：原来开着反代且检测通过的账号保持在用，其余先关着（自动开启会接手）。
+            bool wasRunning = workspace["relay"]?["enabled"]?.GetValue<bool>() == true && workspace["claudePassed"] is JsonObject; // 原来在用
+            workspace["enabled"] = wasRunning;
+            workspace["enabledBy"] = "auto";
+        }
+
         if (!workspace.ContainsKey("discardedAt"))
         {
             workspace["discardedAt"] = null;

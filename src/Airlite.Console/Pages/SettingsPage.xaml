@@ -44,22 +44,8 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <!-- 左边分组（反代页和设置页各显示自己那几组） -->
+            <!-- 左边分组 -->
             <StackPanel Grid.Row="1">
-                <RadioButton x:Name="NavConnect" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
-                             AutomationProperties.AutomationId="setNavConnect" AutomationProperties.Name="连接">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE71B;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
-                        <TextBlock Text="连接" />
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton x:Name="NavQuota" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
-                             AutomationProperties.AutomationId="setNavQuota" AutomationProperties.Name="额度">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE9D2;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
-                        <TextBlock Text="额度" />
-                    </StackPanel>
-                </RadioButton>
                 <RadioButton x:Name="NavGeneral" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
                              AutomationProperties.AutomationId="setNavGeneral" AutomationProperties.Name="常规">
                     <StackPanel Orientation="Horizontal">
@@ -72,27 +58,6 @@
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xEA8F;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
                         <TextBlock Text="通知" />
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton x:Name="NavSchedule" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
-                             AutomationProperties.AutomationId="setNavSchedule" AutomationProperties.Name="定时刷新">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE823;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
-                        <TextBlock Text="定时刷新" />
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton x:Name="NavBackup" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
-                             AutomationProperties.AutomationId="setNavBackup" AutomationProperties.Name="备份">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE753;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
-                        <TextBlock Text="备份" />
-                    </StackPanel>
-                </RadioButton>
-                <RadioButton x:Name="NavVault" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
-                             AutomationProperties.AutomationId="setNavVault" AutomationProperties.Name="密钥">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE8D7;" Style="{StaticResource Icon}" FontSize="14" Margin="0,0,12,0" />
-                        <TextBlock Text="密钥" />
                     </StackPanel>
                 </RadioButton>
                 <RadioButton x:Name="NavLook" Style="{StaticResource SideNav}" GroupName="setNav" Checked="OnGroup"
@@ -138,17 +103,25 @@
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Style="{StaticResource SetTitle}" Text="开机自启" />
                                 <TextBlock x:Name="TxtAutostartHint" Style="{StaticResource SetHint}" TextWrapping="Wrap"
-                                           Text="开机后只进托盘、自动检测环境；检测通过后反代自动恢复，浏览器要你自己打开"
+                                           Text="开机后只进托盘、自动检测环境；浏览器要你自己打开"
                                            AutomationProperties.AutomationId="txtAutostartHint" AutomationProperties.Name="开机自启说明" />
                             </StackPanel>
                         </DockPanel>
                         <Border Style="{StaticResource SetLine}" />
                         <DockPanel Style="{StaticResource SetRow}">
-                            <Button DockPanel.Dock="Right" Style="{StaticResource PlainButton}" Margin="0" Click="OnMigrate" VerticalAlignment="Center"
-                                    Content="开始导入" AutomationProperties.AutomationId="btnMigrate" AutomationProperties.Name="从 AirLock 导入" />
+                            <CheckBox x:Name="ChkAutoEnable" DockPanel.Dock="Right" Style="{StaticResource SwitchCheck}" VerticalAlignment="Center"
+                                      Checked="OnAutoEnableChanged" Unchecked="OnAutoEnableChanged"
+                                      AutomationProperties.AutomationId="chkAutoEnable" AutomationProperties.Name="自动开启账号" />
                             <StackPanel Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource SetTitle}" Text="从 AirLock 导入" />
-                                <TextBlock Style="{StaticResource SetHint}" Text="把旧版 AirLock 的账号、节点和登录状态搬过来，逐项核对" />
+                                <TextBlock Style="{StaticResource SetTitle}" Text="自动开启账号" />
+                                <TextBlock Style="{StaticResource SetHint}" Text="环境符合要求时，没被你手动关掉的账号会自动重新检测并开启" />
+                            </StackPanel>
+                        </DockPanel>
+                        <Border Style="{StaticResource SetLine}" />
+                        <DockPanel x:Name="RowBackup" Style="{StaticResource SetRow}">
+                            <StackPanel Margin="0,0,16,0">
+                                <TextBlock Style="{StaticResource SetTitle}" Text="备份与导入" />
+                                <TextBlock Style="{StaticResource SetHint}" Text="做备份、从备份恢复，或导入旧版数据" />
                             </StackPanel>
                         </DockPanel>
                         <Border Style="{StaticResource SetLine}" />
@@ -177,47 +150,6 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 反代 · 连接：代码里画（地址、key、复制、测一下、SDK 接法；没 key 时空状态） -->
-                <StackPanel x:Name="GroupConnect" Visibility="Collapsed" />
-
-                <!-- 反代 · 额度：所有 Claude 账号的用量 + 新账号默认停用线 -->
-                <StackPanel x:Name="GroupQuota" Visibility="Collapsed">
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,16">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource GroupTitle}" Text="全部额度" />
-                            <StackPanel x:Name="QuotaList" />
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource Card}" Margin="0">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource GroupTitle}" Text="新账号默认停用线" Margin="0,0,0,4" />
-                            <TextBlock Style="{StaticResource Hint}" Text="用到这条线，账号自动停止供额度，重置后自动恢复；每个账号可在详情页单独改" Margin="0,0,0,16" TextWrapping="Wrap" />
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="16" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="5 小时用到（%）" Margin="0,0,0,8" />
-                                    <TextBox x:Name="TxtStop5h" AutomationProperties.AutomationId="txtDefaultStop5h" AutomationProperties.Name="默认5小时阈值" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="7 天用到（%）" Margin="0,0,0,8" />
-                                    <TextBox x:Name="TxtStop7d" AutomationProperties.AutomationId="txtDefaultStop7d" AutomationProperties.Name="默认7天阈值" />
-                                </StackPanel>
-                            </Grid>
-                            <Button Style="{StaticResource PrimaryButton}" Margin="0,24,0,0" HorizontalAlignment="Left" Click="OnSaveQuota"
-                                    AutomationProperties.AutomationId="btnSaveQuota" AutomationProperties.Name="保存停用线">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE74E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                    <TextBlock Text="保存" />
-                                </StackPanel>
-                            </Button>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
                 <!-- 通知 -->
                 <Border x:Name="GroupNotify" Style="{StaticResource Card}" Margin="0" Visibility="Collapsed">
                     <StackPanel>
@@ -227,7 +159,7 @@
                                       AutomationProperties.AutomationId="chkNotify" AutomationProperties.Name="系统通知" />
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Style="{StaticResource SetTitle}" Text="系统通知" />
-                                <TextBlock Style="{StaticResource SetHint}" Text="熔断、断网、反代停止、到期、备份失败时弹托盘通知；关掉只写日志" />
+                                <TextBlock Style="{StaticResource SetHint}" Text="熔断、断网、到期、备份失败时弹托盘通知；关掉只写日志" />
                             </StackPanel>
                         </DockPanel>
                         <Border Style="{StaticResource SetLine}" />
@@ -248,172 +180,6 @@
                         </Button>
                     </StackPanel>
                 </Border>
-
-                <!-- 定时刷新额度 -->
-                <Border x:Name="GroupSchedule" Style="{StaticResource Card}" Margin="0" Visibility="Collapsed">
-                    <StackPanel>
-                        <TextBlock Style="{StaticResource GroupTitle}" Text="定时刷新额度" />
-                        <DockPanel Style="{StaticResource SetRow}">
-                            <CheckBox x:Name="ChkSchedule" DockPanel.Dock="Right" Style="{StaticResource SwitchCheck}" VerticalAlignment="Center"
-                                      AutomationProperties.AutomationId="chkSchedule" AutomationProperties.Name="定时刷新开关" />
-                            <StackPanel Margin="0,0,16,0">
-                                <TextBlock Style="{StaticResource SetTitle}" Text="开启定时刷新" />
-                                <TextBlock x:Name="TxtScheduleState" Style="{StaticResource SetHint}"
-                                           AutomationProperties.AutomationId="txtScheduleState" AutomationProperties.Name="刷新状态" />
-                            </StackPanel>
-                        </DockPanel>
-                        <Border Style="{StaticResource SetLine}" />
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="16" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <TextBlock Style="{StaticResource FieldLabel}" Text="起点时刻（HH:mm）" Margin="0,0,0,8" />
-                                <TextBox x:Name="TxtAnchor" AutomationProperties.AutomationId="txtScheduleAnchor" AutomationProperties.Name="起点时刻" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="2">
-                                <TextBlock Style="{StaticResource FieldLabel}" Text="间隔（小时，1–24）" Margin="0,0,0,8" />
-                                <TextBox x:Name="TxtHours" AutomationProperties.AutomationId="txtScheduleHours" AutomationProperties.Name="间隔小时" />
-                            </StackPanel>
-                        </Grid>
-                        <Button Style="{StaticResource PrimaryButton}" Margin="0,24,0,0" HorizontalAlignment="Left" Click="OnSaveSchedule"
-                                AutomationProperties.AutomationId="btnSaveSchedule" AutomationProperties.Name="保存定时刷新">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="&#xE74E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                <TextBlock Text="保存" />
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                </Border>
-
-                <!-- 备份 -->
-                <StackPanel x:Name="GroupBackup" Visibility="Collapsed">
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,16">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource GroupTitle}" Text="备份" />
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="口令（至少 10 位，恢复时也要它）" Margin="0,0,0,8" />
-                            <PasswordBox x:Name="PwdBackup" Margin="0,0,0,16" AutomationProperties.AutomationId="pwdBackup" AutomationProperties.Name="备份口令" />
-                            <DockPanel Style="{StaticResource SetRow}">
-                                <CheckBox x:Name="ChkAutoBackup" DockPanel.Dock="Right" Style="{StaticResource SwitchCheck}" VerticalAlignment="Center"
-                                          AutomationProperties.AutomationId="chkAutoBackup" AutomationProperties.Name="自动备份开关" />
-                                <StackPanel Margin="0,0,16,0">
-                                    <TextBlock Style="{StaticResource SetTitle}" Text="每天自动备份" />
-                                    <TextBlock Style="{StaticResource SetHint}" Text="打开时口令加密存进保管库，关掉就删掉" />
-                                </StackPanel>
-                            </DockPanel>
-                            <Border Style="{StaticResource SetLine}" />
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="140" />
-                                    <ColumnDefinition Width="16" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="保留份数（1–100）" Margin="0,0,0,8" />
-                                    <TextBox x:Name="TxtKeep" AutomationProperties.AutomationId="txtBackupKeep" AutomationProperties.Name="保留份数" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="镜像目录（再复制一份，可空）" Margin="0,0,0,8" />
-                                    <TextBox x:Name="TxtMirror" AutomationProperties.AutomationId="txtBackupMirror" AutomationProperties.Name="镜像目录" />
-                                </StackPanel>
-                            </Grid>
-                            <StackPanel Orientation="Horizontal" Margin="0,24,0,0">
-                                <Button Style="{StaticResource PrimaryButton}" Margin="0,0,12,0" Click="OnSaveBackup"
-                                        AutomationProperties.AutomationId="btnSaveBackup" AutomationProperties.Name="保存备份设置">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE74E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                        <TextBlock Text="保存" />
-                                    </StackPanel>
-                                </Button>
-                                <Button Style="{StaticResource PlainButton}" Margin="0" Click="OnBackupNow"
-                                        AutomationProperties.AutomationId="btnBackupNow" AutomationProperties.Name="立即备份">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE753;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                        <TextBlock Text="立即备份" />
-                                    </StackPanel>
-                                </Button>
-                            </StackPanel>
-                            <TextBlock x:Name="TxtBackupState" Style="{StaticResource Hint}" Margin="0,12,0,0" TextWrapping="Wrap"
-                                       AutomationProperties.AutomationId="txtBackupState" AutomationProperties.Name="备份状态" />
-                            <StackPanel x:Name="BackupList" Margin="0,8,0,0" />
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource Card}" Margin="0">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource GroupTitle}" Text="从备份恢复" Margin="0,0,0,8" />
-                            <TextBlock Style="{StaticResource Hint}" Text="用上面的口令解开并覆盖同名数据；先关掉全部浏览器和反代" Margin="0,0,0,16" TextWrapping="Wrap" />
-                            <DockPanel>
-                                <Button DockPanel.Dock="Right" Style="{StaticResource PlainButton}" Margin="8,0,0,0" Click="OnBrowseRestore"
-                                        AutomationProperties.AutomationId="btnBrowseRestore" AutomationProperties.Name="浏览备份文件">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE838;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                        <TextBlock Text="浏览" />
-                                    </StackPanel>
-                                </Button>
-                                <TextBox x:Name="TxtRestorePath" AutomationProperties.AutomationId="txtRestorePath" AutomationProperties.Name="恢复文件路径" />
-                            </DockPanel>
-                            <Button Style="{StaticResource DangerButton}" Margin="0,16,0,0" HorizontalAlignment="Left" Click="OnRestore"
-                                    ToolTip="用上面的口令解开并覆盖同名数据；需要先关掉全部浏览器和反代"
-                                    AutomationProperties.AutomationId="btnRestore" AutomationProperties.Name="恢复">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE777;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                    <TextBlock Text="恢复" />
-                                </StackPanel>
-                            </Button>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
-                <!-- 密钥（保管库） -->
-                <StackPanel x:Name="GroupVault" Visibility="Collapsed">
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource GroupTitle}" Text="已保存的密钥" />
-                            <StackPanel x:Name="VaultList" />
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource Card}" Margin="0">
-                        <StackPanel>
-                            <TextBlock x:Name="TxtFormTitle" Style="{StaticResource GroupTitle}" Text="添加密钥" />
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="16" />
-                                    <ColumnDefinition Width="180" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel>
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="名称" Margin="0,0,0,8" />
-                                    <TextBox x:Name="TxtVaultName" AutomationProperties.AutomationId="txtVaultName" AutomationProperties.Name="密钥名称" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="2">
-                                    <TextBlock Style="{StaticResource FieldLabel}" Text="类型" Margin="0,0,0,8" />
-                                    <ComboBox x:Name="CmbKind" SelectedIndex="0" AutomationProperties.AutomationId="cmbVaultKind" AutomationProperties.Name="密钥类型">
-                                        <ComboBoxItem Content="apikey" />
-                                        <ComboBoxItem Content="subscription" />
-                                        <ComboBoxItem Content="other" />
-                                    </ComboBox>
-                                </StackPanel>
-                            </Grid>
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="值（粘贴后不明文显示）" Margin="0,12,0,8" />
-                            <PasswordBox x:Name="PwdValue" AutomationProperties.AutomationId="pwdVaultValue" AutomationProperties.Name="密钥值" />
-                            <TextBlock Style="{StaticResource FieldLabel}" Text="备注" Margin="0,12,0,8" />
-                            <TextBox x:Name="TxtVaultNote" AutomationProperties.AutomationId="txtVaultNote" AutomationProperties.Name="密钥备注" />
-                            <StackPanel Orientation="Horizontal" Margin="0,24,0,0">
-                                <Button Style="{StaticResource PrimaryButton}" Margin="0,0,12,0" Click="OnPut"
-                                        AutomationProperties.AutomationId="btnVaultPut" AutomationProperties.Name="保存密钥">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="&#xE74E;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                        <TextBlock x:Name="TxtVaultPut" Text="保存密钥" />
-                                    </StackPanel>
-                                </Button>
-                                <Button Content="清空" Style="{StaticResource GhostButton}" Margin="0" Click="OnClearForm"
-                                        AutomationProperties.AutomationId="btnVaultClear" AutomationProperties.Name="清空表单" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
 
                 <!-- 外观：立即生效，只记在本机 -->
                 <Border x:Name="GroupLook" Style="{StaticResource Card}" Margin="0" Visibility="Collapsed">
@@ -467,14 +233,16 @@
                     </StackPanel>
                 </Border>
 
-                <!-- 关于与更新：版本、检查更新、从 AirLock 导入、云备份（要先注册 GitHub App） -->
+                <!-- 关于与更新：版本、检查更新、云备份（要先注册 GitHub App） -->
                 <Border x:Name="GroupAbout" Style="{StaticResource Card}" Margin="0" Visibility="Collapsed">
                     <StackPanel>
                         <TextBlock Style="{StaticResource GroupTitle}" Text="关于与更新" />
                         <DockPanel Style="{StaticResource SetRow}">
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                                 <Button x:Name="BtnInstallUpdate" Style="{StaticResource PrimaryButton}" Visibility="Collapsed" Margin="0,0,8,0" Click="OnInstallUpdate"
-                                        Content="下载并安装" AutomationProperties.AutomationId="btnInstallUpdate" AutomationProperties.Name="下载并安装" />
+                                        Content="更新" AutomationProperties.AutomationId="btnInstallUpdate" AutomationProperties.Name="更新" />
+                                <Button x:Name="BtnCancelUpdate" Style="{StaticResource PlainButton}" Visibility="Collapsed" Margin="0" Click="OnCancelUpdate"
+                                        Content="取消" AutomationProperties.AutomationId="btnCancelUpdate" AutomationProperties.Name="取消更新" />
                                 <Button x:Name="BtnCheckUpdate" Style="{StaticResource PlainButton}" Margin="0" Click="OnCheckUpdate"
                                         Content="检查更新" AutomationProperties.AutomationId="btnCheckUpdate" AutomationProperties.Name="检查更新" />
                             </StackPanel>
@@ -484,6 +252,18 @@
                                 <TextBlock x:Name="TxtUpdateState" Style="{StaticResource SetHint}" TextWrapping="Wrap"
                                            Text="从 GitHub 发布页检查新版本；安装包下载后先核对 SHA-256 再安装"
                                            AutomationProperties.AutomationId="txtUpdateState" AutomationProperties.Name="更新状态" />
+                                <!-- 有新版本时才出现：发布说明、进度条、速度和剩余时间 -->
+                                <StackPanel x:Name="PanUpdate" Visibility="Collapsed">
+                                    <ScrollViewer MaxHeight="96" VerticalScrollBarVisibility="Auto" Margin="0,8,0,0">
+                                        <TextBlock x:Name="TxtReleaseNotes" Style="{StaticResource SetHint}" Margin="0" TextWrapping="Wrap"
+                                                   AutomationProperties.AutomationId="txtReleaseNotes" AutomationProperties.Name="发布说明" />
+                                    </ScrollViewer>
+                                    <ProgressBar x:Name="BarUpdate" Minimum="0" Maximum="1" Margin="0,12,0,0" Visibility="Collapsed"
+                                                 AutomationProperties.AutomationId="barUpdate" AutomationProperties.Name="下载进度" />
+                                    <TextBlock x:Name="TxtUpdateProgress" Style="{StaticResource SetHint}" FontFamily="{DynamicResource FontMono}"
+                                               FontSize="{DynamicResource FsCap}" Visibility="Collapsed"
+                                               AutomationProperties.AutomationId="txtUpdateProgress" AutomationProperties.Name="下载速度和剩余时间" />
+                                </StackPanel>
                             </StackPanel>
                         </DockPanel>
                         <Border Style="{StaticResource SetLine}" />
@@ -493,7 +273,7 @@
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Style="{StaticResource SetTitle}" Text="GitHub 云备份" />
                                 <TextBlock Style="{StaticResource SetHint}" TextWrapping="Wrap"
-                                           Text="需要配置：还没注册 GitHub App（Client ID 为空）。本地备份在「备份」里照常可用"
+                                           Text="需要先配置：还没注册 GitHub App（Client ID 为空），现在不能用。本地备份在「备份与导入」里照常可用"
                                            AutomationProperties.AutomationId="txtGitHubState" AutomationProperties.Name="GitHub 云备份状态" />
                             </StackPanel>
                         </DockPanel>

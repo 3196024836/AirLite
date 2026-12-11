@@ -20,15 +20,15 @@
         <Grid MaxWidth="{StaticResource PageWidth}">
         <StackPanel MaxWidth="760" HorizontalAlignment="Left">
             <!-- 标题 + 右上角迁移入口 -->
-            <DockPanel Margin="0,0,0,24">
+            <DockPanel Margin="0,0,0,24" LastChildFill="False">
                 <Border DockPanel.Dock="Right" VerticalAlignment="Center"
-                        AutomationProperties.AutomationId="cardAirLock" AutomationProperties.Name="AirLock 迁移">
+                        AutomationProperties.AutomationId="cardAirLock" AutomationProperties.Name="旧版迁移">
                     <Button Style="{StaticResource GhostButton}" Margin="0" Click="OnOpenMigrate"
-                            ToolTip="已有 AirLock：预览后把订阅、节点、账号搬过来，AirLock 本身不动"
+                            ToolTip="已有旧版：预览后把订阅、节点、账号搬过来，旧版本身不动"
                             AutomationProperties.AutomationId="btnOpenMigrate" AutomationProperties.Name="打开迁移向导">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                            <TextBlock Text="从 AirLock 迁移" />
+                            <TextBlock Text="从旧版迁移" />
                         </StackPanel>
                     </Button>
                 </Border>
@@ -69,7 +69,7 @@
                         <ListBox x:Name="CmbNode" Style="{StaticResource ChoiceList}" Margin="0,0,-8,8"
                                  AutomationProperties.AutomationId="cmbNewNode" AutomationProperties.Name="节点" />
                         <TextBlock x:Name="TxtNoNode" Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,0,0,16"
-                                   Text="还没有节点，先到“线路”页导入订阅" />
+                                   Text="还没有合格的节点。先到“线路”页导入订阅，再点“完整检测”；只有检测通过的固定节点才能给账号用" />
                         <TextBlock Style="{StaticResource FieldLabel}" Text="出口策略" Margin="0,4,0,8" />
                         <ListBox x:Name="CmbPolicy" Style="{StaticResource ChoiceList}" Margin="0,0,-8,-8"
                                  AutomationProperties.AutomationId="cmbNewPolicy" AutomationProperties.Name="出口策略" />

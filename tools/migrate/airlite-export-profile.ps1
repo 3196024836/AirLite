@@ -1,6 +1,6 @@
-﻿# airlock-export-profile.ps1 — 把一个 Edge 资料导出成 ALP1 加密包（05 §6.2）。PowerShell 5.1 可用。
+﻿# airlite-export-profile.ps1 — 把一个 Edge 资料导出成 ALP1 加密包（05 §6.2）。PowerShell 5.1 可用。
 # 用法：K（32 字节 base64）从标准输入给：
-#   <K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlock-export-profile.ps1 -UserDataDir <Edge User Data> -Out <包路径> [-Origins https://claude.ai]
+#   <K> | powershell -NoProfile -ExecutionPolicy Bypass -File airlite-export-profile.ps1 -UserDataDir <Edge User Data> -Out <包路径> [-Origins https://claude.ai]
 # 过程：复制资料（Edge 必须先关）→ 先把要搬的文件读进内存 → 用复制件离线开无头 Edge 取 Cookie、跑站点探测 → 关 Edge、删复制件 → 加密写包。
 # 明文只在内存里；复制件放在 -WorkDir 下，结束时删掉。
 

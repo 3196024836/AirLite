@@ -78,17 +78,10 @@ public partial class StartPage : UserControl, IPage
         string keepPolicy = Selected(CmbPolicy); // 保留已选策略
         List<JsonObject>? nodes = await NodeChoices.LoadAsync(); // 节点
         JsonNode? settings = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "settings.get" }); // 设置
+        bool measure = false; // 有可选节点，要测延迟
         if (nodes is not null)
         {
-            CmbNode.Items.Clear();
-            foreach (JsonObject node in nodes)
-            {
-                string detail = node.S("type") + (node.B("udp") ? " · UDP" : ""); // 第二行
-                CmbNode.Items.Add(Choice(node.S("id"), node.S("name"), detail, true));
-            }
-
-            Pick(CmbNode, keepNode);
-            TxtNoNode.Visibility = nodes.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            measure = FillNodes(nodes, keepNode, new Dictionary<string, string>()) > 0;
         }
 
         if (settings is not null)
@@ -101,6 +94,31 @@ public partial class StartPage : UserControl, IPage
 
             Pick(CmbPolicy, keepPolicy.Length > 0 ? keepPolicy : settings.S("defaultExitPolicy"));
         }
+
+        if (measure)
+        {
+            Dictionary<string, string> latency = await NodeChoices.LatencyAsync(nodes!); // 测到的延迟
+            FillNodes(nodes!, Selected(CmbNode), latency);
+        }
+    }
+
+    /// <summary>填节点卡片：只列合格的固定节点，第二行是类型、分数和延迟；已选的保留。</summary>
+    /// <param name="nodes">全部节点。</param>
+    /// <param name="keepNode">要保留选中的节点 id。</param>
+    /// <param name="latency">节点 id → 延迟文字；还没测的显示“测延迟…”。</param>
+    /// <returns>列出的节点数。</returns>
+    private int FillNodes(List<JsonObject> nodes, string keepNode, IReadOnlyDictionary<string, string> latency)
+    {
+        List<(string Id, string Name, string Detail)> choices = NodeFilter.Choices(nodes, latency); // 候选
+        CmbNode.Items.Clear();
+        foreach ((string id, string name, string detail) in choices)
+        {
+            CmbNode.Items.Add(Choice(id, name, detail, true));
+        }
+
+        Pick(CmbNode, keepNode);
+        TxtNoNode.Visibility = choices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        return choices.Count;
     }
 
     /// <summary>一张选择卡片：粗体标题 + 灰色第二行；Tag 存值，ToolTip 存标题（摘要里用）。</summary>

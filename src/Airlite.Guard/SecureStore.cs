@@ -81,20 +81,38 @@ internal static class SecureStore
         owner is not null && (owner.IsWellKnown(WellKnownSidType.LocalSystemSid)
             || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) || owner == self);
 
-    /// <summary>原子写：先写同目录临时文件再替换，断电不会留下半个文件。</summary>
+    /// <summary>
+    /// 原子写：先写同目录临时文件再替换，断电不会留下半个文件。
+    /// 杀毒、索引这类程序会在文件刚写完时短暂只读打开它（不给删除共享），这时替换会报"被占用"或 Access denied；
+    /// 这是别的进程造成的短暂冲突，按递增间隔重试，约 3 秒内仍不放手才把原错误抛出去。
+    /// </summary>
     /// <param name="path">目标文件。</param>
     /// <param name="bytes">内容。</param>
     public static void WriteAtomic(string path, byte[] bytes)
     {
         string temp = path + ".tmp"; // 临时文件
-        using (FileStream stream = new(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        for (int attempt = 1; ; attempt++)
         {
-            stream.Write(bytes);
-            stream.Flush(flushToDisk: true);
-        }
+            try
+            {
+                using (FileStream stream = new(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes);
+                    stream.Flush(flushToDisk: true);
+                }
 
-        File.Move(temp, path, overwrite: true);
+                File.Move(temp, path, overwrite: true);
+                return;
+            }
+            catch (Exception e) when (attempt < AtomicAttempts && e is UnauthorizedAccessException or IOException and not FileNotFoundException and not DirectoryNotFoundException)
+            {
+                Thread.Sleep(attempt * 25);
+            }
+        }
     }
+
+    /// <summary>原子写最多试几次（间隔 25、50、75…ms，合计约 3 秒）。</summary>
+    private const int AtomicAttempts = 16;
 
     /// <summary>DPAPI 本机范围加密（附加熵）。</summary>
     /// <param name="plain">明文。</param>

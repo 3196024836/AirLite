@@ -1,0 +1,474 @@
+// GuardCore.NodeCheck.cs — 节点完整检测（v0.5）：每个节点临时开一个隔离环境（自己的 Mihomo + 后台无窗口浏览器、全新资料目录），
+// 走完和进账号一样的检测流水线（规则 → 网卡 → 线路 → 出口 → Claude 检测页全部项目），测完整个目录删掉。
+using System.Text.Json.Nodes;
+using Airlite.Core.Lines;
+
+namespace Airlite.Guard;
+
+/// <summary>
+/// 节点完整检测。合格 = 基础检测（线路通、出口查得到、连接路径正常、运行中出口不变）全过，并且 Claude 检测页每一项都是“通过”。
+/// 只有合格的节点能被账号选用（界面只列合格节点；Guard 在建账号、换节点时也复核）。
+/// 检测会话不属于任何账号：不写账号事件和出口历史、不自动停用账号、不进反代线路，判完就关。
+/// </summary>
+internal sealed partial class GuardCore
+{
+    /// <summary>同时检测的节点数（每个要占一个视图槽位、一个 Mihomo 和一个浏览器内核）。</summary>
+    internal const int NodeCheckParallel = 2;
+
+    /// <summary>槽位被占满时多久再试（毫秒）。</summary>
+    private const int NodeCheckRetryMs = 10_000;
+
+    /// <summary>算节点自己问题的原因代号：这些出事判节点不合格；其余（本机环境、规则、关闭）只算“没测完”。</summary>
+    private static readonly HashSet<string> NodeFaultKinds = ["claude-check", "verify", "path", "exit-ip", "exit-changed", "node-down", "process"];
+
+    /// <summary>排队等测的节点（id、名字），受 sync 保护。</summary>
+    private readonly List<(string NodeId, string Name, string Version)> nodeQueue = [];
+
+    /// <summary>正在测的检测会话 id → 节点名字，受 sync 保护。</summary>
+    private readonly Dictionary<string, string> nodeActive = [];
+
+    /// <summary>正在测的检测会话 id → 节点 id，受 sync 保护（链式住宅要等前置节点测完才开始）。</summary>
+    private readonly Dictionary<string, string> nodeActiveNodes = [];
+
+    /// <summary>本轮节点总数、已测完数、合格数，受 sync 保护。</summary>
+    private int nodeTotal, nodeDone, nodePassed;
+
+    /// <summary>本轮被本机环境打断的原因（null = 没打断），受 sync 保护。</summary>
+    private string? nodeAborted;
+
+    /// <summary>槽位满时的重试定时器。</summary>
+    private Timer? nodeRetry;
+
+    /// <summary>检测会话的临时目录根。</summary>
+    private string NodeCheckRoot => Path.Combine(policy.DataDir, "nodecheck");
+
+    /// <summary>开始一轮节点完整检测（lines.check）。</summary>
+    /// <param name="source">只测这个订阅来源的节点；null 测全部。</param>
+    /// <returns>{ total }。</returns>
+    public JsonObject StartNodeCheck(string? source)
+    {
+        lock (sync)
+        {
+            RequireOpenable();
+            if (nodeQueue.Count > 0 || nodeActive.Count > 0)
+            {
+                throw new InvalidOperationException("正在检测节点，等这一轮测完再点");
+            }
+
+            IReadOnlyList<(string Id, string Name, string Source, string Version)> targets = Lines.CheckTargets(source); // 要测的节点
+            if (targets.Count == 0)
+            {
+                throw new InvalidOperationException("没有可检测的节点（自动选择、负载均衡这类策略组不算）：先导入订阅");
+            }
+
+            DeleteStaleNodeDirs();
+            nodeDone = 0;
+            nodePassed = 0;
+            nodeAborted = null;
+            foreach ((string id, string name, string _, string version) in WithChainFronts(targets))
+            {
+                nodeQueue.Add((id, name, version));
+            }
+
+            Log.Write($"节点完整检测开始：{nodeQueue.Count} 个节点，同时测 {NodeCheckParallel} 个");
+            PumpNodeChecksLocked();
+            return new JsonObject { ["total"] = nodeTotal };
+        }
+    }
+
+    /// <summary>
+    /// 要测的节点里有链式住宅，就把它的前置节点（机场节点）也排进来并排在前面：前置链路要先测，住宅的结论要用到它的出口。
+    /// 同时把本轮总数更新成含前置节点的数。
+    /// </summary>
+    /// <param name="targets">要测的节点。</param>
+    /// <returns>前置节点在前、去重后的节点。</returns>
+    private IReadOnlyList<(string Id, string Name, string Source, string Version)> WithChainFronts(IReadOnlyList<(string Id, string Name, string Source, string Version)> targets)
+    {
+        List<(string Id, string Name, string Source, string Version)> all = []; // 含前置的清单
+        foreach ((string Id, string Name, string Source, string Version) target in targets)
+        {
+            if (Lines.ChainFront(target.Id) is { } front && all.All(t => t.Id != front.Id) && targets.All(t => t.Id != front.Id))
+            {
+                all.Add((front.Id, front.Name, "", front.Version)); // 前置节点
+            }
+        }
+
+        all.AddRange(targets);
+        nodeTotal = all.Count;
+        return all;
+    }
+
+    /// <summary>用着这个节点的账号名（删住宅 IP 前的核对；已丢弃的账号不算）。</summary>
+    /// <param name="nodeId">节点 id。</param>
+    /// <returns>账号名。</returns>
+    private IReadOnlyList<string> AccountsUsingNode(string nodeId) =>
+        Workspaces.List().OfType<JsonObject>()
+            .Where(w => w["nodeId"]?.GetValue<string>() == nodeId && w["status"]?.GetValue<string>() != "discarded")
+            .Select(w => w["name"]?.GetValue<string>() ?? w["id"]?.GetValue<string>() ?? "?").ToList();
+
+    /// <summary>节点检测进度（lines.checkStatus）。</summary>
+    /// <returns>{ running, done, total, passed, current[], aborted }。</returns>
+    public JsonObject NodeCheckStatus()
+    {
+        lock (sync)
+        {
+            return new JsonObject
+            {
+                ["running"] = nodeQueue.Count > 0 || nodeActive.Count > 0,
+                ["done"] = nodeDone,
+                ["total"] = nodeTotal,
+                ["passed"] = nodePassed,
+                ["current"] = new JsonArray(nodeActive.Values.Select(n => (JsonNode)n).ToArray()),
+                ["aborted"] = nodeAborted,
+            };
+        }
+    }
+
+    /// <summary>
+    /// 一次检测的结论（纯函数，单元测试直接测）：Claude 检测页给了“全部通过”并且每一项都是 ok 才算合格；
+    /// 任何一项不是 ok、或线路/出口/路径这类节点自己的问题 = 不合格；本机环境打断 = 没测完（pending，下次再测）。
+    /// </summary>
+    /// <param name="claudePassed">Claude 检测页结论（null = 无法判定或没读到）。</param>
+    /// <param name="items">检测页各项（可空）。</param>
+    /// <param name="kind">停下的原因代号（通过时为 null 或 checking）。</param>
+    /// <param name="why">结论说明。</param>
+    /// <param name="exit">出口（可空）。</param>
+    /// <param name="score">纯净度分数（可空）。</param>
+    /// <returns>check 记录：state、at、score、reason、items、exit。</returns>
+    internal static JsonObject NodeCheckRecord(bool? claudePassed, JsonArray? items, string? kind, string why, ExitInfo? exit, int? score)
+    {
+        bool allOk = items is { Count: > 0 } && items.All(i => i?["state"]?.GetValue<string>() == "ok"); // 每一项都通过
+        bool nodeFault = claudePassed is not null || items is { Count: > 0 } || kind is not null && NodeFaultKinds.Contains(kind); // 读到了检测页或是节点自己的问题
+        string state = claudePassed == true && allOk ? "passed" : nodeFault ? "failed" : "pending"; // 结论
+        JsonObject record = new()
+        {
+            ["state"] = state,
+            ["at"] = DateTime.Now.ToString("O"),
+            ["score"] = score,
+            ["reason"] = state == "passed" ? "基础检测和 Claude 检测页全部项目通过" : state == "pending" ? $"没测完：{why}" : why,
+            ["items"] = items?.DeepClone() ?? new JsonArray(),
+        }; // 记录
+        if (exit is not null)
+        {
+            record["exit"] = new JsonObject { ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn };
+        }
+
+        return record;
+    }
+
+    /// <summary>
+    /// 链式住宅的前置链路检测（纯函数，单元测试直接测）。两项并进检测项：前置节点本身通过完整检测；链式后的出口不是前置节点的 IP（也不和它同一 ASN），
+    /// 否则说明链没生效、出去的还是机场的 IP，不是住宅。前置节点没通过就整条不合格。本机环境打断而没测完的（没读到任何项）保持没测完。
+    /// </summary>
+    /// <param name="items">Claude 检测页各项（可空）。</param>
+    /// <param name="claudePassed">Claude 检测页结论。</param>
+    /// <param name="kind">停下的原因代号。</param>
+    /// <param name="why">结论说明。</param>
+    /// <param name="frontName">前置节点名字。</param>
+    /// <param name="frontCheck">前置节点最近一次检测记录（null = 没测过）。</param>
+    /// <param name="exit">住宅链式后的出口（可空）。</param>
+    /// <returns>并入前置项之后的检测项、结论、原因代号、说明。</returns>
+    internal static (JsonArray? Items, bool? ClaudePassed, string? Kind, string Why) ApplyChain(
+        JsonArray? items, bool? claudePassed, string? kind, string why, string frontName, JsonObject? frontCheck, ExitInfo? exit)
+    {
+        string frontState = frontCheck?["state"]?.GetValue<string>() ?? "pending"; // 前置节点状态
+        string? frontIp = frontCheck?["exit"]?["ip"]?.GetValue<string>(); // 前置节点自己的出口 IP
+        string? frontAsn = frontCheck?["exit"]?["asn"]?.GetValue<string>(); // 前置节点自己的出口 ASN
+        bool frontOk = frontState == "passed"; // 前置节点合格
+        JsonArray merged = items is null ? [] : (JsonArray)items.DeepClone(); // 合并后的检测项
+        merged.Add(PlanItem(NodeCheckPlan.ChainFrontId, "前置节点可用", frontOk ? "ok" : "fail",
+            frontOk ? $"前置节点「{frontName}」已通过完整检测" : $"前置节点「{frontName}」{(frontState == "failed" ? "没通过完整检测：" + frontCheck?["reason"]?.GetValue<string>() : "还没通过检测")}"));
+        string? exitProblem = null; // 出口问题
+        if (exit is not null && frontOk && frontIp is not null)
+        {
+            exitProblem = exit.Ip == frontIp ? $"出口 {exit.Ip} 就是前置节点的 IP，链式没生效，出去的不是住宅"
+                : exit.Asn is not null && exit.Asn == frontAsn ? $"出口 {exit.Ip} 和前置节点同一 ASN（{exit.Asn}），不像住宅 IP" : null;
+            merged.Add(PlanItem(NodeCheckPlan.ChainExitId, "出口是住宅而不是前置节点", exitProblem is null ? "ok" : "fail",
+                exitProblem ?? $"出口 {exit.Ip}（{exit.Asn}）和前置节点出口 {frontIp}（{frontAsn}）不同"));
+        }
+
+        if (!frontOk)
+        {
+            return (merged, false, "node-down", $"前置节点「{frontName}」不可用，链式住宅不合格");
+        }
+
+        if (exitProblem is not null)
+        {
+            return (merged, false, "exit-ip", exitProblem);
+        }
+
+        bool aborted = claudePassed is null && items is not { Count: > 0 } && (kind is null || !NodeFaultKinds.Contains(kind)); // 本机环境打断，没测到
+        return aborted ? (items, claudePassed, kind, why) : (merged, claudePassed, kind, why);
+    }
+
+    /// <summary>一条检测项（和 Claude 检测页的项同一结构：id、title、state、evidence）。</summary>
+    /// <param name="id">项 id。</param>
+    /// <param name="title">项名。</param>
+    /// <param name="state">ok 或 fail。</param>
+    /// <param name="evidence">依据。</param>
+    /// <returns>检测项。</returns>
+    private static JsonObject PlanItem(string id, string title, string state, string evidence) =>
+        new() { ["id"] = id, ["title"] = title, ["state"] = state, ["evidence"] = evidence };
+
+    /// <summary>账号只能选合格的固定节点（建账号、换节点时 Guard 复核，界面过滤之外再挡一道）。</summary>
+    /// <param name="nodeId">要选的节点 id；空 = 没选，不检查。</param>
+    public void RequireQualifiedNode(string? nodeId)
+    {
+        if (string.IsNullOrEmpty(nodeId))
+        {
+            return;
+        }
+
+        JsonObject node = Lines.List()["nodes"]!.AsArray().OfType<JsonObject>()
+            .FirstOrDefault(n => n["id"]?.GetValue<string>() == nodeId) ?? throw new InvalidDataException("没有这个节点：可能刚刷新过订阅，重新选一次"); // 节点
+        if (!IsQualifiedNode(node))
+        {
+            throw new InvalidDataException("这个节点还没通过完整检测（基础检测 + Claude 检测页全部项目），不能给账号用：先在「订阅与节点」里检测");
+        }
+    }
+
+    /// <summary>节点合不合格（纯函数）：固定节点，并且最近一次完整检测是 passed。</summary>
+    /// <param name="node">lines.list 里的节点。</param>
+    /// <returns>是否合格。</returns>
+    internal static bool IsQualifiedNode(JsonObject node) =>
+        !NodeKinds.IsPolicy(node["type"]?.GetValue<string>(), node["name"]?.GetValue<string>())
+        && node["check"]?["state"]?.GetValue<string>() == "passed";
+
+    /// <summary>按队列开检测会话，直到并发上限或槽位用完（调用方持有 sync）。</summary>
+    private void PumpNodeChecksLocked()
+    {
+        if (nodeQueue.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            RequireOpenable();
+        }
+        catch (InvalidOperationException error)
+        {
+            nodeAborted = error.Message; // 本机环境不行了：剩下的不测，保持“未检测”
+            Log.Write($"节点完整检测中断（剩 {nodeQueue.Count} 个没测）：{error.Message}");
+            nodeQueue.Clear();
+            return;
+        }
+
+        while (nodeActive.Count < NodeCheckParallel && nodeQueue.Count > 0)
+        {
+            int next = nodeQueue.FindIndex(q => !FrontPendingLocked(q.NodeId)); // 第一个前置链路已测完的节点
+            if (next < 0)
+            {
+                return; // 剩下的都在等前置节点：前置测完（会话关掉）会再次进来
+            }
+
+            (string nodeId, string name, string version) = nodeQueue[next];
+            string id = $"nodecheck-{RandomToken(10)}"; // 检测会话 id（不是账号）
+            JsonObject config = new()
+            {
+                ["id"] = id,
+                ["name"] = $"节点检测：{name}",
+                ["nodeId"] = nodeId,
+                ["nodeVersion"] = version,
+                ["exitPolicy"] = "fixed-ip",
+            }; // 临时配置（只在内存里）
+            try
+            {
+                StartSessionLocked(id, config, null, 0, lineOnly: true, probe: true, nodeCheck: true);
+            }
+            catch (InvalidOperationException error)
+            {
+                Log.Write($"节点检测暂时开不了（{error.Message}），{NodeCheckRetryMs / 1000} 秒后再试");
+                nodeRetry?.Dispose();
+                nodeRetry = new Timer(_ =>
+                {
+                    lock (sync)
+                    {
+                        PumpNodeChecksLocked();
+                    }
+                }, null, NodeCheckRetryMs, Timeout.Infinite);
+                return;
+            }
+
+            nodeQueue.RemoveAt(next);
+            nodeActive[id] = name;
+            nodeActiveNodes[id] = nodeId;
+            SetNodeCheckSafe(nodeId, new JsonObject { ["state"] = "running", ["at"] = DateTime.Now.ToString("O") }, version);
+        }
+    }
+
+    /// <summary>这个节点的前置节点还排着队或正在测（调用方持有 sync）：是就先不开它的检测。</summary>
+    /// <param name="nodeId">节点 id。</param>
+    /// <returns>前置节点还没测完返回 true；不是链式返回 false。</returns>
+    private bool FrontPendingLocked(string nodeId) =>
+        Lines.ChainFront(nodeId) is { } front && (nodeQueue.Any(q => q.NodeId == front.Id) || nodeActiveNodes.ContainsValue(front.Id));
+
+    /// <summary>记下检测会话的结论（调用方持有 sync；每个会话只记一次）。</summary>
+    /// <param name="session">检测会话。</param>
+    /// <param name="kind">停下的原因代号。</param>
+    /// <param name="why">结论说明。</param>
+    private void RecordNodeCheckLocked(Session session, string? kind, string why)
+    {
+        if (!session.NodeCheck || session.UpdateLine || session.NodeRecorded)
+        {
+            return; // 更新线路只借隔离方式，不产生节点检测结论
+        }
+
+        session.NodeRecorded = true;
+        bool? claudePassed = session.ClaudePassed; // Claude 检测页结论
+        JsonArray? items = session.ClaudeItems; // 检测页各项
+        string? recordKind = kind; // 原因代号
+        string recordWhy = why; // 结论说明
+        if (Lines.ChainFront(session.Config["nodeId"]!.GetValue<string>()) is { } front)
+        {
+            // 链式住宅：和普通节点同一条流水线测完之后，再并入前置链路这两项（前置节点可用、出口不是前置节点的 IP）
+            (items, claudePassed, recordKind, recordWhy) = ApplyChain(items, claudePassed, kind, why, front.Name, front.Check, session.Exit);
+        }
+
+        JsonObject record = NodeCheckRecord(claudePassed, items, recordKind, recordWhy, session.Exit, session.ClaudeScore); // 结论
+        SetNodeCheckSafe(session.Config["nodeId"]!.GetValue<string>(), record, session.Config["nodeVersion"]?.GetValue<string>());
+        nodeDone++;
+        if (record["state"]!.GetValue<string>() == "passed")
+        {
+            nodePassed++;
+        }
+
+        Log.Write($"节点检测 {session.Config["name"]}：{record["state"]}（{record["reason"]}）");
+    }
+
+    /// <summary>检测会话关掉之后（调用方持有 sync）：等浏览器收尾、删掉临时目录、腾出位置测下一个。</summary>
+    /// <param name="session">检测会话。</param>
+    private void AfterNodeCheckClosedLocked(Session session)
+    {
+        nodeActive.Remove(session.Id);
+        nodeActiveNodes.Remove(session.Id);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Task closing; // 浏览器收尾任务
+            lock (sync)
+            {
+                closing = closingTasks.GetValueOrDefault(session.Id) ?? Task.CompletedTask;
+            }
+
+            closing.ContinueWith(_ => { }).Wait(GracefulCloseMs + 5_000);
+            DeleteDirRetry(SessionDir(session));
+            lock (sync)
+            {
+                closingTasks.Remove(session.Id);
+                PumpNodeChecksLocked();
+            }
+        });
+    }
+
+    /// <summary>写检测结果；节点被刷新订阅删掉或写盘出错只记日志，不影响检测流程。</summary>
+    /// <param name="nodeId">节点 id。</param>
+    /// <param name="check">检测记录。</param>
+    /// <param name="version">检测开始时的节点版本号；节点刷新过（版本不符）结果作废。</param>
+    private void SetNodeCheckSafe(string nodeId, JsonObject check, string? version)
+    {
+        try
+        {
+            Lines.SetCheck(nodeId, check, version);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Log.Write($"写节点检测结果失败：{Log.Redact(error.Message)}");
+        }
+    }
+
+    /// <summary>会话的数据目录：账号用账号目录；节点检测用 nodecheck 下的临时目录（测完删）。</summary>
+    /// <param name="session">会话。</param>
+    /// <returns>目录。</returns>
+    private string SessionDir(Session session) =>
+        session.UpdateLine ? Path.Combine(UpdateLineRoot, session.Id)
+        : session.NodeCheck ? Path.Combine(NodeCheckRoot, session.Id) : Workspaces.DirectoryOf(session.Id);
+
+    /// <summary>会话事件：节点检测会话不属于账号，不写。</summary>
+    /// <param name="session">会话。</param>
+    /// <param name="level">级别。</param>
+    /// <param name="text">内容。</param>
+    private void WsEvent(Session session, string level, string text)
+    {
+        if (!session.NodeCheck)
+        {
+            Workspaces.AppendEvent(session.Id, level, text);
+        }
+    }
+
+    /// <summary>出口历史：节点检测会话不属于账号，不写。</summary>
+    /// <param name="session">会话。</param>
+    /// <param name="exit">出口。</param>
+    /// <param name="note">说明。</param>
+    private void WsHistory(Session session, ExitInfo exit, string note)
+    {
+        if (!session.NodeCheck)
+        {
+            Workspaces.AppendHistory(session.Id, exit, note);
+        }
+    }
+
+    /// <summary>删掉上次没删干净的检测目录（调用方持有 sync，且没有检测在跑）。</summary>
+    private void DeleteStaleNodeDirs()
+    {
+        if (!Directory.Exists(NodeCheckRoot))
+        {
+            return;
+        }
+
+        foreach (string dir in Directory.GetDirectories(NodeCheckRoot))
+        {
+            DeleteDirRetry(dir, attempts: 1);
+        }
+    }
+
+    /// <summary>删目录，被占用时重试（浏览器内核、Mihomo 刚退出时文件句柄可能还没放）。</summary>
+    /// <param name="dir">目录。</param>
+    /// <param name="attempts">尝试次数。</param>
+    private static void DeleteDirRetry(string dir, int attempts = 10)
+    {
+        for (int i = 0; i < attempts && Directory.Exists(dir); i++)
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                if (i == attempts - 1)
+                {
+                    Log.Write($"检测临时目录没删掉（下次检测开始时再删）：{Log.Redact(error.Message)}");
+                }
+                else
+                {
+                    Thread.Sleep(500);
+                }
+            }
+        }
+    }
+}
+
+/// <summary>
+/// 节点完整检测的检测计划：住宅 IP 和普通节点走同一条流水线（临时 Mihomo + 隐藏浏览器），所以计划 = 普通节点全部项目；
+/// 链式住宅在此之上多两项前置链路。计划只描述有哪些项，不做检测。
+/// </summary>
+internal static class NodeCheckPlan
+{
+    /// <summary>前置节点可用项 id。</summary>
+    public const string ChainFrontId = "chain-front";
+
+    /// <summary>出口不是前置节点项 id。</summary>
+    public const string ChainExitId = "chain-exit";
+
+    /// <summary>普通节点的流水线步骤：规则、网卡、线路、出口、Claude 检测页（各项见 ClaudeCheck）。</summary>
+    public static readonly IReadOnlyList<string> Common = ["rules", "nic", "line", "exit", "claude"];
+
+    /// <summary>某个节点的检测计划。</summary>
+    /// <param name="chained">是不是链式住宅。</param>
+    /// <returns>项 id 列表。</returns>
+    public static IReadOnlyList<string> For(bool chained) => chained ? [.. Common, ChainFrontId, ChainExitId] : Common;
+
+    /// <summary>从线路库里的节点记录得到检测计划（住宅直连、普通节点 = 普通计划；链式住宅 = 加前置项）。</summary>
+    /// <param name="node">节点记录（含 mode、chain）。</param>
+    /// <returns>项 id 列表。</returns>
+    public static IReadOnlyList<string> For(JsonObject node) => For(node["tag"] is not null && node["chain"]?.GetValue<string>() is { Length: > 0 });
+}

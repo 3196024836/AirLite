@@ -27,33 +27,95 @@ internal static class NetPath
 
     /// <summary>选物理网卡：已连接、有 IPv4 地址和默认网关、不是虚拟网卡；有多块时取默认路由跃点最小的。</summary>
     /// <returns>网卡；一块都没有时抛异常（不许回落到虚拟网卡）。</returns>
-    public static PhysicalNic PickPhysical()
+    public static PhysicalNic PickPhysical() => PickPhysical(AllInterfaces(), DefaultRouteMetrics());
+
+    /// <summary>
+    /// 从给定网卡列表里选物理网卡（测试可传假网卡）。每块网卡单独读、单独兜住：某块网卡没绑 IPv4
+    /// （系统读它的 IPv4 属性会抛 10043）或读属性出任何错，只跳过那一块，不让整个检测失败。
+    /// </summary>
+    /// <param name="nics">网卡列表。</param>
+    /// <param name="metrics">各接口默认路由的最小跃点。</param>
+    /// <returns>网卡；一块都没有时抛白话原因的 InvalidOperationException。</returns>
+    internal static PhysicalNic PickPhysical(IEnumerable<NetworkInterface> nics, Dictionary<int, uint> metrics)
     {
-        Dictionary<int, uint> metrics = DefaultRouteMetrics(); // 各接口默认路由的最小跃点
-        List<(PhysicalNic Nic, uint Metric)> candidates = []; // 候选
-        foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+        int unreadable = 0; // 读不出属性、被跳过的网卡数
+        List<(PhysicalNic Nic, uint Metric)> candidates = EachNic(nics, ReadPhysical, () => unreadable++)
+            .Select(nic => (nic, metrics.GetValueOrDefault(nic.Index, uint.MaxValue)))
+            .ToList(); // 候选
+        string skipped = unreadable > 0 ? $"；另有 {unreadable} 块网卡读不出信息，已跳过" : ""; // 跳过说明
+        return candidates.OrderBy(c => c.Metric).Select(c => c.Nic).FirstOrDefault()
+            ?? throw new InvalidOperationException($"没找到可用的物理网卡（要已连接、有 IPv4 和默认网关，虚拟网卡和 TUN 不算{skipped}）");
+    }
+
+    /// <summary>
+    /// 逐块读网卡：每块单独 try，读这一块出任何异常都只跳过这一块（网卡信息来自系统和驱动，哪块都可能读不出来）。
+    /// 所有遍历网卡的地方都走这里，不要再直接对 GetAllNetworkInterfaces() 的结果连着调属性。
+    /// </summary>
+    /// <typeparam name="T">每块网卡读出的结果。</typeparam>
+    /// <param name="nics">网卡列表。</param>
+    /// <param name="read">读一块网卡；不合要求返回 null。</param>
+    /// <param name="onError">某块网卡读出错时调用（可空）。</param>
+    /// <returns>读出来的结果（跳过 null 和出错的）。</returns>
+    internal static IEnumerable<T> EachNic<T>(IEnumerable<NetworkInterface> nics, Func<NetworkInterface, T?> read, Action? onError = null)
+        where T : class
+    {
+        foreach (NetworkInterface nic in nics)
         {
-            if (nic.OperationalStatus != OperationalStatus.Up || !IsPhysicalType(nic.NetworkInterfaceType) || IsVirtual(nic.Name, nic.Description))
+            T? value; // 这块网卡的结果
+            try
             {
+                value = read(nic);
+            }
+            catch (Exception)
+            {
+                onError?.Invoke(); // 只跳过这一块（系统/驱动给的网卡信息不可信，任何异常都不该拖垮整个检测）
                 continue;
             }
 
-            IPInterfaceProperties properties = nic.GetIPProperties(); // 属性
-            IPAddress? address = properties.UnicastAddresses
-                .Select(a => a.Address)
-                .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254.", StringComparison.Ordinal)); // IPv4
-            bool hasGateway = properties.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)); // 有网关
-            int index = properties.GetIPv4Properties()?.Index ?? -1; // 接口序号
-            if (address is null || !hasGateway || index < 0)
+            if (value is not null)
             {
-                continue;
+                yield return value;
             }
+        }
+    }
 
-            candidates.Add((new PhysicalNic(nic.Name, index, address, nic.Description), metrics.GetValueOrDefault(index, uint.MaxValue)));
+    /// <summary>系统网卡列表；连列表都读不出来时给白话原因。</summary>
+    /// <returns>网卡列表。</returns>
+    internal static NetworkInterface[] AllInterfaces()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces();
+        }
+        catch (NetworkInformationException error)
+        {
+            throw new InvalidOperationException($"读不到本机网卡列表（系统网络组件出错，错误码 {error.ErrorCode}），稍后点「重新检测」", error);
+        }
+    }
+
+    /// <summary>读一块网卡，看它是不是合格的物理网卡。先确认绑了 IPv4 再读 IPv4 属性。</summary>
+    /// <param name="nic">网卡。</param>
+    /// <returns>合格时返回网卡信息，否则 null。</returns>
+    private static PhysicalNic? ReadPhysical(NetworkInterface nic)
+    {
+        if (nic.OperationalStatus != OperationalStatus.Up || !IsPhysicalType(nic.NetworkInterfaceType) || IsVirtual(nic.Name, nic.Description)
+            || !nic.Supports(NetworkInterfaceComponent.IPv4))
+        {
+            return null;
         }
 
-        return candidates.OrderBy(c => c.Metric).Select(c => c.Nic).FirstOrDefault()
-            ?? throw new InvalidOperationException("没找到可用的物理网卡（要已连接、有 IPv4 和默认网关，虚拟网卡和 TUN 不算）");
+        IPInterfaceProperties properties = nic.GetIPProperties(); // 属性
+        IPAddress? address = properties.UnicastAddresses
+            .Select(a => a.Address)
+            .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254.", StringComparison.Ordinal)); // IPv4
+        bool hasGateway = properties.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)); // 有网关
+        if (address is null || !hasGateway)
+        {
+            return null;
+        }
+
+        int index = properties.GetIPv4Properties()?.Index ?? -1; // 接口序号
+        return index < 0 ? null : new PhysicalNic(nic.Name, index, address, nic.Description);
     }
 
     /// <summary>名字或描述像虚拟网卡（TUN、VPN、虚拟机等）。</summary>
@@ -97,8 +159,9 @@ internal static class NetPath
             return null;
         }
 
-        NetworkInterface? owner = NetworkInterface.GetAllNetworkInterfaces()
-            .FirstOrDefault(n => n.Supports(NetworkInterfaceComponent.IPv4) && n.GetIPProperties().GetIPv4Properties()?.Index == best.Index); // 所在网卡
+        NetworkInterface? owner = EachNic<NetworkInterface>(AllInterfaces(),
+            n => n.Supports(NetworkInterfaceComponent.IPv4) && n.GetIPProperties().GetIPv4Properties()?.Index == best.Index ? n : null)
+            .FirstOrDefault(); // 所在网卡
         return owner is not null && (IsVirtual(owner.Name, owner.Description) || !IsPhysicalType(owner.NetworkInterfaceType)) ? owner.Name : null;
     }
 

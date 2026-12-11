@@ -674,37 +674,6 @@
         </Setter>
     </Style>
 
-    <!-- 开关样式的按钮：Tag="on" 时轨道变主色、圆钮滑到右边；点击仍走 Click（状态以服务端返回为准） -->
-    <Style x:Key="SwitchButton" TargetType="{x:Type Button}">
-        <Setter Property="Width" Value="40" />
-        <Setter Property="Height" Value="22" />
-        <Setter Property="Cursor" Value="Hand" />
-        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="{x:Type Button}">
-                    <Grid>
-                        <Border x:Name="track" CornerRadius="11" Background="{DynamicResource LineStrongBrush}" BorderThickness="1" BorderBrush="Transparent" />
-                        <Ellipse x:Name="knob" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Fill="{DynamicResource SurfaceBrush}" />
-                    </Grid>
-                    <ControlTemplate.Triggers>
-                        <Trigger Property="Tag" Value="on">
-                            <Setter TargetName="track" Property="Background" Value="{DynamicResource AccentBrush}" />
-                            <Setter TargetName="knob" Property="HorizontalAlignment" Value="Right" />
-                            <Setter TargetName="knob" Property="Fill" Value="{DynamicResource OnAccentBrush}" />
-                        </Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="track" Property="BorderBrush" Value="{DynamicResource AccentInkBrush}" />
-                        </Trigger>
-                        <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.45" />
-                        </Trigger>
-                    </ControlTemplate.Triggers>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
-    </Style>
-
     <!-- 开关样式的勾选框：没文字，轨道 + 圆钮；勾上时主色轨道淡入、圆钮滑到右边（说明文字放在同一行左边）。
          滑动和淡入由 Interact 的类处理器播（Motion.Base）；下面的触发器只是处理器接手前的静态兜底，终值一致。 -->
     <Style x:Key="SwitchCheck" TargetType="{x:Type CheckBox}">
@@ -715,11 +684,51 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type CheckBox}">
+                    <!-- 三态：关 = 暗轨道；开 = 主色轨道 + 外圈光晕 + 一道光流过（反代总开关开着时每 2.6 秒流一次）；
+                         锁住 = 轨道变淡、虚线描边，圆钮上一把锁的锁梁从上方扣下，扣上时荡开一圈。动画都由 Interact 经 Motion 播 -->
                     <Grid Background="Transparent">
+                        <Border x:Name="glow" CornerRadius="11" Background="{DynamicResource AccentBrush}" Opacity="0" IsHitTestVisible="False"
+                                RenderTransformOrigin="0.5,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform ScaleX="1.2" ScaleY="1.45" />
+                            </Border.RenderTransform>
+                            <Border.Effect>
+                                <BlurEffect Radius="8" />
+                            </Border.Effect>
+                        </Border>
                         <Border x:Name="track" CornerRadius="11" Background="{DynamicResource LineStrongBrush}" />
                         <Border x:Name="trackOn" CornerRadius="11" Background="{DynamicResource AccentBrush}" Opacity="0" />
+                        <Grid IsHitTestVisible="False">
+                            <Grid.Clip>
+                                <RectangleGeometry Rect="0,0,40,22" RadiusX="11" RadiusY="11" />
+                            </Grid.Clip>
+                            <!-- 光带：主色上的反白，两头渐隐（用遮罩渐隐，颜色仍走令牌） -->
+                            <Rectangle x:Name="flow" Width="16" HorizontalAlignment="Left" Opacity="0" Fill="{DynamicResource OnAccentBrush}">
+                                <Rectangle.OpacityMask>
+                                    <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                        <GradientStop Offset="0" Color="Transparent" />
+                                        <GradientStop Offset="0.5" Color="Black" />
+                                        <GradientStop Offset="1" Color="Transparent" />
+                                    </LinearGradientBrush>
+                                </Rectangle.OpacityMask>
+                            </Rectangle>
+                        </Grid>
+                        <Rectangle x:Name="lockRim" RadiusX="11" RadiusY="11" StrokeThickness="1" StrokeDashArray="2 2"
+                                   Stroke="{DynamicResource IdleBrush}" Opacity="0" IsHitTestVisible="False" />
                         <Border x:Name="ring" CornerRadius="11" BorderThickness="1" BorderBrush="Transparent" />
                         <Ellipse x:Name="knob" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Fill="{DynamicResource SurfaceBrush}" />
+                        <!-- 锁扣合上时荡开的一圈 -->
+                        <Ellipse x:Name="lockWave" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" StrokeThickness="1.5"
+                                 Stroke="{DynamicResource IdleBrush}" Opacity="0" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
+                            <Ellipse.RenderTransform>
+                                <ScaleTransform />
+                            </Ellipse.RenderTransform>
+                        </Ellipse>
+                        <!-- 锁：锁梁（lockShackle）单独一层，锁住时从上方扣下；锁身固定 -->
+                        <Canvas x:Name="lockMark" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False">
+                            <Path x:Name="lockShackle" Data="M5.5,8 V6 A2.5,2.5 0 0 1 10.5,6 V8" Stroke="{DynamicResource IdleBrush}" StrokeThickness="1.5" />
+                            <Rectangle Canvas.Left="4" Canvas.Top="7.5" Width="8" Height="6" RadiusX="1.5" RadiusY="1.5" Fill="{DynamicResource IdleBrush}" />
+                        </Canvas>
                     </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">

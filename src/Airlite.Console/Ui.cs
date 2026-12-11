@@ -70,6 +70,29 @@ internal static class Ui
         AutomationProperties.SetName(element, name ?? id);
     }
 
+    /// <summary>
+    /// 把一个常驻控件（整页只建一次，比如反代总开关）放进新建的面板：先从旧父面板摘下来再放。
+    /// 重画时旧行只是从列表里清掉，旧行自己还挂着这个控件；直接 Add 会抛“已是另一元素的逻辑子元素”，控制台整个崩掉。
+    /// </summary>
+    /// <param name="parent">新父面板。</param>
+    /// <param name="child">常驻控件。</param>
+    public static void Adopt(Panel parent, UIElement child)
+    {
+        if (VisualTreeHelper.GetParent(child) is Panel old && !ReferenceEquals(old, parent))
+        {
+            old.Children.Remove(child);
+        }
+        else if (LogicalTreeHelper.GetParent(child) is Panel logical && !ReferenceEquals(logical, parent))
+        {
+            logical.Children.Remove(child);
+        }
+
+        if (!parent.Children.Contains(child))
+        {
+            parent.Children.Add(child);
+        }
+    }
+
     /// <summary>创建按钮。</summary>
     /// <param name="text">文字。</param>
     /// <param name="id">自动化编号。</param>

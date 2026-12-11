@@ -162,23 +162,7 @@ internal sealed class Backup : IDisposable
                 throw new InvalidOperationException(blocker);
             }
 
-            if (!Path.IsPathRooted(path) || !path.EndsWith(".alb", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
-            {
-                throw new InvalidDataException("path 要是已存在的 .alb 文件的绝对路径");
-            }
-
-            if (new FileInfo(path).Length > MaxFileBytes)
-            {
-                throw new InvalidDataException("备份文件太大");
-            }
-
-            if (passphrase.Length == 0)
-            {
-                throw new InvalidDataException("缺少口令");
-            }
-
-            Log.AddSecret(passphrase);
-            byte[] plain = Decrypt(File.ReadAllBytes(path), passphrase); // 明文（解不开就抛，此前没动任何文件）
+            byte[] plain = Decrypt(ReadBackupFile(path, passphrase), passphrase); // 明文（解不开就抛，此前没动任何文件）
             try
             {
                 JsonObject root = JsonNode.Parse(plain)?.AsObject() ?? throw new InvalidDataException("备份内容不是 JSON 对象");
@@ -195,18 +179,28 @@ internal sealed class Backup : IDisposable
         }
     }
 
-    /// <summary>校验备份内容再逐部分写入。</summary>
+    /// <summary>校验过的备份内容（Check 的产出；Apply 只认这个，保证“先全校验、后写入”）。</summary>
+    /// <param name="Settings">设置。</param>
+    /// <param name="Workspaces">工作区。</param>
+    /// <param name="Sources">线路来源。</param>
+    /// <param name="Nodes">线路节点。</param>
+    /// <param name="Vault">保管库记录。</param>
+    /// <param name="Accounts">反代账号。</param>
+    /// <param name="RelayKeys">反代 key 记录（导出格式；旧备份没有则为 null）。</param>
+    /// <param name="RelayOptions">反代外网选项（旧备份没有则为 null）。</param>
+    internal sealed record Checked(JsonObject Settings, JsonArray Workspaces, JsonArray Sources, JsonArray Nodes, JsonArray Vault,
+        List<(string Name, string Workspace, JsonObject Auth)> Accounts, JsonObject? RelayKeys, JsonObject? RelayOptions);
+
+    /// <summary>校验备份内容（纯函数，不碰任何现有数据）。预览和恢复共用这一份校验。</summary>
     /// <param name="root">备份内容。</param>
-    /// <param name="clientPid">发起方 PID。</param>
-    /// <returns>结果计数。</returns>
-    private JsonObject Apply(JsonObject root, int clientPid)
+    /// <returns>校验过的内容；不合法就抛 InvalidDataException。</returns>
+    internal static Checked Check(JsonObject root)
     {
         if (root["format"]?.GetValue<string>() != "airlite-backup/1")
         {
             throw new InvalidDataException("不认识的备份内容版本");
         }
 
-        // 先全部校验，任何一项不合法就整份拒绝，一个文件都不写。
         JsonObject settingsIn = root["settings"]?.AsObject().DeepClone().AsObject() ?? []; // 备份里的设置
         if (settingsIn["backupMirrorDir"]?.GetValue<string>() is { Length: > 0 } mirror && !(Path.IsPathRooted(mirror) && Directory.Exists(mirror)))
         {
@@ -237,7 +231,7 @@ internal sealed class Backup : IDisposable
             _ = record["value"]?.GetValue<string>() ?? throw new InvalidDataException("备份里的保管库记录缺少 value");
         }
 
-        List<(string, string, JsonObject)> accounts = []; // 反代账号
+        List<(string Name, string Workspace, JsonObject Auth)> accounts = []; // 反代账号
         foreach (JsonObject item in (root["relayAccounts"]?.AsArray() ?? []).OfType<JsonObject>())
         {
             JsonObject auth = item["auth"]?.AsObject() ?? throw new InvalidDataException("备份里的反代账号缺少 auth"); // 授权
@@ -250,6 +244,128 @@ internal sealed class Backup : IDisposable
                 item["workspace"]?.GetValue<string>() ?? "", auth));
         }
 
+        JsonObject? keysIn = root["relayKeys"]?.AsObject(); // 反代 key
+        if (keysIn is not null)
+        {
+            RelayKeyStore.Validate(keysIn);
+        }
+
+        JsonObject? optionsIn = root["relayOptions"]?.AsObject(); // 反代外网选项
+        if (optionsIn is not null)
+        {
+            RelayOptions.Validate(optionsIn["access"]?.GetValue<string>() ?? RelayAccess.Local, optionsIn["baseUrl"]?.GetValue<string>() ?? "", optionsIn["domain"]?.GetValue<string>() ?? "");
+        }
+
+        return new Checked(settingsIn, workspaces, sources, nodes, vaultIn, accounts, keysIn, optionsIn);
+    }
+
+    /// <summary>数一数备份里有什么（只给数量，不含任何明文）。</summary>
+    /// <param name="root">备份内容。</param>
+    /// <returns>各部分数量。</returns>
+    internal static JsonObject Summarize(JsonObject root)
+    {
+        Checked content = Check(root); // 校验过的内容
+        return new JsonObject
+        {
+            ["createdAt"] = root["createdAt"]?.GetValue<string>(),
+            ["workspaces"] = content.Workspaces.Count, ["sources"] = content.Sources.Count, ["nodes"] = content.Nodes.Count,
+            ["vault"] = content.Vault.Count, ["relayAccounts"] = content.Accounts.Count,
+            ["relayKeys"] = content.RelayKeys?["keys"]?.AsArray().Count ?? 0,
+        };
+    }
+
+    /// <summary>预览：解密并校验备份文件，只回数量；不写任何东西，取消就是什么都不做。口令错抛 InvalidDataException。</summary>
+    /// <param name="path">.alb 文件的绝对路径。</param>
+    /// <param name="passphrase">口令。</param>
+    /// <returns>各部分数量。</returns>
+    public JsonObject Preview(string path, string passphrase)
+    {
+        byte[] plain = Decrypt(ReadBackupFile(path, passphrase), passphrase); // 明文
+        try
+        {
+            return Summarize(JsonNode.Parse(plain)?.AsObject() ?? throw new InvalidDataException("备份内容不是 JSON 对象"));
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException("备份内容损坏：" + error.Message);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    /// <summary>认文件类型：本程序的加密备份、旧版数据（可走旧版导入）、或不认识。只看文件头和目录结构，不解密。</summary>
+    /// <param name="path">文件或文件夹的绝对路径。</param>
+    /// <returns>{ kind: alb / legacy / unknown, detail }。</returns>
+    public static JsonObject Detect(string path)
+    {
+        if (Directory.Exists(path))
+        {
+            bool legacy = File.Exists(Path.Combine(path, "app-settings.json")) || Directory.Exists(Path.Combine(path, "backups")); // 旧版数据目录特征
+            return new JsonObject { ["kind"] = legacy ? "legacy" : "unknown", ["detail"] = legacy ? "旧版数据文件夹" : "文件夹里没有认识的内容" };
+        }
+
+        if (!File.Exists(path))
+        {
+            return new JsonObject { ["kind"] = "unknown", ["detail"] = "文件不存在" };
+        }
+
+        byte[] head = new byte[4]; // 文件头
+        int read; // 读到几个字节
+        using (FileStream stream = File.OpenRead(path))
+        {
+            read = stream.Read(head, 0, 4);
+        }
+
+        if (read == 4 && head.AsSpan().SequenceEqual(Magic))
+        {
+            return new JsonObject { ["kind"] = "alb", ["detail"] = "AirLite 加密备份" };
+        }
+
+        bool zip = read == 4 && path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && head[0] == 0x50 && head[1] == 0x4B; // 旧版备份包（zip 文件头 PK）
+        return new JsonObject { ["kind"] = zip ? "legacy" : "unknown", ["detail"] = zip ? "旧版备份压缩包" : "不是 AirLite 备份，也不是旧版数据" };
+    }
+
+    /// <summary>读备份文件字节（先查路径、大小、口令非空）。</summary>
+    /// <param name="path">路径。</param>
+    /// <param name="passphrase">口令。</param>
+    /// <returns>文件内容。</returns>
+    private static byte[] ReadBackupFile(string path, string passphrase)
+    {
+        if (!Path.IsPathRooted(path) || !path.EndsWith(".alb", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        {
+            throw new InvalidDataException("path 要是已存在的 .alb 文件的绝对路径");
+        }
+
+        if (new FileInfo(path).Length > MaxFileBytes)
+        {
+            throw new InvalidDataException("备份文件太大");
+        }
+
+        if (passphrase.Length == 0)
+        {
+            throw new InvalidDataException("缺少口令");
+        }
+
+        Log.AddSecret(passphrase);
+        return File.ReadAllBytes(path);
+    }
+
+    /// <summary>校验备份内容再逐部分写入。</summary>
+    /// <param name="root">备份内容。</param>
+    /// <param name="clientPid">发起方 PID。</param>
+    /// <returns>结果计数。</returns>
+    private JsonObject Apply(JsonObject root, int clientPid)
+    {
+        // 先全部校验，任何一项不合法就整份拒绝，一个文件都不写。
+        Checked content = Check(root); // 校验过的内容
+        JsonObject settingsIn = content.Settings; // 设置
+        JsonArray workspaces = content.Workspaces; // 工作区
+        JsonArray sources = content.Sources; // 来源
+        JsonArray nodes = content.Nodes; // 节点
+        JsonArray vaultIn = content.Vault; // 保管库
+        List<(string Name, string Workspace, JsonObject Auth)> accounts = content.Accounts; // 反代账号
         core.Settings.Set(settingsIn); // 设置自带校验，先写（唯一可能再抛的一步）
         foreach (JsonObject record in vaultIn.OfType<JsonObject>())
         {
@@ -264,12 +380,24 @@ internal sealed class Backup : IDisposable
         }
 
         core.Relay.RestoreAccounts(accounts);
+        if (content.RelayKeys is not null)
+        {
+            core.Relay.Keys.Import(content.RelayKeys);
+        }
+
+        if (content.RelayOptions is not null)
+        {
+            string access = content.RelayOptions["access"]?.GetValue<string>() ?? RelayAccess.Local; // 备份里的访问方式
+            bool hasKey = (content.RelayKeys?["keys"]?.AsArray().Count ?? 0) > 0; // 备份带不带 key（没有 key 就不开外网）
+            core.Relay.Options.Set(hasKey ? access : RelayAccess.Local, content.RelayOptions["baseUrl"]?.GetValue<string>() ?? "", content.RelayOptions["domain"]?.GetValue<string>() ?? "");
+        }
+
         core.Vault.RegisterSecretsForRedaction();
         Log.Write($"备份恢复完成：工作区 {workspaces.Count}，线路来源 {sources.Count}，保管库 {vaultIn.Count}，反代账号 {accounts.Count}");
         return new JsonObject
         {
             ["workspaces"] = workspaces.Count, ["sources"] = sources.Count, ["nodes"] = nodes.Count,
-            ["vault"] = vaultIn.Count, ["relayAccounts"] = accounts.Count,
+            ["vault"] = vaultIn.Count, ["relayAccounts"] = accounts.Count, ["relayKeys"] = content.RelayKeys?["keys"]?.AsArray().Count ?? 0,
         };
     }
 
@@ -408,6 +536,8 @@ internal sealed class Backup : IDisposable
             ["lines"] = core.Lines.Export(),
             ["vault"] = vault,
             ["relayAccounts"] = accounts,
+            ["relayKeys"] = core.Relay.Keys.Export(),
+            ["relayOptions"] = core.Relay.Options.ToJson(),
         }; // 全部内容
         return JsonSerializer.SerializeToUtf8Bytes(root);
     }
@@ -416,7 +546,7 @@ internal sealed class Backup : IDisposable
     /// <param name="plain">明文。</param>
     /// <param name="passphrase">口令。</param>
     /// <returns>文件内容。</returns>
-    private static byte[] Encrypt(byte[] plain, string passphrase)
+    internal static byte[] Encrypt(byte[] plain, string passphrase)
     {
         byte[] blob = new byte[HeaderSize + NonceSize + plain.Length + TagSize]; // 文件内容
         Magic.CopyTo(blob, 0);
@@ -442,7 +572,7 @@ internal sealed class Backup : IDisposable
     /// <param name="blob">文件内容。</param>
     /// <param name="passphrase">口令。</param>
     /// <returns>明文（调用方清零）。</returns>
-    private static byte[] Decrypt(byte[] blob, string passphrase)
+    internal static byte[] Decrypt(byte[] blob, string passphrase)
     {
         if (blob.Length < HeaderSize + NonceSize + TagSize || !blob.AsSpan(0, 4).SequenceEqual(Magic))
         {
@@ -496,7 +626,7 @@ internal sealed class Backup : IDisposable
 
     /// <summary>口令至少 10 位。</summary>
     /// <param name="passphrase">口令。</param>
-    private static void CheckPassphrase(string passphrase)
+    internal static void CheckPassphrase(string passphrase)
     {
         if (passphrase.Length < MinPassphrase)
         {

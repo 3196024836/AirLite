@@ -14,7 +14,7 @@ internal sealed class Migration
     private const int TicketMinutes = 30; // 票据有效期
     private const long MaxZipBytes = 512L << 20; // 备份 zip 上限
     private const long MaxEntryBytes = 32L << 20; // zip 内单个文件上限
-    private const string SubscriptionName = "sub:airlock"; // 保管库里订阅的名字
+    private const string SubscriptionName = "sub:airlock"; // [内部名] 保管库里订阅的名字
     private const string LineSource = "airlock"; // 线路来源名
     private const string DefaultLanguage = "en-US"; // AirLock 的语言
     private const string DefaultTimezone = "America/Los_Angeles"; // AirLock 的时区
@@ -37,7 +37,7 @@ internal sealed class Migration
         dir = Path.GetFullPath(dir);
         if (!File.Exists(Path.Combine(dir, "app-settings.json")))
         {
-            throw new InvalidDataException("这个目录不像 AirLock 的数据目录（没有 app-settings.json）");
+            throw new InvalidDataException("这个目录不像旧版的数据目录（没有 app-settings.json）");
         }
 
         backup = string.IsNullOrWhiteSpace(backup) ? LatestBackup(dir) : Path.GetFullPath(backup);
@@ -82,7 +82,7 @@ internal sealed class Migration
         }
         else
         {
-            skipped.Add(Skip("账号表、节点、反代授权", "没找到 backups\\vm-*.zip，请先在 AirLock 里点「立即备份」"));
+            skipped.Add(Skip("账号表、节点、反代授权", "没找到 backups\\vm-*.zip，请先在 旧版里点「立即备份」"));
         }
 
         Dictionary<string, JsonObject> lastByEmail = (last["data"]?["accounts"] as JsonArray ?? [])
@@ -105,13 +105,13 @@ internal sealed class Migration
         skipped.Add(Skip("来宾密码、CPA 管理 key、更新 key", "AirLite 不需要"));
         if (plan.Auths.Count > 0)
         {
-            skipped.Add(Skip("反代授权", "本步不导入，等「反代切换」（要先停 AirLock 的反代）"));
+            skipped.Add(Skip("反代授权", "本步不导入，等「反代切换」（要先停 旧版的反代）"));
         }
 
         plan.SourceUnchanged = SourceUnchanged(plan);
         if (!plan.SourceUnchanged)
         {
-            throw new InvalidOperationException("读取期间 AirLock 的文件变了，请稍后重试");
+            throw new InvalidOperationException("读取期间 旧版的文件变了，请稍后重试");
         }
 
         lock (gate)
@@ -161,19 +161,25 @@ internal sealed class Migration
     /// <summary>确认写入：订阅进保管库、节点进线路、每个账号建工作区；写完读回核对。</summary>
     /// <param name="ticket">预览票据。</param>
     /// <param name="emails">只迁这些邮箱（空 = 预览里所有未放弃的）。</param>
+    /// <param name="parts">订阅、线路节点要不要一起写。</param>
     /// <param name="clientPid">发起方 PID（审计）。</param>
     /// <returns>逐项结果。</returns>
-    public JsonObject Apply(string ticket, IReadOnlyCollection<string>? emails, int clientPid)
+    public JsonObject Apply(string ticket, IReadOnlyCollection<string>? emails, ApplyParts parts, int clientPid)
     {
         Plan plan = Take(ticket);
         bool allOk = true; // 全部核对通过
         JsonObject vault = new() { ["name"] = SubscriptionName }; // 订阅结果
-        if (plan.SubscriptionUrl is { } url)
+        if (!parts.Subscription)
+        {
+            vault["action"] = "off";
+            vault["ok"] = true;
+        }
+        else if (plan.SubscriptionUrl is { } url)
         {
             bool same = core.Vault.Get(SubscriptionName) == url; // 已经写过
             if (!same)
             {
-                core.Vault.Put(SubscriptionName, "subscription", url, "从 AirLock 迁入的订阅链接", clientPid);
+                core.Vault.Put(SubscriptionName, "subscription", url, "从旧版迁入的订阅链接", clientPid);
             }
 
             bool ok = core.Vault.Get(SubscriptionName) == url; // 读回核对
@@ -188,8 +194,8 @@ internal sealed class Migration
         }
 
         Dictionary<string, string> nodeIds = []; // 节点名 → AirLite 节点 id
-        JsonObject lines = new() { ["source"] = LineSource }; // 线路结果
-        if (plan.Nodes.Count > 0)
+        JsonObject lines = new() { ["source"] = LineSource, ["action"] = parts.Nodes ? "none" : "off" }; // 线路结果
+        if (parts.Nodes && plan.Nodes.Count > 0)
         {
             StringBuilder yaml = new("proxies:\n"); // Mihomo YAML（每个节点用 JSON 流式写法，YAML 能直接读）
             foreach (JsonNode? node in plan.Nodes)
@@ -214,6 +220,7 @@ internal sealed class Migration
                 allOk &= ok;
             }
 
+            lines["action"] = "written";
             lines["nodes"] = nodeIds.Count;
             lines["check"] = nodeChecks;
             lines["ok"] = nodeChecks.All(c => c!["ok"]!.GetValue<bool>());
@@ -243,7 +250,7 @@ internal sealed class Migration
         }
 
         plan.SourceUnchanged = SourceUnchanged(plan);
-        Log.Write($"迁移写入：工作区 {workspaces.Count}，节点 {nodeIds.Count}，订阅 {vault["action"]}，核对 {(allOk ? "全部一致" : "有不一致")}");
+        Log.Write($"迁移写入：工作区 {workspaces.Count}，节点 {nodeIds.Count}（{lines["action"]}），订阅 {vault["action"]}，核对 {(allOk ? "全部一致" : "有不一致")}");
         return new JsonObject
         {
             ["vault"] = vault,
@@ -289,7 +296,7 @@ internal sealed class Migration
 
         if (plan.BackupTime is null || plan.BackupTime <= applied)
         {
-            throw new InvalidOperationException("这份备份早于迁移写入；请先在 AirLock 里关反代，再备份一次、重新预览");
+            throw new InvalidOperationException("这份备份早于迁移写入；请先在 旧版里关反代，再备份一次、重新预览");
         }
 
         JsonArray imported = []; // 已导入
@@ -313,7 +320,7 @@ internal sealed class Migration
 
         if (clientKey is { Length: > 0 })
         {
-            core.Vault.Put(RelayHost.ClientKeyName, "api-key", clientKey.Trim(), "反代客户端 key（从 AirLock 迁入）", clientPid);
+            core.Vault.Put(RelayHost.ClientKeyName, "api-key", clientKey.Trim(), "反代客户端 key（从旧版迁入）", clientPid);
             Log.AddSecret(clientKey.Trim());
         }
 
@@ -402,8 +409,8 @@ internal sealed class Migration
 
         JsonObject request = new()
         {
-            ["name"] = email.Length > 40 ? email[..40] : email.Length > 0 ? email : "AirLock 账号",
-            ["note"] = $"从 AirLock 迁入（端口 {account["port"]}）",
+            ["name"] = email.Length > 40 ? email[..40] : email.Length > 0 ? email : "旧版账号",
+            ["note"] = $"从旧版迁入（端口 {account["port"]}）",
             ["tags"] = tags,
             ["email"] = email,
             ["nodeId"] = nodeId,
@@ -631,6 +638,28 @@ internal sealed class Migration
 
     /// <summary>一条“不迁”说明。</summary>
     private static JsonObject Skip(string what, string why) => new() { ["what"] = what, ["why"] = why };
+
+    /// <summary>确认写入时要不要带上订阅、线路节点（缺省都带，和加开关前一样）。</summary>
+    /// <param name="Subscription">订阅链接写进保管库。</param>
+    /// <param name="Nodes">节点导成线路（不导时工作区不绑线路，留给用户自己选）。</param>
+    public readonly record struct ApplyParts(bool Subscription, bool Nodes)
+    {
+        /// <summary>从 migrate.apply 请求里读 skipSubscription、skipNodes：没写算不跳过；写了必须是 true/false。</summary>
+        /// <param name="request">请求。</param>
+        /// <returns>要写的部分。</returns>
+        public static ApplyParts From(JsonObject request) => new(!SkipFlag(request, "skipSubscription"), !SkipFlag(request, "skipNodes"));
+
+        /// <summary>读一个跳过开关。</summary>
+        /// <param name="request">请求。</param>
+        /// <param name="key">键。</param>
+        /// <returns>要跳过。</returns>
+        private static bool SkipFlag(JsonObject request, string key) => request[key] switch
+        {
+            null => false,
+            JsonValue v when v.TryGetValue(out bool flag) => flag,
+            _ => throw new InvalidDataException($"{key} 只能是 true 或 false"),
+        };
+    }
 
     /// <summary>一次预览的计划（只在内存）。</summary>
     private sealed class Plan

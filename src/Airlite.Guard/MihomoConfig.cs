@@ -10,7 +10,8 @@ namespace Airlite.Guard;
 internal static class MihomoConfig
 {
     public const string EnvName = "CLASH_CONFIG_STRING"; // Mihomo 读取配置的环境变量（base64）
-    public const string NodeName = "airlite-node"; // 配置里唯一节点的名字
+    public const string NodeName = "airlite-node"; // 配置里出口节点的名字
+    public const string ChainName = "airlite-chain"; // 住宅链式时，前一跳（机场节点）的名字
 
     /// <summary>生成配置 JSON（JSON 也是合法 YAML）。</summary>
     /// <param name="pinnedNode">已钉 IP 的节点定义。</param>
@@ -26,6 +27,17 @@ internal static class MihomoConfig
         JsonObject node = pinnedNode.DeepClone().AsObject(); // 节点副本
         node["name"] = NodeName;
         node.Remove("interface-name"); // 节点自带的绑定一律作废，只认顶层
+        node.Remove("dialer-proxy"); // 前一跳只由下面的链式字段决定
+        JsonObject? chain = null; // 住宅链式的前一跳（机场节点）
+        if (node[LineStore.ChainKey] is JsonObject hop)
+        {
+            node.Remove(LineStore.ChainKey);
+            chain = hop.DeepClone().AsObject();
+            chain["name"] = ChainName;
+            chain.Remove("interface-name");
+            chain.Remove("dialer-proxy");
+            node["dialer-proxy"] = ChainName; // 住宅节点的连接经机场节点出去
+        }
         JsonObject config = new()
         {
             ["mixed-port"] = port,
@@ -44,7 +56,7 @@ internal static class MihomoConfig
             ["dns"] = new JsonObject { ["enable"] = false, ["ipv6"] = false },
             ["tun"] = new JsonObject { ["enable"] = false },
             ["profile"] = new JsonObject { ["store-selected"] = false, ["store-fake-ip"] = false },
-            ["proxies"] = new JsonArray(node),
+            ["proxies"] = chain is null ? new JsonArray(node) : new JsonArray(node, chain),
             ["rules"] = new JsonArray($"MATCH,{NodeName}"),
         }; // 配置
         if (relay is { } r)
@@ -64,7 +76,14 @@ internal static class MihomoConfig
         if (interfaceName is not null)
         {
             config["interface-name"] = interfaceName; // 出站走物理网卡，绕开外层 TUN（D13）
-            node["interface-name"] = interfaceName;
+            if (chain is null)
+            {
+                node["interface-name"] = interfaceName;
+            }
+            else
+            {
+                chain["interface-name"] = interfaceName; // 链式：只有第一跳（机场节点）直接走物理网卡
+            }
         }
 
         return config;

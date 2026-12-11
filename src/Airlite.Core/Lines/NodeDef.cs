@@ -12,6 +12,11 @@ namespace Airlite.Core.Lines;
 /// <param name="Mihomo">完整的 Mihomo proxy 定义，字段名与 Mihomo 文档一致。</param>
 public sealed record NodeDef(string Name, string Type, string Server, ushort Port, byte Transport, JsonObject Mihomo)
 {
+    /// <summary>按协议类型判断传输层：hysteria、hysteria2、tuic、wireguard 走 UDP，其余走 TCP。</summary>
+    /// <param name="type">协议类型。</param>
+    /// <returns>17 为 UDP，6 为 TCP。</returns>
+    public static byte TransportOf(string type) => (byte)(type is "hysteria" or "hysteria2" or "tuic" or "wireguard" ? 17 : 6);
+
     /// <summary>生成给界面和日志用的脱敏摘要，不含密码、uuid 和完整地址。</summary>
     /// <param name="node">要摘要的节点。</param>
     /// <returns>形如 <c>vless · hk-01 · *.example.com:443/TCP</c> 的文字。</returns>

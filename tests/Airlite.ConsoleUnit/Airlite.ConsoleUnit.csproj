@@ -20,6 +20,9 @@
     <Compile Include="../../src/Airlite.Console/PipePolicy.cs" Link="Linked/PipePolicy.cs" />
     <Compile Include="../../src/Airlite.Console/UsageWords.cs" Link="Linked/UsageWords.cs" />
     <Compile Include="../../src/Airlite.Console/RecheckWords.cs" Link="Linked/RecheckWords.cs" />
+    <Compile Include="../../src/Airlite.Console/ReadyLogic.cs" Link="Linked/ReadyLogic.cs" />
+    <Compile Include="../../src/Airlite.Console/NodeFilter.cs" Link="Linked/NodeFilter.cs" />
+    <Compile Include="../../src/Airlite.Console/UiLogic.cs" Link="Linked/UiLogic.cs" />
     <Compile Include="$(ClickTwiceSource)" Link="Linked/ClickTwice.cs" />
     <!-- 浏览器外壳的颜色表（纯数据，不碰 WinForms），用来和控制台令牌逐项比对 -->
     <Compile Include="../../src/Airlite.Browser/Palette.cs" Link="Linked/Palette.cs" />
