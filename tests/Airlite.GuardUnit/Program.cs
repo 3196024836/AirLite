@@ -1049,6 +1049,7 @@ RelayBackupTests.Run(Check); // 反代多 key、外网识别、加密备份
 RelayLimitsTests.Run(Check); // 反代前门：监听地址、连接上限、空闲超时、停用 key 掐流
 CloudflaredTests.Run(Check); // Cloudflare 隧道：下载校验、启动取地址、重启、停止、哈希不对拒绝运行
 UpdateLineTests.Run(Check); // 更新专用节点线路：候选挑选、开发模式本机源、经节点换节点和关线路
+MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路节点两个开关的请求和解析
 // 住宅链式钉 IP（v0.5）：Mihomo 唯一直连的是前一跳（机场节点），放行和路径核对必须用它；生成的配置里不能剩任何域名
 {
     Random random = new(711); // 固定种子

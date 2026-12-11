@@ -11,5 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Airlite.Guard/Airlite.Guard.csproj" />
+    <!-- 控制台拼 migrate.apply 请求的纯逻辑：和 Guard 的解析对拍 -->
+    <Compile Include="../../src/Airlite.Console/MigrateApply.cs" Link="Linked/MigrateApply.cs" />
   </ItemGroup>
 </Project>

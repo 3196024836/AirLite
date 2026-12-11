@@ -241,15 +241,16 @@ public partial class MigratePage : UserControl, IPage
 
         try
         {
-            string question = $"写入：订阅进保管库、节点进线路、{emails.Count} 个账号建账号。旧版不会被改动。继续？"; // 确认
+            bool importSub = ChkImportSub.IsChecked == true; // 导入订阅
+            bool importNodes = ChkImportNodes.IsChecked == true; // 导入线路节点
+            string question = MigrateApply.Question(emails.Count, importSub, importNodes); // 确认
             if (emails.Count == 0 || MessageBox.Show(question, "确认写入", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
             {
                 return;
             }
 
             RenderStepper(2, false);
-            JsonArray list = new(emails.Select(m => (JsonNode)JsonValue.Create(m)).ToArray()); // 邮箱
-            JsonNode? applied = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "migrate.apply", ["ticket"] = ticket, ["emails"] = list }); // 结果
+            JsonNode? applied = await MainWindow.Current.CallAsync(MigrateApply.Request(ticket, emails, importSub, importNodes)); // 结果
             ticket = "";
             BtnApply.IsEnabled = false;
             BtnDiscard.IsEnabled = false;
@@ -281,7 +282,8 @@ public partial class MigratePage : UserControl, IPage
         JsonObject? lines = applied.O("lines"); // 线路
         Add(ResultPanel, "核对结果", "migrateResultTitle", null, true);
         Add(ResultPanel, $"订阅：{Action(vault.S("action"))}，读回{(vault.B("ok") ? "一致" : "不一致")}", "migrateResultVault", vault.B("ok") ? Tone.Ok : Tone.Bad);
-        Add(ResultPanel, $"节点：{lines.I("nodes")} 个进线路", "migrateResultLines", lines.I("nodes") > 0 ? Tone.Ok : Tone.Muted);
+        Add(ResultPanel, lines.S("action") == "off" ? "节点：按选择没导入" : $"节点：{lines.I("nodes")} 个进线路", "migrateResultLines",
+            lines.I("nodes") > 0 ? Tone.Ok : Tone.Muted);
         int index = 0; // 序号
         foreach (JsonObject workspace in applied.Arr("workspaces"))
         {
@@ -659,6 +661,7 @@ public partial class MigratePage : UserControl, IPage
         "updated" => "更新",
         "skipped" => "已存在、跳过",
         "none" => "没有",
+        "off" => "按选择没导入",
         _ => action,
     };
 

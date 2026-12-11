@@ -28,9 +28,9 @@ AirLite 在本机管理多个网站账号。每个账号绑定一个代理节点
 - **反代**：本机 Claude 反代（CLIProxyAPI），地址和打码 key、一键复制客户端配置、SDK 示例；额度用到设定比例自动停用该账号。
 - **进入前检测**：打开浏览器前先核对隔离规则、物理网卡、专属线路、出口、Claude 环境，任何一项不过都不放行；用完记得关掉。
 
-> 状态：早期版本（0.5.0），没有经过第三方安全审计。请先在不重要的环境里试用。
+> 状态：早期版本（0.5.1），没有经过第三方安全审计。请先在不重要的环境里试用。
 
-### 已知限制（0.5.0）
+### 已知限制（0.5.1）
 
 - **开机自启**：没有实测过。
 - **GitHub 备份**：需要先注册 GitHub App，目前不可用。
@@ -55,8 +55,8 @@ AirLite 在本机管理多个网站账号。每个账号绑定一个代理节点
 1. 打开 [Releases 最新版](https://github.com/3196024836/AirLite/releases/latest)，下载 `AirLite-Setup-<版本>.exe` 和同名的 `.sha256`。
 2. （建议）核对文件没被篡改：
    ```powershell
-   (Get-FileHash .\AirLite-Setup-0.5.0.exe -Algorithm SHA256).Hash.ToLower()
-   Get-Content .\AirLite-Setup-0.5.0.exe.sha256
+   (Get-FileHash .\AirLite-Setup-0.5.1.exe -Algorithm SHA256).Hash.ToLower()
+   Get-Content .\AirLite-Setup-0.5.1.exe.sha256
    ```
    两行的哈希值一样才继续。
 3. 双击运行，弹出管理员确认时点"是"。安装器会：
@@ -139,7 +139,7 @@ dotnet run --project tests\Airlite.GuardUnit
 dotnet run --project tests\Airlite.ConsoleUnit
 
 # 生成安装包 artifacts\AirLite-Setup-<版本>.exe 和 .sha256
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup\build-setup.ps1 -Version 0.5.0
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup\build-setup.ps1 -Version 0.5.1
 ```
 
 Releases 里的安装包用的就是这个脚本，在本机打包后上传。
@@ -173,7 +173,7 @@ AirLite is a Windows app for running multiple website accounts in isolation. Eac
 - **Relay**: local Claude relay (CLIProxyAPI) with masked key, one-click client config, SDK snippets and per-account auto-disable thresholds.
 - **Pre-entry check**: before a browser opens, isolation rules, physical adapter, dedicated line, exit and Claude environment must all pass.
 
-> Status: early release (0.5.0), not independently audited. Known limits: start-on-boot not tested; GitHub backup needs a registered GitHub App and is not available yet; real sleep/resume, network switching and TUN mode not yet verified on real hardware.
+> Status: early release (0.5.1), not independently audited. Known limits: start-on-boot not tested; GitHub backup needs a registered GitHub App and is not available yet; real sleep/resume, network switching and TUN mode not yet verified on real hardware.
 
 **Install**: download `AirLite-Setup-<version>.exe` from [Releases](https://github.com/3196024836/AirLite/releases/latest), verify it against the `.sha256` file, and run it (admin prompt). It verifies its own payload, downloads the WebView2 Fixed Version runtime from Microsoft (SHA-256 checked), installs the `AirLiteGuard` service and the app to `C:\Program Files\AirLite`, and rolls back on any failure.
 

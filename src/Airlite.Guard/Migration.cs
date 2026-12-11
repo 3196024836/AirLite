@@ -449,7 +449,7 @@ internal sealed class Migration
         JsonArray checks = [];
         void Check(string field, string? expected, string? actual) => checks.Add(new JsonObject { ["field"] = field, ["ok"] = expected == actual });
         Check("email", email, Text(saved, "email"));
-        Check("node", nodeId ?? "(缺)", Text(saved, "nodeId"));
+        Check("node", nodeId, Text(saved, "nodeId")); // 没节点可绑（跳过节点、或旧版节点表里没有）时两边都是 null
         Check("exitPolicy", "fixed-ip", Text(saved, "exitPolicy"));
         Check("expectedExit", ip, Text(saved["expectedExit"], "ip"));
         Check("language", DefaultLanguage, Text(saved, "language"));
