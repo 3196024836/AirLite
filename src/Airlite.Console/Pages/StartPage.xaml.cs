@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -12,6 +12,7 @@ public partial class StartPage : UserControl, IPage
     private static readonly string[] Palette = ["#4F8EF7", "#A855F7", "#F97316", "#10B981", "#EC4899", "#EAB308"]; // 色板
 
     /// <summary>是否正在创建中，避免重复点击。</summary>
+    private int loadVersion; // 快速切页时只让最后一次请求更新列表
     private bool busy; // 忙碌标记
 
     /// <summary>正在由代码改颜色（避免色块和输入框互相触发）。</summary>
@@ -23,9 +24,11 @@ public partial class StartPage : UserControl, IPage
         InitializeComponent();
         BuildSwatches();
         BtnCreate.IsEnabled = false;
+        TxtName.TextChanged += (_, _) => NameError.Visibility = Visibility.Collapsed;
+        Unloaded += (_, _) => loadVersion++;
     }
 
-    /// <summary>页面显示时读节点列表和默认出口策略。</summary>
+    /// <summary>页面显示时读当前模式的节点列表。</summary>
     public void OnShown()
     {
         if (TxtName.Text.Length == 0)
@@ -45,108 +48,70 @@ public partial class StartPage : UserControl, IPage
     {
     }
 
-    /// <summary>出口策略卡片下面的一句话说明。</summary>
-    /// <param name="policy">策略值。</param>
-    /// <returns>说明。</returns>
-    private static string PolicyHint(string policy) => policy switch
+    private sealed class Candidate(JsonObject node, string source) : System.ComponentModel.INotifyPropertyChanged
     {
-        "fixed-ip" => "出口 IP 一变就熔断",
-        "same-asn" => "运营商不变就放行",
-        "same-country" => "国家不变就放行",
-        _ => "",
-    };
+        public string Id { get; } = node.S("id");
+        public string Name { get; } = node.S("name");
+        public string Source { get; } = source;
+        public string RowId => "newNode_" + Id;
+        public string Delay { get; private set; } = "测延迟…";
+        public string Detail { get; private set; } = node.S("name");
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
-    /// <summary>读卡片列表当前选中项的 Tag。</summary>
-    /// <param name="list">卡片列表。</param>
-    /// <returns>选中值；没选返回空串。</returns>
-    private static string Selected(ListBox list) => (list.SelectedItem as ListBoxItem)?.Tag as string ?? "";
+        public void SetLatency(Dictionary<string, string> delays)
+        {
+            Delay = delays.GetValueOrDefault(Id, "未测");
+            Detail = Name + " · " + NodeFilter.Detail(node, delays);
+            PropertyChanged?.Invoke(this, new(nameof(Delay)));
+            PropertyChanged?.Invoke(this, new(nameof(Detail)));
+        }
+    }
 
-    /// <summary>填节点卡片和出口策略卡片（默认策略取自 settings.get）；已选的保留。</summary>
-    /// <returns>异步任务。</returns>
+    private void OnNameKey(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Enter && BtnCreate.IsEnabled)
+        {
+            e.Handled = true;
+            OnCreate(sender, e);
+        }
+    }
+
+    private void OnSubscriptions(object sender, RoutedEventArgs e) => MainWindow.Current.Navigate("subs");
+
     private async Task LoadFormAsync()
     {
+        int request = ++loadVersion;
+        string? selected = CmbNode.SelectedValue as string;
         BtnCreate.IsEnabled = false;
-        string keepNode = Selected(CmbNode); // 保留已选节点
-        string keepPolicy = Selected(CmbPolicy); // 保留已选策略
-        List<JsonObject>? nodes = await NodeChoices.LoadAsync(); // 节点
-        JsonNode? settings = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "settings.get" }); // 设置
-        bool measure = false; // 有可选节点，要测延迟
-        if (nodes is not null)
+        TxtNoNode.Visibility = Visibility.Collapsed;
+        CmbNode.ItemsSource = null;
+        TxtNodeCount.Text = "正在读取合格节点…";
+        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.list" });
+        if (request != loadVersion)
         {
-            measure = FillNodes(nodes, keepNode, new Dictionary<string, string>()) > 0;
+            return;
         }
-
-        if (settings is not null)
+        var sources = data.Arr("sources").ToDictionary(a => a.S("id"), a => a.S("name"));
+        List<JsonObject> nodes = NodeFilter.Choosable(data.Arr("nodes")).ToList();
+        string mode = data.S("exitPolicy") == "fixed-ip" ? "出口 IP 固定" : "出口可变";
+        TxtNodeCount.Text = $"专属节点   ·   {mode}   ·   {nodes.Count} 个通过检测";
+        if (nodes.Count == 0 || MainWindow.Current.CheckingNodes)
         {
-            CmbPolicy.Items.Clear();
-            foreach (string policy in Ui.Policies)
-            {
-                CmbPolicy.Items.Add(Choice(policy, Ui.PolicyName(policy), PolicyHint(policy), false));
-            }
-
-            Pick(CmbPolicy, keepPolicy.Length > 0 ? keepPolicy : settings.S("defaultExitPolicy"));
+            EmptyHint.Text = MainWindow.Current.CheckingNodes ? "节点正在检测，请等本轮结束。" : data is null ? "读取节点失败" :
+                sources.Count == 0 ? "先导入订阅，再选择专属节点。" : "暂无合格节点，请查看检测结果。";
+            TxtNoNode.Visibility = Visibility.Visible;
+            return;
         }
-
-        BtnCreate.IsEnabled = measure && settings is not null && !busy;
-        if (measure)
-        {
-            Dictionary<string, string> latency = await NodeChoices.LatencyAsync(nodes!); // 测到的延迟
-            FillNodes(nodes!, Selected(CmbNode), latency);
-        }
-    }
-
-    /// <summary>填节点卡片：只列合格的固定节点，第二行是类型、分数和延迟；已选的保留。</summary>
-    /// <param name="nodes">全部节点。</param>
-    /// <param name="keepNode">要保留选中的节点 id。</param>
-    /// <param name="latency">节点 id → 延迟文字；还没测的显示“测延迟…”。</param>
-    /// <returns>列出的节点数。</returns>
-    private int FillNodes(List<JsonObject> nodes, string keepNode, IReadOnlyDictionary<string, string> latency)
-    {
-        List<(string Id, string Name, string Detail)> choices = NodeFilter.Choices(nodes, latency); // 候选
-        CmbNode.Items.Clear();
-        foreach ((string id, string name, string detail) in choices)
-        {
-            CmbNode.Items.Add(Choice(id, name, detail, true));
-        }
-
-        Pick(CmbNode, keepNode);
-        TxtNoNode.Visibility = choices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        return choices.Count;
-    }
-
-    /// <summary>一张选择卡片：粗体标题 + 灰色第二行；Tag 存值，ToolTip 存标题（摘要里用）。</summary>
-    /// <param name="value">值（节点 id 或策略）。</param>
-    /// <param name="title">标题。</param>
-    /// <param name="detail">第二行。</param>
-    /// <param name="isNode">是节点卡片（第二行用等宽字）。</param>
-    /// <returns>列表项。</returns>
-    private static ListBoxItem Choice(string value, string title, string detail, bool isNode)
-    {
-        StackPanel body = new(); // 内容
-        TextBlock head = Ui.Text(title, 13, null, true); // 标题
-        head.TextTrimming = TextTrimming.CharacterEllipsis;
-        body.Children.Add(head);
-        TextBlock sub = Ui.Text(detail, 12, Tone.Muted); // 第二行
-        sub.Margin = new Thickness(0, 4, 0, 0);
-        sub.TextTrimming = TextTrimming.CharacterEllipsis;
-        if (isNode)
-        {
-            sub.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
-        }
-
-        body.Children.Add(sub);
-        ListBoxItem item = new() { Content = body, Tag = value, ToolTip = title }; // 列表项
-        Ui.Ids(item, (isNode ? "newNode_" : "newPolicy_") + value, title);
-        return item;
-    }
-
-    /// <summary>按值选中卡片；找不到选第一张。</summary>
-    /// <param name="list">卡片列表。</param>
-    /// <param name="value">要选的值。</param>
-    private static void Pick(ListBox list, string value)
-    {
-        list.SelectedItem = list.Items.Cast<ListBoxItem>().FirstOrDefault(i => (string)i.Tag == value)
-            ?? list.Items.Cast<ListBoxItem>().FirstOrDefault();
+        Candidate[] choices = nodes.Select(n => new Candidate(n, sources.GetValueOrDefault(n.S("source"), n.S("type")))).ToArray();
+        CmbNode.ItemsSource = choices;
+        CmbNode.SelectedValue = selected ?? choices[0].Id;
+        if (CmbNode.SelectedIndex < 0) CmbNode.SelectedIndex = 0;
+        CmbNode.ScrollIntoView(CmbNode.SelectedItem);
+        BtnCreate.IsEnabled = !busy;
+        Dictionary<string, string> latency = await NodeChoices.LatencyAsync(nodes);
+        if (request != loadVersion) return;
+        // 不替换整个 ItemsSource，延迟返回时保留键盘焦点、滚动位置和选择。
+        foreach (Candidate choice in choices) choice.SetLatency(latency);
     }
 
     /// <summary>画色板：一排色块单选，选中写进颜色输入框。</summary>
@@ -197,7 +162,13 @@ public partial class StartPage : UserControl, IPage
     private string? NameProblem()
     {
         int length = TxtName.Text.Trim().Length; // 名字长度
-        return length == 0 || length > 40 ? "名称要填 1 到 40 个字。" : null;
+        if (length is 0 or > 40)
+        {
+            return "请输入 1 到 40 个字的昵称。";
+        }
+        return MainWindow.Current.Latest?.Configs.Any(a => !Snapshot.IsDiscarded(a)
+            && string.Equals(a.S("name").Trim(), TxtName.Text.Trim(), StringComparison.OrdinalIgnoreCase)) == true
+            ? "这个昵称已被使用，请换一个。" : null;
     }
 
     /// <summary>创建工作区，跳到详情页做网络检测。</summary>
@@ -205,7 +176,7 @@ public partial class StartPage : UserControl, IPage
     /// <param name="e">事件。</param>
     private async void OnCreate(object sender, RoutedEventArgs e)
     {
-        if (busy)
+        if (busy || !BtnCreate.IsEnabled || MainWindow.Current.CheckingNodes)
         {
             return;
         }
@@ -219,20 +190,22 @@ public partial class StartPage : UserControl, IPage
 
         if (NameProblem() is string problem)
         {
-            MainWindow.Current.ReportError(problem);
+            NameError.Text = problem;
+            NameError.Visibility = Visibility.Visible;
             TxtName.Focus();
             return;
         }
 
         string name = TxtName.Text.Trim(); // 名称
-        string nodeId = Selected(CmbNode); // 节点
+        string nodeId = CmbNode.SelectedValue as string ?? ""; // 节点
         if (nodeId.Length == 0)
         {
-            MainWindow.Current.ReportError("请先选一个节点（没有的话到“线路”页导入）。");
+            MainWindow.Current.ReportError("请先选一个节点（没有的话到“订阅”页导入）。");
             CmbNode.Focus();
             return;
         }
 
+        int revision = loadVersion;
         busy = true;
         BtnCreate.IsEnabled = false;
         try
@@ -244,7 +217,6 @@ public partial class StartPage : UserControl, IPage
                 ["email"] = TxtEmail.Text.Trim(),
                 ["note"] = TxtNote.Text.Trim(),
                 ["nodeId"] = nodeId,
-                ["exitPolicy"] = Selected(CmbPolicy),
             }; // 新工作区
             JsonNode? created = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.create", ["workspace"] = workspace }); // 创建结果
             if (created is null)
@@ -254,26 +226,31 @@ public partial class StartPage : UserControl, IPage
 
             string id = created.S("id"); // 新账号
             await MainWindow.Current.WaitSnapshotAsync(s => s.Config(id) is not null, TimeSpan.FromSeconds(5)); // 等快照里有它，详情页才画得出来
+            if (revision != loadVersion || !IsVisible) return;
+            loadVersion++;
+            CmbNode.SelectedItem = null;
             TxtName.Clear();
             TxtNote.Clear();
             TxtEmail.Clear();
-            MainWindow.Current.OpenAccount(id);
-            JsonNode? result = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id });
-            if (result is JsonObject response)
+            if (MainWindow.Current.Latest?.Config(id) is null)
             {
-                string why = response.Arr("skipped").FirstOrDefault().S("why");
-                MainWindow.Current.Info(why.Length == 0 ? $"已创建 {name}，正在核对账号出口。" : $"已创建 {name}，未开始检测：{why}");
+                MainWindow.Current.Navigate("accounts");
+                MainWindow.Current.Info("创建请求已提交，等待服务同步账号列表。");
+                return;
             }
+            MainWindow.Current.OpenAccount(id);
+            MainWindow.Current.Info($"已创建 {name}，打开浏览器时会自动检测 Claude 环境。");
         }
         finally
         {
             busy = false;
-            BtnCreate.IsEnabled = true;
+            BtnCreate.IsEnabled = CmbNode.SelectedIndex >= 0 && !MainWindow.Current.CheckingNodes;
         }
     }
 
     /// <summary>打开 AirLock 迁移向导。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
+    private void OnBack(object sender, RoutedEventArgs e) => MainWindow.Current.Navigate("accounts");
     private void OnOpenMigrate(object sender, RoutedEventArgs e) => MainWindow.Current.Navigate("migrate");
 }

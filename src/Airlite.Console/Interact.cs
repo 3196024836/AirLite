@@ -1,4 +1,4 @@
-﻿using System.Windows;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
@@ -9,52 +9,29 @@ namespace AirLite.Gui;
 
 /// <summary>
 /// 交互动效：开关三态（全局类处理器，所有 SwitchCheck 自动生效）和可点卡片的悬停（边框变主色 + 上浮 2px）。
-/// 开关三态：关 = 暗轨道；开 = 主色轨道 + 光晕亮一下再稳住 + 一道光流过（<see cref="HeroProperty"/> 的开关开着时每 2.6 秒流一次）；
+/// 开关三态：关 = 暗轨道；开 = 主色轨道 + 光晕亮一下再稳住 + 一道光流过；
 /// 锁住 = 轨道变淡、虚线描边、锁梁从上方扣下并荡开一圈。
 /// 只动变换、透明度和画刷颜色；减少动效时瞬间完成（由 <see cref="Motion"/> 统一处理）。
 /// </summary>
 internal static class Interact
 {
-    /// <summary>开关圆钮滑动距离：轨道 40 − 圆钮 16 − 两边各 3。</summary>
-    private const double KnobTravel = 18; // 滑动距离
+    /// <summary>开关圆钮滑动距离：轨道 48 − 圆钮 21 − 两边各 3。</summary>
+    private const double KnobTravel = 21; // 滑动距离
 
     /// <summary>光带宽度（模板里 flow 的宽）：停在 −宽度 处正好整条藏在轨道左边外面。</summary>
     private const double FlowWidth = 16; // 光带宽
 
-    /// <summary>光带走到的终点（轨道宽 40，出了右边就看不见）。</summary>
-    private const double FlowEnd = 40; // 光带终点
+    /// <summary>光带走到的终点（轨道宽 48，出了右边就看不见）。</summary>
+    private const double FlowEnd = 48; // 光带终点
 
     /// <summary>开着时光晕的稳定亮度。</summary>
-    private const double GlowOn = 0.45; // 光晕稳定值
+    private const double GlowOn = 0.08; // 光晕稳定值
 
     /// <summary>刚打开那一下光晕的峰值。</summary>
-    private const double GlowPeak = 0.9; // 光晕峰值
+    private const double GlowPeak = 0.28; // 光晕峰值
 
     /// <summary>锁住时轨道的透明度。</summary>
     private const double TrackLocked = 0.4; // 锁住时轨道
-
-    /// <summary>主开关光流一圈的时长：前 900 毫秒流过，后面停着。</summary>
-    private const int FlowCycle = 2600; // 一圈
-
-    /// <summary>主开关光流的帧率：一道细光带横移，30 帧看不出卡顿。</summary>
-    private const int FlowFrameRate = 30; // 帧率
-
-    /// <summary>是不是“主开关”（例如反代总开关）：开着时光带循环流动，表示“正在通电”。普通开关只在打开那一下流一次。</summary>
-    public static readonly DependencyProperty HeroProperty = DependencyProperty.RegisterAttached(
-        "Hero", typeof(bool), typeof(Interact), new PropertyMetadata(false));
-
-    /// <summary>读主开关标记。</summary>
-    /// <param name="element">开关。</param>
-    /// <returns>是主开关返回 true。</returns>
-    public static bool GetHero(DependencyObject element) => (bool)element.GetValue(HeroProperty);
-
-    /// <summary>标成主开关（建开关时设一次）。</summary>
-    /// <param name="element">开关。</param>
-    /// <param name="value">是否主开关。</param>
-    public static void SetHero(DependencyObject element, bool value) => element.SetValue(HeroProperty, value);
-
-    /// <summary>主开关各自的光流循环（只给主开关建；主开关是建一次、就地更新的长期元素）。</summary>
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CheckBox, Loop> Flows = new(); // 开关 → 光流循环
 
     /// <summary>开关是否锁住（条件不满足、不能开）。只在关着时生效；开着永远能关。</summary>
     public static readonly DependencyProperty LockedProperty = DependencyProperty.RegisterAttached(
@@ -278,36 +255,18 @@ internal static class Interact
         Motion.To(move, TranslateTransform.XProperty, isOn ? KnobTravel : 0, ms, Motion.Out);
         Motion.To(on, UIElement.OpacityProperty, isOn ? 1 : 0, ms, Motion.Out);
         Motion.To(glow, UIElement.OpacityProperty, isOn ? GlowOn : 0, turningOn ? Motion.Door : ms, Motion.Out, turningOn ? GlowPeak : null, null, turningOn ? Motion.Fast : 0);
-        PlaceFlow(box, flow, isOn, turningOn);
+        PlaceFlow(flow, isOn, turningOn);
         PlaceLock(box, ms);
     }
 
     /// <summary>光带：主开关开着时循环流；普通开关只在打开那一下流一次；关着时藏在轨道左边外面。</summary>
-    /// <param name="box">勾选框。</param>
     /// <param name="flow">模板里的光带。</param>
     /// <param name="isOn">开着。</param>
     /// <param name="turningOn">这次是由关到开。</param>
-    private static void PlaceFlow(CheckBox box, FrameworkElement flow, bool isOn, bool turningOn)
+    private static void PlaceFlow(FrameworkElement flow, bool isOn, bool turningOn)
     {
         TranslateTransform slide = Own<TranslateTransform>(flow); // 光带位移
         flow.Opacity = 1;
-        if (GetHero(box))
-        {
-            if (!Flows.TryGetValue(box, out Loop? loop))
-            {
-                Motion.Set(slide, TranslateTransform.XProperty, -FlowWidth);
-                DoubleAnimationUsingKeyFrames sweep = new() { Duration = TimeSpan.FromMilliseconds(FlowCycle), RepeatBehavior = RepeatBehavior.Forever }; // 流一次再停一会
-                sweep.KeyFrames.Add(new DiscreteDoubleKeyFrame(-FlowWidth, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                sweep.KeyFrames.Add(new EasingDoubleKeyFrame(FlowEnd, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(900)), Motion.InOut));
-                sweep.KeyFrames.Add(new DiscreteDoubleKeyFrame(FlowEnd, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(FlowCycle))));
-                loop = new Loop(flow, slide, TranslateTransform.XProperty, sweep, "*", -FlowWidth, FlowFrameRate); // 宿主是光带：页面不可见时自动停
-                Flows.Add(box, loop);
-            }
-
-            loop.Wanted = isOn;
-            return;
-        }
-
         if (turningOn)
         {
             Motion.To(slide, TranslateTransform.XProperty, FlowEnd, Motion.Door, Motion.InOut, -FlowWidth, null, Motion.Fast);

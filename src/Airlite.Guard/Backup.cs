@@ -213,6 +213,8 @@ internal sealed class Backup : IDisposable
             WorkspaceStore.CheckForRestore(item["workspace"]?.AsObject().DeepClone().AsObject() ?? throw new InvalidDataException("备份里的工作区缺少配置"));
         }
 
+        SettingsStore.MergeLegacyPolicies(settingsIn, workspaces.OfType<JsonObject>().Select(item => item["workspace"]!.AsObject()));
+
         JsonObject linesIn = root["lines"]?.AsObject() ?? []; // 线路
         JsonArray sources = linesIn["sources"]?.AsArray() ?? []; // 来源
         JsonArray nodes = linesIn["nodes"]?.AsArray() ?? []; // 节点

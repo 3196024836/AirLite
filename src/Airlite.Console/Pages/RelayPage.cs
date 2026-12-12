@@ -47,11 +47,15 @@ internal sealed class RelayPage : UserControl, IPage
     public RelayPage()
     {
         deleteGate = new TwiceGate(text => { if (deleteButton is not null) { deleteButton.Content = text ?? "删除这把 key"; } });
-        page.Children.Add(Blocks.Head("反代", "总开关在首页；这里管 key、额度、外网访问。"));
+
         page.Children.Add(Blocks.Card(statusBody, "cardRelayStatus", "反代状态"));
-        page.Children.Add(Blocks.Card(keysBody, "cardRelayKeys", "访问 key"));
-        page.Children.Add(Blocks.Card(quotaBody, "cardRelayQuota", "额度与定时刷新"));
-        page.Children.Add(Blocks.Card(accessBody, "cardRelayAccess", "外网访问"));
+        page.Children.Add(Blocks.Card(authorization, "cardAuthorization", "账号授权"));
+        StackPanel advanced = new();
+        advanced.Children.Add(Blocks.Card(keysBody, "cardRelayKeys", "访问 key"));
+        advanced.Children.Add(Blocks.Card(quotaBody, "cardRelayQuota", "额度与定时刷新"));
+        advanced.Children.Add(Blocks.Card(accessBody, "cardRelayAccess", "外网访问"));
+        page.Children.Add(new Expander { Header = "高级设置 · 访问密钥、额度与外网访问", Content = advanced }
+            .Paint(Control.ForegroundProperty, "InkBrush"));
         Content = Blocks.Page(page);
         Ui.Ids(txtKeyName, "txtKeyName", "新 key 的名字");
         Field.SetHint(txtKeyName, "给这把 key 起个名字，如：笔记本 Claude Code");
@@ -92,7 +96,44 @@ internal sealed class RelayPage : UserControl, IPage
 
     /// <summary>快照变了：只刷新状态卡（不动正在输入的表单）。</summary>
     /// <param name="snapshot">最新快照。</param>
-    public void OnSnapshot(Snapshot snapshot) => RenderStatus(snapshot.Relay);
+    public void OnSnapshot(Snapshot snapshot)
+    {
+        RenderStatus(snapshot.Relay);
+        authorization.Children.Clear();
+        authorization.Children.Add(Blocks.Head("账号授权", $"已授权 {snapshot.AuthorizedCount} 个 · 暂停的账号不参与转发"));
+        foreach (JsonObject config in snapshot.Configs.Where(a => !Snapshot.IsDiscarded(a)))
+        {
+            string id = config.S("id");
+            JsonObject? verdict = snapshot.Relay.O("ready").Arr("accounts").FirstOrDefault(a => a.S("id") == id);
+            string auth = Snapshot.Authorization(verdict);
+            bool usable = auth == "已授权" && snapshot.Relay.B("enabled") && snapshot.Relay.B("running")
+                && verdict.B("enabled") && ReadyLogic.LightOf(verdict) == ReadyLogic.Green;
+            string state = !snapshot.Relay.B("enabled") ? "反代已关闭" : usable ? "可用" : auth != "已授权" ? "待授权" : !verdict.B("enabled") ? "已暂停" : "等待线路";
+            DockPanel row = new() { MinHeight = 58 };
+            Button manage = Ui.Button(auth == "已授权" ? "查看详情" : auth == "未登录" ? "前往登录" : "前往授权",
+                "manageRelay_" + id, (_, _) => MainWindow.Current.OpenAccount(id), "GhostButton");
+            DockPanel.SetDock(manage, Dock.Right);
+            row.Children.Add(manage);
+            foreach (string label in new[] { state, auth })
+            {
+                TextBlock value = Ui.Text(label, 13, label == "可用" || label == "已授权" ? Tone.Ok : Tone.Muted);
+                value.Width = 145;
+                value.VerticalAlignment = VerticalAlignment.Center;
+                DockPanel.SetDock(value, Dock.Right);
+                row.Children.Add(value);
+            }
+            row.Children.Add(Kit.Avatar(config.S("name"), config.S("color"), 32));
+            TextBlock name = Ui.Text(config.S("name"), 14, null, true);
+            name.TextTrimming = TextTrimming.CharacterEllipsis;
+            name.ToolTip = name.Text;
+            name.VerticalAlignment = VerticalAlignment.Center;
+            name.Margin = new Thickness(12, 0, 8, 0);
+            row.Children.Add(name);
+            authorization.Children.Add(row);
+        }
+    }
+
+    private readonly StackPanel authorization = new();
 
     /// <summary>读 key 列表、设置、定时状态并重画。</summary>
     /// <returns>异步任务。</returns>
@@ -122,7 +163,7 @@ internal sealed class RelayPage : UserControl, IPage
         txtBaseUrl.Text = options.S("baseUrl");
         loading = false;
         ShowGuide(Modes[cmbAccess.SelectedIndex].Mode);
-        RenderStatus(relay as JsonObject);
+        RenderStatus(MainWindow.Current.Latest?.Relay);
         RenderKeys();
         RenderSchedule(relay.O("schedule"));
     }
@@ -134,26 +175,27 @@ internal sealed class RelayPage : UserControl, IPage
         statusBody.Children.Clear();
         bool running = relay.B("running"); // 在跑
         bool enabled = relay.B("enabled"); // 总开关
-        (string text, Tone tone) = !relay.B("configured") ? ("未就绪", Tone.Warn) : running ? ("运行中", Tone.Ok) : enabled ? ("已开，等账号进入", Tone.Warn) : ("已关", Tone.Idle); // 状态
+        (string text, Tone tone) = !relay.B("configured") ? ("未就绪", Tone.Warn) : running ? ("运行中", Tone.Ok) : enabled ? (MainWindow.Current.Latest?.AuthorizedCount == 0 ? "待授权 · 未监听" : "等待账号线路", Tone.Warn) : ("已关", Tone.Idle); // 状态
+        string address = relay.S("address").Length > 0 ? relay.S("address") : keyData.S("address");
         Button copy = Kit.Button("", "复制地址", "btnCopyAddress", async (_, _) =>
         {
-            if (await SecretClipboard.CopyAsync(keyData.S("address")))
+            if (await SecretClipboard.CopyAsync(address))
             {
                 MainWindow.Current.Info("地址已复制。");
             }
         }); // 复制地址
-        statusBody.Children.Add(Blocks.Head("状态与地址", "开关在首页，这里只看状态。", Kit.Pill(text, tone)));
-        string address = relay.S("address").Length > 0 ? relay.S("address") : keyData.S("address"); // 地址
+        statusBody.Children.Add(Blocks.Head("本机反代", "", Ui.Button("前往首页管理开关 →", "relayHome", (_, _) => MainWindow.Current.Navigate("env"), "GhostButton")));
         DockPanel addressRow = new(); // 地址行
+        copy.IsEnabled = address.Length > 0;
         DockPanel.SetDock(copy, Dock.Right);
         addressRow.Children.Add(copy);
-        FrameworkElement addressText = Blocks.Mono(address.Length > 0 ? address : "（读取中）"); // 地址字（和按钮垂直居中）
+        FrameworkElement addressText = Blocks.Mono(address.Length > 0 ? address : "尚未获取地址"); // 地址字（和按钮垂直居中）
         addressText.VerticalAlignment = VerticalAlignment.Center;
         addressRow.Children.Add(addressText);
         statusBody.Children.Add(Blocks.Field("地址", addressRow));
         string accessTitle = Modes.FirstOrDefault(m => m.Mode == relay.S("access")).Title ?? Modes[0].Title; // 访问方式
         statusBody.Children.Add(Blocks.Field("访问方式", Ui.Text(accessTitle, 13)));
-        statusBody.Children.Add(Blocks.Field("账号", Ui.Text($"{relay.Arr("accounts").Count} 个", 13)));
+        statusBody.Children.Add(Blocks.Field("服务状态", Kit.Pill(text, tone)));
         if (relay.S("error").Length > 0)
         {
             statusBody.Children.Add(Blocks.Field("最近错误", Ui.Text(relay.S("error"), 13, Tone.Bad)));

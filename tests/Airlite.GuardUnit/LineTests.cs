@@ -11,6 +11,41 @@ namespace Airlite.GuardUnit;
 /// <summary>线路块的属性测试：住宅 IP 四种写法的账密原样往返且不泄露；策略组永远进不了可选节点；订阅刷新后检测结果重置；链式配置正确。</summary>
 internal static class LineTests
 {
+    /// <summary>来源的节点、链接和引用必须一起处理，不波及其他来源。</summary>
+    internal static void SourceRemoval(Action<string, bool> check, string dir)
+    {
+        string root = Path.Combine(dir, "remove-source");
+        Vault vault = new(root);
+        LineStore lines = new(root, vault);
+        using CancellationTokenSource stop = new();
+        (TcpListener listener, int port) = StartFeed(stop.Token);
+        try
+        {
+            string id = lines.Import("订阅", $"http://127.0.0.1:{port}/ok", null, 1)["source"]!.GetValue<string>();
+            string node = lines.CheckTargets(id).Single().Id;
+            string other = lines.Import("保留", null, "proxies:\n  - {name: other, type: socks5, server: 203.0.113.8, port: 1080}", 1)["source"]!.GetValue<string>();
+            lines.NodeUsers = n => n == node ? ["使用中"] : [];
+            bool Refused()
+            {
+                try { lines.RemoveSource(id, 1); return false; }
+                catch (InvalidOperationException) { return lines.CheckTargets(id).Count == 1 && vault.List().Count > 0; }
+            }
+
+            check("账号引用阻止来源删除", Refused());
+            lines.NodeUsers = null;
+            lines.ImportResidential("chain.example.com:9000:test:example-only", "chain", node, 1);
+            check("链式住宅引用阻止来源删除", Refused());
+            lines.RemoveResidential(lines.CheckTargets(LineStore.ResidentialSourceId).Single().Id, 1);
+            check("删除来源并清除节点和订阅链接", lines.RemoveSource(id, 1) && lines.CheckTargets(id).Count == 0 && vault.List().Count == 0);
+            check("重复删除不影响另一个来源", !lines.RemoveSource(id, 1) && lines.CheckTargets(other).Count == 1 && lines.List()["sources"]!.AsArray().Count == 1);
+        }
+        finally
+        {
+            stop.Cancel();
+            listener.Stop();
+        }
+    }
+
     /// <summary>账密随机字符表：含冒号、@、斜杠、空格、中文、百分号。</summary>
     private static readonly string[] Alphabet = ["a", "B", "3", ":", "@", "/", " ", "中", "文", "-", "_", ".", "!", "%", "+"];
 
@@ -33,6 +68,7 @@ internal static class LineTests
             ResidentialSecretsRedacted(check, lines);
             TamperedBackupKeys(check, lines, vault);
             FailedImportKeepsVault(check, dir);
+            SourceRemoval(check, dir);
             ResidentialRemoval(check, lines, vault, dir);
             ResidentialCheckPlan(check, lines);
             ChainApply(check);
@@ -149,7 +185,17 @@ internal static class LineTests
         string id = Node()["id"]!.GetValue<string>(); // 节点 id
         lines.SetCheck(id, new JsonObject { ["state"] = "passed", ["score"] = 90 });
         bool passed = Node()["check"]!["state"]!.GetValue<string>() == "passed"; // 已合格
+        lines.SetCheck(id, new JsonObject { ["state"] = "passed",
+            ["exit"] = new JsonObject { ["ip"] = "203.0.113.11", ["timezone"] = "Asia/Tokyo" } });
+        lines.GetNode(id, out var first);
+        lines.SetCheck(id, new JsonObject { ["state"] = "running" });
+        lines.SetCheck(id, new JsonObject { ["state"] = "running" }); // 短暂故障重试
+        lines.GetNode(id, out var retry);
+        check("重测保留时区但不能当作合格节点", first == ("203.0.113.11", "Asia/Tokyo") && retry == first
+            && !GuardCore.IsQualifiedNode(Node()));
         lines.Import("重置测试", null, yaml, 1); // 内容一样的再导入，等同刷新
+        lines.GetNode(id, out var refreshed);
+        check("刷新后同名节点不继承旧时区", refreshed == default);
         check("检测结果写入后能读到", passed);
         check("刷新订阅后检测结果回到待检测", Node()["check"]!["state"]!.GetValue<string>() == "pending");
         lines.SetCheck("不存在的节点", new JsonObject { ["state"] = "passed" });
@@ -252,8 +298,13 @@ internal static class LineTests
                     lines.Import(name, bad, null, 1);
                     leaked++;
                 }
-                catch (InvalidDataException)
+                catch (InvalidDataException) when (i % 2 == 1)
                 {
+                    // 200 但没有可用节点。
+                }
+                catch (HttpRequestException error) when (i % 2 == 0 && error.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    // 服务端 500 必须保留结构化状态码，管道才能给出对应的中文提示。
                 }
 
                 leaked += vault.List().Count != keys || lines.List()["sources"]!.ToJsonString() != sources ? 1 : 0;
@@ -271,9 +322,15 @@ internal static class LineTests
                 try
                 {
                     lines.Import("旧链接来源", $"http://127.0.0.1:{port}/{(i % 2 == 0 ? "boom" : "empty")}?token=bad-{i}", null, 1);
+                    failed++;
                 }
-                catch (InvalidDataException)
+                catch (InvalidDataException) when (i % 2 == 1)
                 {
+                    // 200 但没有可用节点。
+                }
+                catch (HttpRequestException error) when (i % 2 == 0 && error.StatusCode == HttpStatusCode.InternalServerError)
+                {
+                    // 服务端 500 必须保留结构化状态码，管道才能给出对应的中文提示。
                 }
 
                 failed += vault.Get(key) == good ? 0 : 1;

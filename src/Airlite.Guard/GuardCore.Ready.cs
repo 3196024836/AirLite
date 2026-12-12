@@ -18,7 +18,8 @@ internal sealed partial class GuardCore
     {
         JsonObject relay = Relay.Status(); // 反代状态（账号绑定）
         HashSet<string> bound = Relay.BoundWorkspaces(); // 绑了 Claude 授权的工作区（锁顺序 gate → sync：先取）
-        JsonArray nodes = Lines.List()["nodes"]!.AsArray(); // 节点
+        JsonObject lines = Lines.List();
+        JsonArray nodes = lines["nodes"]!.AsArray(); // 节点
         HashSet<string> nodeIds = nodes.Select(n => n!["id"]!.GetValue<string>()).ToHashSet(); // 节点 id
         List<JsonObject> spaces = Workspaces.List().Select(w => w!.AsObject())
             .Where(w => w["status"]?.GetValue<string>() != "discarded").ToList(); // 没放弃的工作区
@@ -34,6 +35,7 @@ internal sealed partial class GuardCore
         string envDetail; // 环境说明
         JsonArray envList; // 最近一轮环境检测项
         Dictionary<string, JsonObject> stops; // 待确认的停止记录
+        Dictionary<string, string> lockedAccounts; // 当前检测失败优先于上次通过记录
         Dictionary<string, string> lineStates; // 只开线路会话的状态
         HashSet<string> probing; // 正在做 Claude 检测的账号
         lock (sync)
@@ -49,7 +51,16 @@ internal sealed partial class GuardCore
             envList = (JsonArray)envItems.DeepClone();
             stops = lastStops.Where(kv => kv.Value["needsAck"]?.GetValue<bool>() == true).ToDictionary(kv => kv.Key, kv => kv.Value);
             lineStates = sessions.Values.Where(s => s.LineOnly && !s.Probe).ToDictionary(s => s.Id, s => s.State.ToString());
-            probing = sessions.Values.Where(s => !s.NodeCheck && (s.Probe || s.State == GuardState.Checking)).Select(s => s.Id).ToHashSet();
+            lockedAccounts = sessions.Values.Where(s => !s.NodeCheck && s.State == GuardState.Locked)
+                .ToDictionary(s => s.Id, s => s.Reason ?? "账号线路已阻断");
+            // 断线熔断会移除会话。下一次重连前仍应显示故障，不能退回历史通过。
+            foreach (var (id, stop) in lastStops)
+            {
+                if (IsAccountProblem(stop["kind"]?.GetValue<string>()))
+                    lockedAccounts.TryAdd(id, stop["reason"]?.GetValue<string>() ?? "账号线路已断开");
+            }
+            probing = sessions.Values.Where(s => !s.NodeCheck && s.State is GuardState.Verifying or GuardState.Checking)
+                .Select(s => s.Id).ToHashSet();
         }
 
         // 本机防护：环境检测里的阻断项逐项列出（开发模式没开 WFP 的“防护规则”照实显示为未启用，不阻断），再加反代程序。
@@ -87,7 +98,13 @@ internal sealed partial class GuardCore
             string id = space["id"]!.GetValue<string>(); // 工作区 id
             string name = space["name"]?.GetValue<string>() ?? id; // 名字
             string? nodeId = space["nodeId"]?.GetValue<string>() is { Length: > 0 } n && nodeIds.Contains(n) ? n : null; // 还在的节点
-            bool claudePassed = nodeId is not null && space["claudePassed"] is JsonObject; // 在现在的节点上过了 Claude 检测
+            string? currentFailure = lockedAccounts.GetValueOrDefault(id) ?? stops.GetValueOrDefault(id)?["reason"]?.GetValue<string>();
+            if (currentFailure is null && nodeId is not null && space["exitPolicy"]?.GetValue<string>() == "fixed-ip" && !qualified.Contains(nodeId))
+                currentFailure = "固定出口尚未通过稳定性检测，请到订阅页完整检测或切换为出口可变。";
+            if (currentFailure is null && !probing.Contains(id) && space["claudeLast"] is JsonObject last &&
+                last["passed"] is null && last["summary"]?.GetValue<string>() is { Length: > 0 } incomplete)
+                currentFailure = incomplete;
+            bool claudePassed = currentFailure is null && !probing.Contains(id) && nodeId is not null && space["claudePassed"] is JsonObject; // 在现在的节点上过了 Claude 检测
             bool enabled = IsEnabled(space); // 账号开关
             enabledCount += enabled ? 1 : 0;
             string? blocker = EnableBlocker(space, bound, stops.ContainsKey(id)); // 打不开的静态原因
@@ -108,7 +125,7 @@ internal sealed partial class GuardCore
                 problems.Add($"有待确认的安全事件：{stop["reason"]?.GetValue<string>()}");
             }
 
-            JsonArray lastItems = space["claudeLast"]?["items"] as JsonArray ?? []; // 最近一次检测各项
+            JsonArray lastItems = currentFailure is not null || probing.Contains(id) ? [] : space["claudeLast"]?["items"] as JsonArray ?? []; // 最近一次检测各项
             foreach (JsonObject item in lastItems.OfType<JsonObject>())
             {
                 string itemId = item["id"]?.GetValue<string>() ?? ""; // 检测项 id
@@ -123,7 +140,7 @@ internal sealed partial class GuardCore
                 }
             }
 
-            if (lastItems.Count == 0 && space["claudeLast"]?["summary"]?.GetValue<string>() is { } summary && space["claudeLast"]?["passed"]?.GetValue<bool>() != true)
+            if (currentFailure is null && !probing.Contains(id) && lastItems.Count == 0 && space["claudeLast"]?["summary"]?.GetValue<string>() is { } summary && space["claudeLast"]?["passed"]?.GetValue<bool>() != true)
             {
                 problems.Add($"上次检测没完成：{summary}");
             }
@@ -134,6 +151,14 @@ internal sealed partial class GuardCore
             }
 
             (string light, string nextKey, string nextText) = AccountLight(space, enabled, blocker, stops.ContainsKey(id), probing.Contains(id), envPassed); // 状态灯和下一步
+            if (currentFailure is not null)
+            {
+                if (!problems.Any(p => p.Contains(currentFailure))) problems.Insert(0, currentFailure);
+                (light, nextKey, nextText) = stops.ContainsKey(id)
+                    ? ("red", "ack", "请查看并确认安全提示")
+                    : ("red", "recheck", "请查看账号检测结果");
+            }
+
             accounts.Add(new JsonObject
             {
                 ["id"] = id,
@@ -144,8 +169,9 @@ internal sealed partial class GuardCore
                 ["enabledBy"] = space["enabledBy"]?.DeepClone(),
                 ["disabledReason"] = space["disabledReason"]?.DeepClone(),
                 ["blocker"] = blocker,
-                ["canEnable"] = blocker is null && envPassed,
-                ["nodeOk"] = nodeId is not null,
+                ["currentFailure"] = currentFailure,
+                ["canEnable"] = currentFailure is null && blocker is null && envPassed,
+                ["nodeOk"] = nodeId is not null && (space["exitPolicy"]?.GetValue<string>() != "fixed-ip" || qualified.Contains(nodeId)),
                 ["exitBound"] = space["expectedExit"] is JsonObject,
                 ["claudePassed"] = claudePassed,
                 ["claudeAt"] = claudePassed ? space["claudePassed"]?["at"]?.DeepClone() : null,
@@ -194,24 +220,27 @@ internal sealed partial class GuardCore
             Step("program", "反代程序", false, true, Relay.MissingReason, protection[^1]!["fix"]!.GetValue<string>());
         }
 
-        int sources = Lines.List()["sources"]!.AsArray().Count; // 订阅来源数
+        int sources = lines["sources"]!.AsArray().Count; // 订阅来源数
         Step("subscription", "订阅节点", qualified.Count > 0, false,
             nodes.Count > 0 ? $"{sources} 个订阅，{nodes.Count} 个节点，{qualified.Count} 个已合格" : "还没导入订阅，没有可用节点",
             nodes.Count > 0 ? "去「订阅」页点「完整检测」，通过的节点就算合格" : "去「订阅」页粘贴订阅链接或 Clash 配置导入");
         int failingItems = claudeItems.Count(i => i!["state"]!.GetValue<string>() == "fail"); // 没过的检测项数
         bool anyResult = claudeItems.Any(i => i!["state"]!.GetValue<string>() != "pending"); // 有检测结果
-        Step("claude", "账号检测", anyResult && failingItems == 0, false,
-            !anyResult ? "还没有账号检测过" : failingItems > 0 ? $"{failingItems} 项有账号没通过" : "所有账号的检测项都通过",
+        int blocked = accounts.Count(a => a?["light"]?.GetValue<string>() == "red");
+        Step("claude", "账号检测", blocked == 0 && probing.Count == 0 && anyResult && failingItems == 0, false,
+            blocked > 0 ? $"{blocked} 个账号检测未通过" : probing.Count > 0 ? $"{probing.Count} 个账号正在检测" : !anyResult ? "还没有账号检测过" : failingItems > 0 ? $"{failingItems} 项有账号没通过" : "所有账号的检测项都通过",
             "去「账号」页看是哪个账号、哪一项，按提示处理");
         JsonObject claudeStep = steps[^1]!.AsObject(); // 附上检测进度
         claudeStep["checking"] = probing.Count;
         Step("accounts", "可用账号", enabledCount > 0, false,
             enabledCount > 0 ? $"{enabledCount} 个账号已启用" : spaces.Count == 0 ? "还没有账号" : "还没有启用的账号：反代能开，但暂时没账号可用",
-            "去「账号」页登录 Claude、授权反代，检测通过后打开账号开关");
+            "如需反代，去「账号」页关联账号、授权反代，检测通过后打开账号开关");
 
         bool relayOn = relay["enabled"]?.GetValue<bool>() == true; // 反代总开关
         (string overall, string overallKey, string overallText) = !(envPassed && Relay.Configured)
             ? (envState == "checking" ? "yellow" : "red", "protection", envState == "checking" ? "正在检测本机防护" : "本机防护没通过：看下面没过的那一项")
+            : blocked > 0 ? ("red", "accounts", $"{blocked} 个账号检测未通过：去账号页处理")
+            : probing.Count > 0 ? ("yellow", "accounts", $"{probing.Count} 个账号正在检测")
             : spaces.Count == 0 ? ("yellow", "addAccount", "还没有可用账号：去添加账号")
             : enabledCount == 0 ? ("yellow", "accounts", "还没有可用账号：去账号页按提示完成")
             : !relayOn ? ("yellow", "relayOn", "有可用账号了：打开反代就能用")
@@ -251,14 +280,11 @@ internal sealed partial class GuardCore
             return ("red", "ack", "有安全事件待确认：去确认");
         }
 
+        if (checking) return ("yellow", "checking", "正在检测…");
+        if (lastFailed) return ("red", "recheck", "Claude 检测未通过：查看失败项后重新检测");
         if (enabled)
         {
             return envPassed ? ("green", "none", "能用") : ("yellow", "protection", "本机防护没通过：账号暂停，修好后自动恢复");
-        }
-
-        if (checking)
-        {
-            return ("yellow", "checking", "正在检测…");
         }
 
         string? step = blocker switch
@@ -270,15 +296,14 @@ internal sealed partial class GuardCore
             _ when blocker.StartsWith("还没确认出口") => "confirmExit",
             _ => "ack",
         }; // 下一步
-        string light = autoOff || lastFailed ? "red" : "yellow"; // 出过问题的是红，单纯没做完的是黄
+        string light = autoOff ? "red" : "yellow"; // 出过问题的是红，单纯没做完的是黄
         return step switch
         {
-            "login" => (light, step, "未登录 Claude：去登录"),
+            "login" => (light, step, "反代未关联账号，不影响网页登录"),
             "authorize" => (light, step, "未授权反代：去授权"),
             "node" => (light, step, blocker!.StartsWith("选的节点") ? "节点不在了：换一个节点" : "未选节点：去选节点"),
             "confirmExit" => (light, step, "还没检测过：做一次检测"),
             "ack" => ("red", step, blocker!),
-            _ when lastFailed => ("red", "recheck", "检测没通过：看哪一项没过，换节点或重新检测"),
             _ when autoOff => ("red", "enable", $"已自动停用：{space["disabledReason"]!.GetValue<string>()}"),
             _ => ("yellow", "enable", "都准备好了：打开启用开关"),
         };

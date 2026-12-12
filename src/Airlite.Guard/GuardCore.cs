@@ -101,10 +101,11 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         this.launchAsConsoleUser = launchAsConsoleUser;
         rules = wfpEnabled ? new WfpRules(policy) : null;
         Vault = new Vault(policy.DataDir);
-        Lines = new LineStore(policy.DataDir, Vault);
-        Workspaces = new WorkspaceStore(policy.DataDir);
-        Lines.NodeUsers = AccountsUsingNode; // 删住宅 IP 前查有没有账号在用（GuardCore.NodeCheck.cs）
         Settings = new SettingsStore(policy.DataDir, ports);
+        Lines = new LineStore(policy.DataDir, Vault) { ExitMode = () => Settings.ExitPolicy };
+        Workspaces = new WorkspaceStore(policy.DataDir) { ExitMode = () => Settings.ExitPolicy };
+        Settings.MigrateExitPolicy(Workspaces);
+        Lines.NodeUsers = AccountsUsingNode; // 删住宅 IP 前查有没有账号在用（GuardCore.NodeCheck.cs）
         env.SetEnabled(Settings.Get()["protectionEnabled"]!.GetValue<bool>());
         Relay = new RelayHost(policy, wfpEnabled, launchAsConsoleUser, activeKeys, Vault, Settings, this) { UsageUrl = usageUrl };
         Migration = new Migration(this);
@@ -166,6 +167,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         autoTimer?.Dispose();
         lock (sync)
         {
+            StopNodeQueueLocked("服务停止");
             foreach (Session session in sessions.Values.ToList())
             {
                 CloseSessionLocked(session, "服务停止", graceful: false);
@@ -330,8 +332,31 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     return SessionJson(existing);
                 }
 
+                if (existing.State == GuardState.Open && !existing.Probe && existing.Net is not null &&
+                    existing.BrowserJob is null && browserTest is null && existing.Exit is not null &&
+                    existing.Config["nodeId"]?.GetValue<string>() == config["nodeId"]?.GetValue<string>() &&
+                    existing.LeaseDeadline > Environment.TickCount64 && existing.ProbeFailures == 0)
+                {
+                    RequireOpenable();
+                    existing.LineOnly = false;
+                    existing.ParentHwnd = parentHwnd;
+                    existing.Config = config;
+                    try
+                    {
+                        BeginClaudeLocked(existing);
+                        Relay.Changed();
+                    }
+                    catch
+                    {
+                        LockLocked(existing, LockClass.Environment, "claude-check", "启动 Claude 检测失败，请重新检测");
+                        throw;
+                    }
+                    return SessionJson(existing);
+                }
+
                 if (existing.NeedsAck)
                 {
+                    existing.ParentHwnd = parentHwnd;
                     existing.LineOnly = false; // 线路因安全事件停着：留着原因等确认，确认后复验时按浏览器模式走
                     return SessionJson(existing);
                 }
@@ -372,7 +397,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         }
 
         // 视图槽位（用完会抛：必须在清掉上次停下记录之前，免得待确认的安全事件被抹掉）。
-        // 节点检测会话固定走公共路径（槽位 0）：不带账号资料、Mihomo 每会话独立口令，不跟账号抢视图槽位，并发数由 NodeCheckParallel 单独管。
+        // 节点检测会话固定走公共路径（槽位 0）：不带账号资料、Mihomo 每会话独立口令，不跟账号抢视图槽位，并发数由 nodeCheckParallel 单独管。
+        if (!nodeCheck) config["exitPolicy"] = Settings.ExitPolicy;
         int slot = nodeCheck ? 0 : PickSlot();
         ushort port = PickPort(); // 入口端口
         lastStops.Remove(id);
@@ -587,7 +613,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <summary>重新检测：只用于进入时没通过、停在原地的工作区；运行中的工作区要先退出再进入。</summary>
     /// <param name="id">工作区 id（可空：只有一个会话时用它）。</param>
     /// <returns>工作区状态。</returns>
-    public JsonObject Reverify(string? id)
+    public JsonObject Reverify(string? id, bool showCheckPage = false)
     {
         lock (sync)
         {
@@ -603,6 +629,9 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 throw new InvalidOperationException("工作区正在检测或已进入；要重新检测请先退出");
             }
 
+            if (showCheckPage && (session.Kind != "claude-check" || session.LineOnly || session.Probe))
+                throw new InvalidOperationException("只有浏览器检测未通过时可以重新检测并打开检测页");
+            session.Navigate = showCheckPage ? Settings.Get()["claudeCheckUrl"]?.GetValue<string>() ?? ClaudeCheck.DefaultUrl : null;
             StartVerifyLocked(session, "opening", "重新检测");
             return SessionJson(session);
         }
@@ -725,6 +754,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             {
                 // 时区跟 Claude 出口对齐：浏览器改用检测页报出的时区再测一次（不动电脑时区）。一轮只改一次，免得来回跳。
                 session.ZoneRetried = true;
+                session.BrowserZoneIp = session.Exit?.Ip;
                 session.ZoneCorrected = corrected;
                 session.BrowserZone = corrected;
                 SetStep(session, "claude", "running", $"时区自动对齐到 Claude 出口 {corrected}，重新检测");
@@ -759,7 +789,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 if (session.Probe)
                 {
                     FinishProbeLocked(session, "Claude 检测通过");
-                    return new JsonObject { ["accepted"] = true, ["passed"] = passed, ["items"] = items.DeepClone() };
+                    return new JsonObject { ["accepted"] = true, ["passed"] = passed, ["items"] = items.DeepClone(), ["closed"] = session.NodeCheck };
                 }
 
                 EnterOpenLocked(session);
@@ -770,7 +800,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 LockLocked(session, LockClass.Environment, "claude-check", summary);
             }
 
-            return new JsonObject { ["accepted"] = true, ["passed"] = passed, ["items"] = items.DeepClone() };
+            return new JsonObject { ["accepted"] = true, ["passed"] = passed, ["items"] = items.DeepClone(), ["closed"] = session.NodeCheck };
         }
     }
 
@@ -790,13 +820,16 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
 
         if (session.PendingBind is not null)
         {
-            Workspaces.Bind(session.Id, session.ZoneCorrected is { } zone ? exit with { Timezone = zone } : exit);
+            // 新绑定要记住这次实际通过的自动时区，不能又写回通用端点的时区。
+            bool manual = ZonePolicy.Valid(session.Config["timezone"]?.GetValue<string>());
+            Workspaces.Bind(session.Id, !manual && session.BrowserZoneIp == exit.Ip && session.BrowserZone is { } zone ? exit with { Timezone = zone } : exit);
             session.PendingBind = null;
-            WsHistory(session, exit, "Claude 检测通过，自动绑定");
-            WsEvent(session, "info", $"已记住出口 {exit.Ip} {exit.Country} {exit.Asn}：以后出口变了会自动停下");
+            WsHistory(session, exit, session.Config["expectedExit"] is null ? "Claude 检测通过，自动绑定" : "已确认新出口并通过复检，更新绑定");
+            WsEvent(session, "info", session.Config["exitPolicy"]?.GetValue<string>() == "variable"
+                ? $"当前出口 {exit.Ip}，允许轮换" : $"已记住固定出口 {exit.Ip}，变化时自动停下");
             Log.Write($"工作区 {session.Id} 出口已自动绑定：{exit.Ip} {exit.Country} {exit.Asn}");
         }
-        else if (session.ZoneCorrected is { } zone)
+        else if (session.BrowserZoneIp == exit.Ip && session.ZoneCorrected is { } zone)
         {
             Workspaces.SetBoundZone(session.Id, exit.Ip, zone);
         }
@@ -969,6 +1002,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
 
             string folder = SessionDir(session); // 会话目录（节点检测是临时目录）
             JsonObject config = session.Config; // 配置
+            session.BrowserZoneIp = session.Exit?.Ip; // 出口可变时，不能把旧时区写到新 IP 名下
             JsonObject? exit = config["expectedExit"] as JsonObject; // 绑定出口
             string? country = session.Exit?.Country ?? exit?["country"]?.GetValue<string>(); // 国家（按本次核对到的出口）
             ManagedProgram? kernel = session.Slot > 0
@@ -989,7 +1023,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 ["runtimeDir"] = runtimeDir,
                 ["language"] = config["language"]?.GetValue<string>() ?? Locale.LanguageOf(country),
                 ["timezone"] = session.BrowserZone = ZonePolicy.Pick(config["timezone"]?.GetValue<string>(), session.ZoneCorrected,
-                    session.Exit?.Ip, session.Exit?.Timezone, exit?["ip"]?.GetValue<string>(), exit?["timezone"]?.GetValue<string>(), country),
+                    session.Exit?.Ip, session.Exit?.Timezone, session.NodeCheck ? null : exit?["ip"]?.GetValue<string>(),
+                    exit?["timezone"]?.GetValue<string>(), country, session.NodeZone),
                 ["homeUrl"] = config["homeUrl"]?.GetValue<string>() ?? "about:blank",
                 ["checkUrl"] = Settings.Get()["claudeCheckUrl"]?.GetValue<string>() ?? ClaudeCheck.DefaultUrl,
                 ["checkTimeoutMs"] = ClaudeCheck.TimeoutMs,
@@ -1335,10 +1370,28 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         return "已确认";
     }
 
+    /// <summary>仅接受本会话刚核对出的候选出口，确认只对下一轮完整检测有效。</summary>
+    public JsonObject AcceptExit(string id, string previousIp, string candidateIp)
+    {
+        lock (sync)
+        {
+            Session session = Find(id);
+            if (session.State != GuardState.Locked || !session.NeedsAck || session.Kind != "exit-changed" ||
+                session.AlertLocked || session.CandidateExit is not { } candidate || candidate.Ip != candidateIp ||
+                session.Config["expectedExit"]?["ip"]?.GetValue<string>() != previousIp)
+            {
+                throw new InvalidOperationException("出口状态已变化，请重新核对后再确认");
+            }
+
+            AckLocked(session, candidate);
+            return SessionJson(session);
+        }
+    }
+
     /// <summary>确认一个会话的安全类锁定（调用方持有 sync）。规则仍不完整或有全局警报时拒绝。</summary>
     /// <param name="session">会话。</param>
     /// <returns>结果说明。</returns>
-    private string AckLocked(Session session)
+    private string AckLocked(Session session, ExitInfo? confirmed = null)
     {
         if (!session.NeedsAck)
         {
@@ -1356,7 +1409,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         WsEvent(session, "info", "你确认了安全事件");
         if (!session.Raw)
         {
-            StartVerifyLocked(session, "opening", "安全事件确认后重新检测");
+            StartVerifyLocked(session, "opening", "安全事件确认后重新检测", confirmed);
         }
 
         return "已确认";
@@ -1366,12 +1419,13 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <param name="session">会话。</param>
     /// <param name="kind">原因代号。</param>
     /// <param name="why">触发原因。</param>
-    private void StartVerifyLocked(Session session, string kind, string why)
+    private void StartVerifyLocked(Session session, string kind, string why, ExitInfo? confirmed = null)
     {
         TearDownNetworkLocked(session);
         session.CheckTimer?.Dispose();
         session.CheckTimer = null;
         session.ZoneRetried = false;
+        session.CandidateExit = null;
         session.PendingBind = null; // 出口一步会重新核对
         session.Steps.Clear();
         foreach (string step in StepIds)
@@ -1388,7 +1442,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         session.ChangedAt = DateTime.Now;
         long generation = ++session.Generation; // 本次验收代号
         Log.Write($"开始验收：{session.Id}（{why}）");
-        new Thread(() => Verify(session, generation)) { IsBackground = true, Name = $"verify-{session.Id}" }.Start();
+        new Thread(() => Verify(session, generation, confirmed)) { IsBackground = true, Name = $"verify-{session.Id}" }.Start();
     }
 
     /// <summary>进入检测（流水线）：规则 → 物理网卡 → 线路（预解析节点、起绑定网卡的 Mihomo）→ 出口（两端点核对 + 连接路径）
@@ -1396,7 +1450,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// 任何一步不过都停在原地（断网、浏览器留着显示原因），不自动重试。</summary>
     /// <param name="session">会话。</param>
     /// <param name="generation">验收代号（不是最新就放弃结果）。</param>
-    private void Verify(Session session, long generation)
+    private void Verify(Session session, long generation, ExitInfo? confirmed)
     {
         long started = Environment.TickCount64; // 起始时刻
         string running = "rules"; // 正在做的步骤（异常时标失败）
@@ -1440,7 +1494,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 return;
             }
 
-            NodeDef node = Lines.GetNode(session.Config["nodeId"]!.GetValue<string>()); // 节点
+            NodeDef node = Lines.GetNode(session.Config["nodeId"]!.GetValue<string>(), out var nodeZone); // 节点
             bool loopbackNode = IPAddress.TryParse(node.Server, out IPAddress? literal) && IPAddress.IsLoopback(literal); // 本机测试节点
             PhysicalNic? nic = loopbackNode ? null : NetPath.PickPhysical(); // 绑定的物理网卡
             string? outerTun = NetPath.OuterTunName(); // 外层 TUN（只提示，不改它）
@@ -1517,7 +1571,21 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                 return;
             }
 
-            ExitInfo exit = session.Checker!.Full(TimeSpan.FromMilliseconds(VerifyTimeoutMs)); // 出口
+            bool variable = session.Config["exitPolicy"]?.GetValue<string>() == "variable";
+            TimeSpan timeout = TimeSpan.FromMilliseconds(VerifyTimeoutMs);
+            ExitInfo exit = variable ? session.Checker!.Probe(timeout)
+                : session.NodeCheck && !session.UpdateLine ? session.Checker!.SampleFixed(timeout, session.Cancel.Token)
+                : session.Checker!.Full(timeout);
+            if (!variable && !session.NodeCheck)
+            {
+                string nodeId = session.Config["nodeId"]!.GetValue<string>();
+                JsonObject? sample = Lines.List()["nodes"]!.AsArray().OfType<JsonObject>()
+                    .FirstOrDefault(n => n["id"]?.GetValue<string>() == nodeId)?["check"] as JsonObject;
+                if (sample?["state"]?.GetValue<string>() != "passed" || sample["stableIp"]?.GetValue<bool>() != true ||
+                    sample["exit"]?["ip"]?.GetValue<string>() is not { Length: > 0 } sampledIp)
+                    throw new ExitMismatchException("缺少稳定出口记录，请先在订阅页完整检测，或选择「出口可变」");
+                ExitChecker.RequireStable(sampledIp, exit.Ip);
+            }
             Log.Write($"出口核对：{session.Id} {exit.Ip} {exit.Country} {exit.Asn}，用时 {Environment.TickCount64 - started} ms");
             string? pathProblem = PathProblem(session); // 连接路径
 
@@ -1544,7 +1612,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     };
                 }
 
-                (WorkspaceStore.ExitVerdict verdict, string? exitNote) = WorkspaceStore.DecideExit(session.Config, exit); // 出口结论
+                (WorkspaceStore.ExitVerdict verdict, string? exitNote) = WorkspaceStore.DecideExit(session.Config, exit, confirmed); // 出口结论
                 bool firstEntry = verdict == WorkspaceStore.ExitVerdict.FirstBind; // 第一次进入：还没绑定出口
                 if (firstEntry && session.LineOnly && !session.Probe)
                 {
@@ -1556,19 +1624,31 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
 
                 if (verdict == WorkspaceStore.ExitVerdict.Lock)
                 {
+                    if ((!session.LineOnly || session.Probe) && !session.NodeCheck && !session.Raw &&
+                        session.Config["exitPolicy"]?.GetValue<string>() == "fixed-ip" &&
+                        session.Config["expectedExit"]?["ip"]?.GetValue<string>() is { Length: > 0 } oldIp && oldIp != exit.Ip)
+                    {
+                        session.CandidateExit = exit;
+                    }
+
                     WsHistory(session, exit, exitNote!);
                     SetStep(session, "exit", "fail", exitNote);
                     LockLocked(session, LockClass.Security, "exit-changed", exitNote!);
                     return;
                 }
 
-                session.PendingBind = firstEntry ? exit : null; // 只有首次通过才建立绑定
+                bool rebind = verdict == WorkspaceStore.ExitVerdict.Rebind;
+                session.NodeZone = nodeZone;
+                if (session.BrowserZoneIp != exit.Ip) session.ZoneCorrected = null; // 复检换出口，不能带上次的修正
+                session.PendingBind = firstEntry || rebind ? exit : null; // 只有通过最后一步才写入
                 session.Exit = exit;
                 session.LastFullTicks = Environment.TickCount64;
                 session.ProbeFailures = 0;
-                WsHistory(session, exit, firstEntry ? "第一次进入，Claude 检测通过后自动绑定" : "通过");
-                SetStep(session, "exit", "ok", firstEntry ? $"{exit.Ip} {exit.Country}（第一次进入，检测通过后自动记住）"
-                    : $"{exit.Ip} {exit.Country}");
+                string? prior = session.Config["expectedExit"]?["ip"]?.GetValue<string>();
+                string note = rebind ? "已确认新出口，全部通过后改绑" : firstEntry ? "首次检测，全部通过后记住" :
+                    prior != exit.Ip ? $"原出口 {prior}，新出口符合策略" : "符合绑定";
+                WsHistory(session, exit, note);
+                SetStep(session, "exit", "ok", $"{exit.Ip} {exit.Country}（{note}）");
                 if (session.UpdateLine)
                 {
                     // 5''. 更新专用线路：线路和出口都通了就够，不做 Claude 检测；Open 之后由更新下载器用，用完它自己关。
@@ -1583,10 +1663,10 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     // 5'. 只开线路：没有浏览器做不了现场检测，沿用浏览器模式下同一出口 IP 的通过记录；IP 不同就锁定（docs/09 只开线路模式）。
                     string? passedIp = session.Config["claudePassed"]?["ip"]?.GetValue<string>(); // 上次 Claude 检测通过时的出口
                     bool expired = PassAgeMinutes(session.Config) is not { } age || age >= ClaudePassTtlMinutes; // 通过记录过期（有效期见 GuardCore.Accounts.cs）
-                    if (passedIp != exit.Ip || expired)
+                    if (passedIp is null || !variable && passedIp != exit.Ip || expired)
                     {
                         string why = passedIp is null ? "这个账号还没在浏览器里通过过 Claude 检测，先用浏览器进一次"
-                            : passedIp != exit.Ip ? $"出口 {exit.Ip} 和上次 Claude 检测通过时（{passedIp}）不同，先用浏览器进一次重新检测"
+                            : !variable && passedIp != exit.Ip ? $"出口 {exit.Ip} 和上次 Claude 检测通过时（{passedIp}）不同，先用浏览器进一次重新检测"
                             : $"Claude 检测结果已超过 {ClaudePassTtlMinutes} 分钟有效期，要重新检测"; // 原因
                         SetStep(session, "claude", "fail", why);
                         session.ClaudeIpMismatch = passedIp is not null && passedIp != exit.Ip && !expired; // 只是 IP 对不上：锁线路、不停用账号
@@ -1594,33 +1674,15 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                         return;
                     }
 
-                    SetStep(session, "claude", "ok", $"沿用浏览器检测结果（出口 {exit.Ip} 相同）");
+                    SetStep(session, "claude", "ok", variable ? "沿用有效期内的浏览器检测结果（出口可变）" : $"沿用浏览器检测结果（出口 {exit.Ip} 相同）");
                     EnterOpenLocked(session);
                     Log.Write($"工作区 {session.Id} 只开线路已通过（出口 {exit.Ip} {exit.Country}，用时 {Environment.TickCount64 - started} ms），反代可用");
                     WsEvent(session, "info", $"专属线路已开（反代用）：出口 {exit.Ip} {exit.Country}");
                     return;
                 }
 
-                // 5. Claude 检测：开 P1（只放行本槽位的浏览器内核），进入 Checking，浏览器只开检测页。
-                OpenBrowserPermitLocked(session);
-
                 running = "claude";
-                SetStep(session, "claude", "running", "正在打开检测页");
-                session.State = GuardState.Checking;
-                session.Kind = "checking";
-                session.Reason = "本机检测已通过，正在做 Claude 检测";
-                version++;
-                ChangeFeed.Bump();
-                session.ChangedAt = DateTime.Now;
-                session.LeaseDeadline = Environment.TickCount64 + LeaseMs;
-                session.LastRenewTicks = Environment.TickCount64;
-                long checkGeneration = session.Generation; // 本次检测代号
-                session.CheckTimer = new Timer(_ => OnCheckTimeout(session, checkGeneration), null, ClaudeCheck.TimeoutMs, Timeout.Infinite);
-                Log.Write($"工作区 {session.Id} 本机检测通过（出口 {exit.Ip} {exit.Country}，用时 {Environment.TickCount64 - started} ms），开始 Claude 检测");
-                if (session.BrowserJob is null)
-                {
-                    LaunchBrowserLocked(session);
-                }
+                BeginClaudeLocked(session);
             }
         }
         catch (Exception error)
@@ -1640,12 +1702,38 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
 
                 bool security = error is SecurityException or ExitMismatchException; // 是否安全类
                 string text = error is ExitMismatchException
-                    ? $"出口不固定：{Log.Redact(error.Message)}（同一节点访问不同网站走了不同的落地，账号容易被风控）"
+                    ? $"固定出口核对未通过：{Log.Redact(error.Message)}"
                     : security ? Log.Redact(error.Message) : ProbeErrorText(error); // 原因
                 SetStep(session, running, "fail", text);
                 string kind = error is ExitMismatchException ? "exit-ip" : security ? "tampered" : running == "nic" ? "nic" : "verify"; // 原因代号
                 LockLocked(session, security ? LockClass.Security : LockClass.Environment, kind, $"检测没通过：{text}");
             }
+        }
+    }
+
+    // 冷启动和已连接线路只共用这一个现场检测入口，不能把历史记录当成这次检测。
+    private void BeginClaudeLocked(Session session)
+    {
+        session.ClaudePassed = null;
+        session.ClaudeItems = null;
+        session.ZoneRetried = false;
+        // 5. Claude 检测：开 P1（只放行本槽位的浏览器内核），进入 Checking，浏览器只开检测页。
+        OpenBrowserPermitLocked(session);
+        SetStep(session, "claude", "running", "正在打开检测页");
+        session.State = GuardState.Checking;
+        session.Kind = "checking";
+        session.Reason = "本机检测已通过，正在做 Claude 检测";
+        version++;
+        ChangeFeed.Bump();
+        session.ChangedAt = DateTime.Now;
+        session.LeaseDeadline = Environment.TickCount64 + LeaseMs;
+        session.LastRenewTicks = Environment.TickCount64;
+        long checkGeneration = session.Generation; // 本次检测代号
+        session.CheckTimer = new Timer(_ => OnCheckTimeout(session, checkGeneration), null, ClaudeCheck.TimeoutMs, Timeout.Infinite);
+        Log.Write($"工作区 {session.Id} 专属线路已连接，开始 Claude 检测");
+        if (session.BrowserJob is null)
+        {
+            LaunchBrowserLocked(session);
         }
     }
 
@@ -1705,7 +1793,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     }
 
     /// <summary>一个会话的出口探测线程：Checking/Open 时每 2 s 快速探测一次（并核对连接路径），失败立即重试；
-    /// 连续 2 次失败、出口 IP 有任何变化、到了 60 s 的完整核对发现国家或绑定不符、连接没走物理网卡，都熔断本工作区。会话关闭后线程结束。</summary>
+    /// 连续 2 次失败、连接没走物理网卡都会熔断；固定模式还要核对 IP 和定时复查绑定。会话关闭后线程结束。</summary>
     /// <param name="session">会话。</param>
     private void ExitLoop(Session session)
     {
@@ -1714,11 +1802,13 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         while (!linked.IsCancellationRequested)
         {
             long generation; // 本轮代号
+            bool variable;
             bool fullDue; // 是否该做完整核对
             lock (sync)
             {
                 bool open = session.State is GuardState.Open or GuardState.Checking; // 线路是否在用
                 generation = session.Generation;
+                variable = session.Config["exitPolicy"]?.GetValue<string>() == "variable";
                 fullDue = open && Environment.TickCount64 - session.LastFullTicks >= policy.FullCheckIntervalMs;
                 if (!open)
                 {
@@ -1736,7 +1826,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             try
             {
                 ExitInfo probe = session.Checker!.Probe(); // 快速探测（超时按本线路实测延迟定）
-                ExitInfo? full = fullDue && probe.Ip == session.Exit?.Ip
+                ExitInfo? full = !variable && fullDue && probe.Ip == session.Exit?.Ip
                     ? session.Checker.Full(TimeSpan.FromMilliseconds(VerifyTimeoutMs))
                     : null; // 完整核对
                 string? pathProblem = PathProblem(session); // 连接路径
@@ -1748,20 +1838,28 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     }
 
                     session.ProbeFailures = 0;
-                    if (probe.Ip != session.Exit?.Ip)
-                    {
-                        // 任何 IP 变化都熔断（比绑定策略更严：策略允许的同国换 IP 也停，重新检测后再进）
-                        WsHistory(session, probe, "运行中变化");
-                        KillLocked(session, LockClass.Environment, "exit-ip", $"出口 IP 从 {session.Exit?.Ip} 变成了 {probe.Ip}");
-                    }
-                    else if (pathProblem is not null)
+                    if (pathProblem is not null)
                     {
                         KillLocked(session, LockClass.Security, "path", pathProblem);
+                    }
+                    else if (variable)
+                    {
+                        // 可变模式仍核对实际连接路径和连通性；轮换本身不是断线。
+                        session.Exit = probe;
+                        session.LastFullTicks = Environment.TickCount64;
+                    }
+                    else if (probe.Ip != session.Exit?.Ip)
+                    {
+                        WsHistory(session, probe, "运行中变化");
+                        KillLocked(session, LockClass.Environment, "exit-ip", $"出口 IP 从 {session.Exit?.Ip} 变成了 {probe.Ip}");
                     }
                     else if (full is not null)
                     {
                         session.LastFullTicks = Environment.TickCount64;
-                        string? mismatch = WorkspaceStore.CheckPolicy(session.Config, full); // 不符原因
+                        // 首次绑定或改绑尚在检测中：同本轮待绑定出口比较，不拿旧配置误杀，也不允许再次漂移。
+                        string? mismatch = session.PendingBind is { } pending
+                            ? pending.Ip == full.Ip && pending.Country == full.Country && pending.Asn == full.Asn ? null : "检测期间出口再次变化"
+                            : WorkspaceStore.CheckPolicy(session.Config, full); // 不符原因
                         if (mismatch is not null || full.Ip != session.Exit?.Ip || full.Country != session.Exit?.Country)
                         {
                             WsHistory(session, full, "运行中漂移");
@@ -1954,32 +2052,32 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         AfterNodeCheckClosedLocked(session);
     }
 
-    /// <summary>收尾（不持锁）：等浏览器 Job 里的进程自己退出，超时强杀，然后释放 Job。联网放行此时已撤。</summary>
+    /// <summary>撤销联网后在锁外回收临时浏览器；账号浏览器仍等待正常退出写盘。</summary>
     /// <param name="closing">要收尾的会话。</param>
     /// <param name="why">原因。</param>
-    private void FinishClose(Session closing, string why)
+    private async Task FinishClose(Session closing, string why)
     {
         JobHost job = closing.BrowserJob!; // 浏览器 Job
-        long deadline = Environment.TickCount64 + GracefulCloseMs; // 截止时刻
+        // 节点检测已经在最终响应中通知外壳关闭。给 WebView2 留出释放文件句柄的时间，
+        // 不能直接杀掉整个 Job，否则临时目录会一直被占用。账号仍留足原有的写盘时间。
+        int graceMs = closing.NodeCheck && !closing.UpdateLine ? 2000 : GracefulCloseMs;
+        long deadline = Environment.TickCount64 + graceMs;
         while (job.ActiveProcesses() > 0 && Environment.TickCount64 < deadline)
         {
-            Thread.Sleep(100);
+            await Task.Delay(100).ConfigureAwait(false);
         }
 
-        bool clean = job.ActiveProcesses() == 0; // 是否正常退出
-        if (!clean)
-        {
-            job.TerminateAll(2000);
-        }
-
+        bool clean = job.ActiveProcesses() == 0;
+        if (!clean) job.TerminateAll(2000);
+        string result = clean ? "浏览器自己退出" : $"浏览器{graceMs / 1000} 秒内未退出，已强制结束";
         job.Dispose();
         lock (sync)
         {
             closingSessions.Remove(closing);
         }
 
-        Log.Write($"工作区 {closing.Id} 已关闭：{why}（浏览器{(clean ? "自己退出" : $"{GracefulCloseMs / 1000} 秒内未退出，已强制结束")}）");
-        if (!stop.IsCancellationRequested)
+        Log.Write($"工作区 {closing.Id} 已关闭：{why}（{result}）");
+        if (!closing.NodeCheck && !stop.IsCancellationRequested)
         {
             SyncRelayLines("视图槽位空出"); // 收尾期间槽位一直占着（如首页检测刚判完），空出来才轮得到反代线路重开；不持 sync 调（锁顺序 gate → sync）
         }
@@ -2556,8 +2654,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     {
         "opening" => "正在逐项检测：规则、网卡、线路、出口，最后是 Claude 检测。",
         "checking" => "本机检测都过了，正在用工作区自己的线路打开 Claude 检测页，读完结果才放你进去。",
-        "claude-check" => "Claude 检测没通过或读不到结果，没有放你进去。检测页留在下面给你看；换个节点后点「重新检测」，或者退出。",
-        "exit-changed" => "出口和你绑定的不一样（机场换了 IP 或节点切走了）。为防风控已经停下。想接受新出口，去详情页「改绑节点…」；否则确认后重新进入。",
+        "claude-check" => "Claude 检测未通过，已断开线路。请查看失败项并重试，检测通过后才能打开网页。",
+        "exit-changed" => "出口与绑定策略不符，连接已停止。请核对节点和出口；重新检测不会更改原绑定。",
         "exit-ip" => "出口 IP 变了。为防风控已经停下，重新进入会再做一遍完整检测。",
         "path" => "线路没从物理网卡直接出去，可能被外层代理（如 Clash 的 TUN）接管。已经停下；确认后重新进入。",
         "nic" => "没找到可用的物理网卡（要有网线或 Wi‑Fi，虚拟网卡不算）。连好网后点「重新检测」。",
@@ -2604,7 +2702,8 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         ["probe"] = session.Probe, // 只做 Claude 检测（首页重新检测，后台无窗口）
         ["relay"] = session.RelayPort != 0, // 这个会话开了反代入口（登录 Claude 授权要用）
         ["exit"] = ExitJson(session.Exit),
-        ["firstEntry"] = session.PendingBind is not null, // 第一次进入：Claude 检测通过就自动记住出口（不用你确认）
+        ["candidateExit"] = ExitJson(session.CandidateExit),
+        ["firstEntry"] = session.PendingBind is not null && session.Config["expectedExit"] is null, // 第一次进入：Claude 检测通过就自动记住出口（不用你确认）
         ["expectedExit"] = session.Config["expectedExit"]?.DeepClone(),
         ["exitPolicy"] = session.Config["exitPolicy"]?.GetValue<string>(),
         ["changedAt"] = session.ChangedAt.ToString("O"),
@@ -2736,9 +2835,12 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         public PhysicalNic? Nic { get; set; } // 绑定的物理网卡
         public IPAddress? NodeAddress { get; set; } // 节点 IP
         public ExitInfo? Exit { get; set; } // 当前出口
+        public ExitInfo? CandidateExit { get; set; } // 本轮固定 IP 核对失败的实际出口，未授权使用
         public ExitInfo? PendingBind { get; set; } // 第一次进入核对到的出口：Claude 检测通过就自动绑定（不再要你确认）
+        public (string? Ip, string? Zone) NodeZone { get; set; } // 当前节点上次通过的时区，仅同出口可用
         public string? ZoneCorrected { get; set; } // 按检测页改正过的浏览器时区（本会话内有效，通过后随绑定记下）
         public bool ZoneRetried { get; set; } // 这一轮 Claude 检测已改正过一次时区
+        public string? BrowserZoneIp { get; set; } // 选择或修正浏览器时区时的出口
         public string? BrowserZone { get; set; } // 浏览器当前用的时区
         public int ProbeFailures { get; set; } // 快速探测连续失败次数
         public long Generation { get; set; } // 代号：每次验收/锁定加一，旧线程的结果作废

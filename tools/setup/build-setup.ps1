@@ -92,7 +92,7 @@ Get-DepZip $Deps.mihomo $Deps.mihomo.entry (Join-Path $Stage 'bin\mihomo.exe')
 Get-DepZip $Deps.cpa $Deps.cpa.entry (Join-Path $Stage 'bin\cli-proxy-api.exe')
 Get-DepZip $Deps.cpa 'LICENSE' (Join-Path $Stage 'licenses\CLIProxyAPI-LICENSE.txt')
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'tools\install') | Out-Null
-foreach ($s in 'install.ps1', 'upgrade.ps1', 'uninstall.ps1')
+foreach ($s in 'install.ps1', 'upgrade.ps1', 'uninstall.ps1', 'views.ps1')
 {
     Copy-Item (Join-Path $RepoRoot "tools\install\$s") (Join-Path $Stage "tools\install\$s")
 }

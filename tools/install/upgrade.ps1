@@ -144,21 +144,7 @@ function Start-Guard
     Write-Host "  服务运行中；规则核对：$(($r.Output -split "`n" | Select-Object -First 1))"
 }
 
-# 槽位 1 路径视图：硬链接到 bin 和 runtime 里的文件（和 install.ps1 一样）。
-function Build-Views
-{
-    $view = Join-Path $Root 'views\1'
-    New-Item -ItemType Directory -Force -Path $view | Out-Null
-    $mihomo = Join-Path $Root 'bin\mihomo\mihomo.exe'
-    if (Test-Path $mihomo) { New-Item -ItemType HardLink -Path (Join-Path $view 'mihomo.exe') -Target $mihomo | Out-Null }
-    $rtSrc = Join-Path $Root 'runtime\webview2'
-    $rtView = Join-Path $view 'webview2'
-    New-Item -ItemType Directory -Force -Path $rtView | Out-Null
-    Get-ChildItem $rtSrc -Recurse -Directory | ForEach-Object {
-        New-Item -ItemType Directory -Force -Path (Join-Path $rtView $_.FullName.Substring($rtSrc.Length)) | Out-Null }
-    Get-ChildItem $rtSrc -Recurse -File | ForEach-Object {
-        New-Item -ItemType HardLink -Path (Join-Path $rtView $_.FullName.Substring($rtSrc.Length)) -Target $_.FullName | Out-Null }
-}
+. (Join-Path $PSScriptRoot 'views.ps1')
 
 # ---- 1. 检查。任何一项不满足都退出码 2，不动任何东西。 ----
 $isAdmin = Test-Admin  # 是否管理员
@@ -172,8 +158,13 @@ if (-not (Test-Path (Join-Path $Root $MarkerName))) { $problems.Add("不是 AirL
 if (-not (Get-Service $ServiceName -ErrorAction SilentlyContinue)) { $problems.Add("没有服务 $ServiceName（没装过就用 install.ps1）") }
 if (-not (Test-Path $PolicyPath)) { $problems.Add("找不到已装策略：$PolicyPath") }
 if (Test-Path $Backup) { $problems.Add("上次升级的备份还在（可能回滚没完成，先人工确认）：$Backup") }
-$views = @(Get-ChildItem (Join-Path $Root 'views') -ErrorAction SilentlyContinue | ForEach-Object Name)
-if ($views.Count -ne 1 -or $views[0] -ne '1') { $problems.Add("views 下应只有槽位 1，实际：$($views -join ', ')") }
+$viewEntries = @(Get-ChildItem -LiteralPath (Join-Path $Root 'views') -Force -ErrorAction SilentlyContinue)
+if (@($viewEntries | Where-Object { -not $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count)
+{ $problems.Add('槽位目录里有其他文件或目录链接，请先人工检查。') }
+$views = @($viewEntries | ForEach-Object Name)
+if ($views.Count -notin 1, $ViewCount -or @(1..$views.Count | Where-Object { "$_" -notin $views }).Count -gt 0)
+{ $problems.Add("无法识别现有槽位：$($views -join ', ')") }
+$expandViews = $views.Count -eq 1
 foreach ($pair in @(@($MihomoExe, 'bin\mihomo\mihomo.exe'), @($CpaExe, 'bin\cpa\cli-proxy-api.exe')))
 {
     if (-not $pair[0]) { continue }
@@ -217,7 +208,7 @@ $items.Add([pscustomobject]@{ Rel = 'uninstall.ps1'; Source = (Join-Path $PSScri
 if ($MihomoExe) { $items.Add([pscustomobject]@{ Rel = 'bin\mihomo\mihomo.exe'; Source = $MihomoExe }) }
 if ($CpaExe) { $items.Add([pscustomobject]@{ Rel = 'bin\cpa\cli-proxy-api.exe'; Source = $CpaExe }) }
 if ($WebView2FixedDir) { $items.Add([pscustomobject]@{ Rel = 'runtime\webview2'; Source = $WebView2FixedDir }) }
-$rebuildViews = [bool]($MihomoExe -or $WebView2FixedDir)  # 视图是硬链接，换了 Mihomo 或运行时就要重建
+$rebuildViews = [bool]($expandViews -or $MihomoExe -or $WebView2FixedDir)  # 视图是硬链接，换了 Mihomo 或运行时就要重建
 
 if ($problems.Count -eq 0)
 {
@@ -229,7 +220,7 @@ if ($problems.Count -eq 0)
         Write-Host ("  {0,-28} {1}" -f $item.Rel, $(if ($old -eq '(不存在)') { '新增（旧版没有）' } elseif ($old -eq $item.NewPrint) { '内容相同（照样换）' } else { "会变：$($old.Substring(0, [Math]::Min(12, $old.Length))) → $($item.NewPrint.Substring(0, 12))" }))
     }
     Write-Host "  app\guard-policy.json        重写受管程序的 sha256（其余字段原样保留）"
-    Write-Host "  views\1                      $(if ($rebuildViews) { '按新文件重建硬链接' } else { '不动' })"
+    Write-Host "  views                          $(if ($rebuildViews) { '按新文件重建硬链接' } else { '不动' })"
 
     # 规则兼容性：用新版 Guard 按已装策略核对已装规则（只读）。不一致 = 新版本改了规则集，要重装。
     $compat = Invoke-Tool (Join-Path $PublishDir 'AirLite.Guard.exe') @('rules', '--policy', $PolicyPath)
@@ -252,6 +243,7 @@ if ($DryRun)
 # ---- 2–6. 停服务 → 换文件 → 改策略哈希 → 启动并核对。失败就回滚。 ----
 $moved = New-Object System.Collections.Generic.List[string]  # 已挪进备份的相对路径（回滚按倒序挪回）
 $added = New-Object System.Collections.Generic.List[string]  # 旧版没有、这次新放的相对路径（回滚时删掉）
+$rulesExpanded = $false
 $touched = $false  # 是否已经停了服务（决定要不要回滚）
 $code = 1
 try
@@ -262,7 +254,7 @@ try
 
     Write-Host "[升级] 旧文件挪到 $Backup，放新文件"
     New-Item -ItemType Directory -Force -Path $Backup | Out-Null
-    $replace = @($items | ForEach-Object Rel) + 'app\guard-policy.json' + $(if ($rebuildViews) { 'views\1' } else { @() })
+    $replace = @($items | ForEach-Object Rel) + 'app\guard-policy.json' + $(if ($rebuildViews) { 'views' } else { @() })
     foreach ($rel in $replace)
     {
         # 旧版没有的（比如这次补的 *_cor3.dll）不挪，记下来，回滚时删掉。先记再放，放到一半失败也删得到。
@@ -274,7 +266,7 @@ try
     }
     Copy-Item (Join-Path $Backup 'app\guard-policy.json') $PolicyPath  # 先放回旧策略，下面只改哈希
     foreach ($item in $items) { Copy-Item $item.Source (Join-Path $Root $item.Rel) -Recurse -Force }
-    if ($rebuildViews) { Build-Views }
+    if ($rebuildViews) { Build-Views $Root }
     # 新放的运行时和视图只继承安装目录的权限；补上 AppContainer 读权限（原因见 install.ps1 第 5 步）。
     foreach ($d in 'runtime', 'views')
     {
@@ -294,8 +286,16 @@ try
         if (-not $program.path.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "策略里有安装目录之外的程序：$($program.path)" }
         $program.sha256 = (Get-FileHash $program.path -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    if ($expandViews) { $policy.programs = @(Expand-ViewPrograms $Root $policy.programs) }
     [IO.File]::WriteAllText($PolicyPath, ($policy | ConvertTo-Json -Depth 10), $Utf8)
 
+    if ($expandViews)
+    {
+        # 只增补新槽位的规则；安装失败或后续启动失败时按旧策略精确回退增量。
+        $rulesExpanded = $true
+        $r = Invoke-Tool (Join-Path $Root 'app\AirLite.Guard.exe') @('install-rules')
+        if ($r.Exit -ne 0) { throw "新增槽位规则失败：$($r.Output)" }
+    }
     Write-Host '[升级] 启动服务并核对'
     Start-Guard
 
@@ -328,6 +328,11 @@ catch
             if ($moved.Count + $added.Count -gt 0)
             {
                 Stop-Guard
+                if ($rulesExpanded)
+                {
+                    $r = Invoke-Tool (Join-Path $Root 'app\AirLite.Guard.exe') @('rollback-views', '--previous', (Join-Path $Backup 'app\guard-policy.json'))
+                    if ($r.Exit -ne 0) { throw "回退槽位规则失败，保持服务停止：$($r.Output)" }
+                }
                 for ($i = $moved.Count - 1; $i -ge 0; $i--)
                 {
                     $rel = $moved[$i]

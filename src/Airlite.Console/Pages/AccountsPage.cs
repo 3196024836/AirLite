@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -13,21 +13,9 @@ namespace AirLite.Gui.Pages;
 /// </summary>
 internal sealed class AccountsPage : UserControl, IPage
 {
-    /// <summary>账号卡每张最窄多宽（再窄就换行少一列）。</summary>
-    private const double CardMin = 300;
-
-    /// <summary>账号卡最多几列。</summary>
-    private const int CardMaxColumns = 4;
-
-    /// <summary>卡片头部右边给启用开关留的宽度。</summary>
-    private const double SwitchSlot = 56;
-
-    /// <summary>卡片底部右边给浏览器按钮留的宽度。</summary>
-    private const double BrowserSlot = 120;
-
-    /// <summary>账号卡（等宽等高，列数按页面宽度自适应：窄屏 1 列、常见 2 列、超宽 3 列）。</summary>
-    private readonly UniformGrid cards = new() { Columns = 2, Margin = new Thickness(0, 0, -16, 0) }; // 卡片（每张右边留 16 的缝，整体往右伸 16 抵掉最后一列的缝）
-
+    private readonly StackPanel cards = new();
+    private string? rendered;
+    private double scrollOffset;
     private readonly TextBox search = new() { Width = 220, VerticalAlignment = VerticalAlignment.Center };
     private readonly StackPanel filters = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 16) };
     private readonly Button checkAccounts;
@@ -61,14 +49,9 @@ internal sealed class AccountsPage : UserControl, IPage
         page.Children.Add(toolbar);
         page.Children.Add(filters);
         page.Children.Add(cards);
-        cards.SizeChanged += (_, e) =>
-        {
-            if (e.WidthChanged)
-            {
-                FitColumns();
-            }
-        };
-        Content = Blocks.Page(page);
+        ScrollViewer scroll = Blocks.Page(page);
+        scroll.ScrollChanged += (_, _) => scrollOffset = scroll.VerticalOffset;
+        Content = scroll;
         usageTimer.Tick += async (_, _) => await RefreshUsageAsync();
         Loaded += (_, _) => usageTimer.Start();
         Unloaded += (_, _) => usageTimer.Stop();
@@ -82,7 +65,20 @@ internal sealed class AccountsPage : UserControl, IPage
             Render(snapshot);
         }
 
-        Blocks.Stagger(cards);
+        double previous = scrollOffset;
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            if (IsLoaded && Content is ScrollViewer view)
+            {
+                view.ScrollToVerticalOffset(previous);
+                string id = MainWindow.Current.SelectedId;
+                if (id.Length > 0)
+                {
+                    cards.Children.OfType<Border>().FirstOrDefault(x => Equals(x.Tag, id))?.MoveFocus(
+                        new System.Windows.Input.TraversalRequest(System.Windows.Input.FocusNavigationDirection.First));
+                }
+            }
+        }, DispatcherPriority.Loaded);
         Kit.ReplayUsage(); // 额度拿到后用量条从 0 长出来
         await RefreshUsageAsync();
     }
@@ -97,27 +93,24 @@ internal sealed class AccountsPage : UserControl, IPage
     {
         if (await Quota.RefreshAsync() && MainWindow.Current.Latest is Snapshot snapshot)
         {
+            rendered = null;
             Render(snapshot);
         }
     }
-
-    /// <summary>按页面宽度定账号卡列数（宽度变了或卡片数变了时调）。</summary>
-    /// <param name="count">账号数；不给就用上次的。</param>
-    private void FitColumns(int? count = null)
-    {
-        accountCount = count ?? accountCount;
-        cards.Columns = LayoutLogic.Columns(cards.ActualWidth > 0 ? cards.ActualWidth : page.ActualWidth, CardMin, accountCount == 0 ? 1 : CardMaxColumns, CardMaxColumns);
-    }
-
-    private int accountCount; // 上次画的账号数（空页面是 0，列数为 1）
 
     /// <summary>画全部卡片。</summary>
     /// <param name="snapshot">快照。</param>
     private void Render(Snapshot snapshot)
     {
+        string key = $"{snapshot.Key}|{MainWindow.Current.NodeNamesVersion}|{filter}|{search.Text}|{MainWindow.Current.CheckingNodes}";
+        if (rendered == key)
+        {
+            return;
+        }
+        rendered = key;
         cards.Children.Clear();
         List<JsonObject> configs = snapshot.Configs.Where(c => !Snapshot.IsDiscarded(c)).ToList(); // 账号
-        FitColumns(configs.Count);
+
         filters.Children.Clear();
         checkAccounts.IsEnabled = configs.Count > 0 && MainWindow.Current.EnvPassed;
         if (configs.Count > 0)
@@ -150,7 +143,7 @@ internal sealed class AccountsPage : UserControl, IPage
             JsonObject config = configs[i]; // 账号
             string id = config.S("id"); // 账号 id
             JsonObject? verdict = ready.FirstOrDefault(a => a.S("id") == id); // Guard 对这个账号的裁决（灯 + 下一步）
-            bool usable = snapshot.Relay.B("enabled") && verdict.B("enabled") && verdict.B("loggedIn") &&
+            bool usable = snapshot.Relay.B("running") && snapshot.Relay.B("enabled") && verdict.B("enabled") && verdict.B("loggedIn") &&
                 verdict.B("relayOn") && ReadyLogic.LightOf(verdict) == ReadyLogic.Green;
             bool manualOff = verdict.S("enabledBy") == "user" && !verdict.B("enabled");
             if (filter == 1 && !usable || filter == 2 && (usable || manualOff) || filter == 3 && !manualOff ||
@@ -167,9 +160,11 @@ internal sealed class AccountsPage : UserControl, IPage
                 problems.Add(verdict.O("next").S("text"));
             }
 
-            Grid card = Card(snapshot, config, problems, verdict); // 卡片
-            card.Margin = new Thickness(0, 0, 16, 16);
-            cards.Children.Add(card);
+            if (cards.Children.Count == 0)
+            {
+                cards.Children.Add(TableHeader());
+            }
+            cards.Children.Add(AccountRow(snapshot, config, verdict, problems, false));
         }
 
         if (cards.Children.Count == 0)
@@ -197,135 +192,123 @@ internal sealed class AccountsPage : UserControl, IPage
         return card;
     }
 
-    /// <summary>
-    /// 一张紧凑账号卡（像 AirLock）：头像 + 名字 + 右上角启用开关；中间额度；底部状态灯 + 一句现状 + 「打开浏览器」。
-    /// 整卡点了进详情；开关和浏览器按钮盖在卡上，和整卡按钮是兄弟，不嵌套。
-    /// 开关只把用户想要的状态发给 Guard（能不能开由 Guard 裁决）；环境防护没开或没通过时开关落锁、浏览器按钮灰掉，原因悬停可见。
-    /// </summary>
-    /// <param name="snapshot">快照。</param>
-    /// <param name="config">账号配置。</param>
-    /// <param name="problems">要处理的问题（空 = 没问题）。</param>
-    /// <param name="verdict">Guard 对这个账号的裁决（灯和下一步）；还没算出来为 null。</param>
-    /// <returns>卡片。</returns>
-    private static Grid Card(Snapshot snapshot, JsonObject config, List<string> problems, JsonObject? verdict)
+    private static Grid Columns()
     {
-        string id = config.S("id"); // 账号 id
-        string name = config.S("name"); // 名字
-        bool fused = GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused; // 锁死（熔断待确认）
-        bool protectedOk = ReadyLogic.ProtectionOn(UiPrefs.Protection, snapshot.Relay.O("ready")); // 环境防护开着且通过
-        JsonObject? session = snapshot.Session(id); // 会话
-        bool open = Snapshot.HasBrowser(session); // 浏览器开着
+        Grid row = new() { Margin = new Thickness(16, 0, 16, 0) };
+        foreach (double width in new[] { 1.25, 1, 110, 105, 188 })
+        {
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width,
+                width < 2 ? GridUnitType.Star : GridUnitType.Pixel) });
+        }
+        return row;
+    }
 
-        StackPanel body = new(); // 内容
-        DockPanel head = new() { Margin = new Thickness(0, 0, 0, 12) }; // 头（右边给开关留位置）
-        Border slot = new() { Width = SwitchSlot }; // 开关的位置
-        DockPanel.SetDock(slot, Dock.Right);
-        head.Children.Add(slot);
+    private static void Cell(Grid row, FrameworkElement element, int column)
+    {
+        element.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(element, column);
+        row.Children.Add(element);
+    }
+
+    internal static Grid TableHeader()
+    {
+        Grid row = Columns();
+        row.Height = 40;
+        string[] labels = ["账号", "专属节点", "浏览器", "反代授权", "操作"];
+        for (int i = 0; i < labels.Length; i++)
+        {
+            TextBlock text = Ui.Text(labels[i], 13, Tone.Muted);
+            if (i == 4)
+            {
+                text.HorizontalAlignment = HorizontalAlignment.Right;
+            }
+            Cell(row, text, i);
+        }
+        return row;
+    }
+
+    internal static Border AccountRow(Snapshot snapshot, JsonObject config, JsonObject? verdict, List<string> problems, bool compact)
+    {
+        string id = config.S("id");
+        string name = config.S("name");
+        JsonObject? session = snapshot.Session(id);
+        bool open = Snapshot.HasBrowser(session);
+        bool fused = GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused;
+        bool safe = ReadyLogic.ProtectionOn(UiPrefs.Protection, snapshot.Relay.O("ready"));
+        Grid row = Columns();
+        row.MinHeight = 72;
+        DockPanel head = new();
+        Border avatar = Kit.Avatar(name, config.S("color"), 36);
+        avatar.Margin = new Thickness(0, 0, 12, 0);
+        head.Children.Add(avatar);
         if (problems.Count > 0)
         {
-            Border badge = Badge(problems); // 红「!」
-            Ui.Ids(badge, "badge_" + id, "要处理：" + string.Join("；", problems));
+            Border badge = Badge(problems);
             DockPanel.SetDock(badge, Dock.Right);
             head.Children.Add(badge);
         }
-
-        Border avatar = Kit.Avatar(name, config.S("color"), 32); // 头像
-        avatar.Margin = new Thickness(0, 0, 12, 0);
-        DockPanel.SetDock(avatar, Dock.Left);
-        head.Children.Add(avatar);
-        TextBlock title = Ui.Text(name, 16, Tone.Ink_, true); // 名字
+        TextBlock title = Ui.Text(name, 14, Tone.Ink_, true);
+        title.ToolTip = name;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         title.VerticalAlignment = VerticalAlignment.Center;
-        Ui.Ids(title, "txtName_" + id, name);
-        string nodeName = MainWindow.Current.NodeName(config.S("nodeId"));
-        TextBlock node = Ui.Text(nodeName, 12, Tone.Muted);
+        head.Children.Add(title);
+        Cell(row, head, 0);
+        TextBlock node = Ui.Text(MainWindow.Current.NodeName(config.S("nodeId")), 13, Tone.Muted);
+        node.ToolTip = node.Text;
         node.TextTrimming = TextTrimming.CharacterEllipsis;
-        node.ToolTip = nodeName;
-        head.Children.Add(new StackPanel { Children = { title, node } });
-        body.Children.Add(head);
-
-        List<JsonObject> bound = snapshot.Relay.Arr("accounts").Where(a => a.S("workspace") == id).ToList(); // 绑定的 Claude 账号
-        if (bound.Count == 0)
+        node.Margin = new Thickness(0, 0, 12, 0);
+        Cell(row, node, 1);
+        (string state, Tone tone) = open ? Snapshot.Describe(session) : ("未打开", Tone.Idle);
+        Border pill = Kit.Pill(state, tone);
+        pill.HorizontalAlignment = HorizontalAlignment.Left;
+        Cell(row, pill, 2);
+        string authorization = Snapshot.Authorization(verdict);
+        Cell(row, Ui.Text(authorization, 13, authorization == "已授权" ? Tone.Ok : Tone.Muted), 3);
+        StackPanel actions = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        Button browser = Ui.Button(open ? session.S("state") == "Open" ? "进入浏览器" : "查看检测" : "打开浏览器",
+            "btnBrowser_" + id, async (_, _) => await MainWindow.Current.EnterAsync(id));
+        browser.IsEnabled = open || safe && MainWindow.Current.CanOpenBrowser(id);
+        browser.Height = 34;
+        browser.ToolTip = open ? "切换会话，不再检测" : "新开时检查 Claude 环境";
+        actions.Children.Add(browser);
+        actions.Children.Add(Ui.Button("详情", "card_" + id, (_, _) => MainWindow.Current.OpenAccount(id), "GhostButton"));
+        Cell(row, actions, 4);
+        StackPanel body = new() { Children = { row } };
+        if (!compact)
         {
-            body.Children.Add(Ui.Text("登录后显示额度", 13, Tone.Faint));
-        }
-
-        for (int i = 0; i < Math.Min(bound.Count, 1); i++)
-        {
-            StackPanel block = Quota.Block(bound[i], Quota.Of(id, bound[i].S("name")), false, compact: true); // 额度（紧凑：一窗口一行）
-            block.Margin = new Thickness(0, i == 0 ? 0 : 8, 0, 0);
-            body.Children.Add(block);
-        }
-
-        string light = ReadyLogic.CardLight(verdict, protectedOk); // 灯（防护没过不亮绿）
-        string state = ReadyLogic.CardState(verdict, light, protectedOk, open); // 一句现状
-        DockPanel foot = new() { Margin = new Thickness(0, 12, 0, 0) }; // 底部：灯 + 现状（右边给浏览器按钮留位置）
-        Border buttonSlot = new() { Width = BrowserSlot, Height = 32 }; // 浏览器按钮的位置
-        DockPanel.SetDock(buttonSlot, Dock.Right);
-        foot.Children.Add(buttonSlot);
-        Border pill = Kit.Pill(!protectedOk ? "已锁定" : ReadyLogic.LightWord(light), !protectedOk ? Tone.Idle : light switch { ReadyLogic.Green => Tone.Ok, ReadyLogic.Red => Tone.Bad, _ => Tone.Warn }); // 灯胶囊
-        pill.VerticalAlignment = VerticalAlignment.Center;
-        Ui.Ids(pill, "pill_" + id, $"{name}：{ReadyLogic.LightWord(light)}");
-        DockPanel.SetDock(pill, Dock.Left);
-        foot.Children.Add(pill);
-        TextBlock stateLine = Ui.Text(state, 12, light == ReadyLogic.Red ? Tone.Bad : Tone.Muted); // 现状
-        stateLine.TextTrimming = TextTrimming.CharacterEllipsis;
-        stateLine.VerticalAlignment = VerticalAlignment.Center;
-        stateLine.Margin = new Thickness(8, 0, 8, 0);
-        stateLine.ToolTip = state;
-        Ui.Ids(stateLine, "txtNext_" + id, state);
-        foot.Children.Add(stateLine);
-        body.Children.Add(foot);
-
-        Border card = Blocks.Card(body, "cardBody_" + id); // 卡片外观
-        card.Margin = new Thickness(0); // 间距放在外层，焦点环才贴着卡片
-        card.Padding = new Thickness(16);
-        card.CornerRadius = new CornerRadius(16);
-        Interact.Hover(card);
-        Button details = new() { Content = card, Style = (Style)Application.Current.FindResource("CardButton") }; // 整卡是一个按钮
-        Ui.Ids(details, "card_" + id, name);
-        details.Click += (_, _) => MainWindow.Current.OpenAccount(id);
-        Grid cell = new(); // 整卡按钮 + 锁死遮罩 + 盖在上面的开关和浏览器按钮
-        cell.Children.Add(details);
-        string why = snapshot.Status.O("lastStops").O(id).S("reason"); // 锁死原因
-        LockFx.Veil("list_" + id, fused, why.Length > 0 ? why : "出口变了，确认后才能重新打开", cell, 1, "veil_" + id); // 整卡锁定
-
-        bool enabled = verdict.B("enabled"); // 账号开着
-        ActionSwitch enable = new()
-        {
-            IsChecked = enabled, Style = (Style)Application.Current.FindResource("SwitchCheck"),
-            VerticalAlignment = VerticalAlignment.Center,
-        }; // 启用开关（放在和头像一样高的格子里居中，跟名字对齐）
-        string lockReason = ReadyLogic.EnableLock(verdict, protectedOk, fused); // 开不了的原因
-        Interact.SetLocked(enable, lockReason.Length > 0);
-        Interact.SetLockedReason(enable, lockReason);
-        enable.ToolTip = enabled ? "已启用：反代在用这个账号的额度。点一下停用" : lockReason.Length > 0 ? lockReason : "启用：反代开始用这个账号的额度";
-        enable.Click += async (_, _) => await SetEnabledAsync(id, enable);
-        Ui.Ids(enable, "swCard_" + id, name + " 启用开关");
-        cell.Children.Add(new Grid
-        {
-            Height = 32, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 16, 16, 0), Children = { enable },
-        });
-
-        Button browser = Kit.Button("", open ? "回到浏览器" : "打开浏览器", "btnBrowser_" + id, async (_, _) =>
-        {
-            if (Snapshot.HasBrowser(MainWindow.Current.Latest?.Session(id)))
+            DockPanel options = new() { Margin = new Thickness(16, 0, 16, 12) };
+            ActionSwitch enabled = new() { IsChecked = verdict.B("enabled"), Style = (Style)Application.Current.FindResource("SwitchCheck") };
+            string reason = ReadyLogic.EnableLock(verdict, safe, fused);
+            Interact.SetLocked(enabled, reason.Length > 0);
+            Interact.SetLockedReason(enabled, reason);
+            enabled.ToolTip = reason.Length > 0 ? reason : "允许反代使用这个账号";
+            enabled.Click += async (_, _) => await SetEnabledAsync(id, enabled);
+            Ui.Ids(enabled, "swCard_" + id, name + " 启用开关");
+            DockPanel.SetDock(enabled, Dock.Right);
+            options.Children.Add(enabled);
+            TextBlock label = Ui.Text("启用账号", 13, Tone.Muted);
+            label.Margin = new Thickness(12, 0, 8, 0);
+            label.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(label, Dock.Right);
+            options.Children.Add(label);
+            JsonObject? bound = snapshot.Relay.Arr("accounts").FirstOrDefault(a => a.S("workspace") == id);
+            if (bound is not null)
             {
-                MainWindow.Current.ShowBrowser(id);
-                return;
+                options.Children.Add(Quota.Block(bound, Quota.Of(id, bound.S("name")), false, compact: true));
             }
-
-            await MainWindow.Current.EnterAsync(id);
-        }, "GhostButton"); // 打开 / 回到浏览器
-        browser.HorizontalAlignment = HorizontalAlignment.Right;
-        browser.VerticalAlignment = VerticalAlignment.Bottom;
-        browser.Margin = new Thickness(0, 0, 8, 12);
-        browser.IsEnabled = protectedOk && !fused;
-        ToolTipService.SetShowOnDisabled(browser, true);
-        browser.ToolTip = open ? "浏览器开着：回到它" : !protectedOk ? "先在首页打开「环境防护」，全部通过后才能打开浏览器"
-            : fused ? "出口变了：先进详情确认" : "先检测这个账号的线路、出口和 Claude 环境，全部通过才放行";
-        cell.Children.Add(browser);
-        return cell;
+            else
+            {
+                TextBlock issue = Ui.Text(problems.FirstOrDefault() ?? "尚未关联反代账号", 13, problems.Count > 0 ? Tone.Warn : Tone.Muted);
+                issue.TextWrapping = TextWrapping.Wrap;
+                options.Children.Add(issue);
+            }
+            body.Children.Add(options);
+        }
+        Border result = Blocks.Card(body, "cardBody_" + id, name);
+        result.Padding = new Thickness(0);
+        result.Margin = new Thickness(0, 0, 0, 4);
+        result.Tag = id;
+        return result;
     }
 
     /// <summary>卡片上的启用开关：发给 Guard，照 Guard 的话提示；结果以下一轮快照为准（失败时重画退回真实状态）。</summary>

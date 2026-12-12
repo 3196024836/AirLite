@@ -1,4 +1,4 @@
-﻿<Window x:Class="AirLite.Gui.MainWindow"
+<Window x:Class="AirLite.Gui.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="AirLite 控制台" Width="1240" Height="800" MinWidth="960" MinHeight="620"
@@ -6,44 +6,31 @@
         FontFamily="{DynamicResource FontText}" FontSize="{DynamicResource FsBody}"
         TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
         AutomationProperties.AutomationId="winMain" AutomationProperties.Name="AirLite 控制台">
-    <Grid>
+    <Grid Background="{DynamicResource BgBrush}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="{DynamicResource RailWidth}" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- 左栏：品牌、导航（图标 + 文字，滑动指示条）、深浅切换、设置、Guard 连接 -->
+        <!-- 左栏：品牌、导航、打开的浏览器、设置 -->
         <Border Background="{DynamicResource ChromeBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,1,0">
             <Grid>
-                <DockPanel x:Name="RailDock" LastChildFill="False" Margin="12,0">
-                    <StackPanel x:Name="BrandRow" DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,16,0,16">
-                        <Image Width="28" Height="28" Source="{StaticResource BrandMark}"
+                <DockPanel x:Name="RailDock" LastChildFill="True" Margin="12,0">
+                    <StackPanel x:Name="BrandRow" DockPanel.Dock="Top" Orientation="Horizontal" Margin="12,24,0,24">
+                        <Image Width="36" Height="36" Source="{StaticResource BrandMark}"
                                AutomationProperties.AutomationId="imgBrand" AutomationProperties.Name="AirLite" />
-                        <TextBlock x:Name="BrandName" Text="AirLite" FontSize="16" FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center" />
-                        <!-- 实时保护指示：只在有浏览器开着时出现。盾牌常亮，每 2.4 秒从盾牌荡出一圈雷达波（像声呐在扫）；减少动效时只留常亮的盾牌 -->
-                        <Grid x:Name="GuardMark" Width="14" Height="14" Margin="8,0,0,0" VerticalAlignment="Center"
-                              Visibility="Collapsed" ToolTip="实时保护中：浏览器开着，专属线路在守着"
-                              AutomationProperties.AutomationId="markGuard" AutomationProperties.Name="实时保护">
-                            <Ellipse x:Name="GuardWave" Stroke="{DynamicResource OkBrush}" StrokeThickness="1.5" Opacity="0"
-                                     RenderTransformOrigin="0.5,0.5" IsHitTestVisible="False">
-                                <Ellipse.RenderTransform>
-                                    <ScaleTransform x:Name="GuardWaveScale" />
-                                </Ellipse.RenderTransform>
-                            </Ellipse>
-                            <Viewbox>
-                                <Path Data="{StaticResource IcShieldCheck}" Fill="{DynamicResource OkBrush}" Width="24" Height="24" Stretch="Uniform" />
-                            </Viewbox>
-                        </Grid>
+                        <TextBlock x:Name="BrandName" Text="AirLite" FontSize="22" FontWeight="Bold" Margin="12,0,0,0" VerticalAlignment="Center" />
                     </StackPanel>
                     <StackPanel x:Name="NavPanel" DockPanel.Dock="Top" />
-                    <StackPanel x:Name="ConnectionRow" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="8,8,0,16">
-                        <Ellipse x:Name="DotConnection" Width="7" Height="7" Fill="{DynamicResource IdleBrush}" VerticalAlignment="Center"
-                                 AutomationProperties.AutomationId="dotConnection" AutomationProperties.Name="Guard 连接" />
-                        <TextBlock x:Name="TxtConnection" Text="正在连接 Guard…" FontSize="{DynamicResource FsCap}" Foreground="{DynamicResource MutedBrush}"
-                                   Margin="8,0,0,0" VerticalAlignment="Center"
-                                   AutomationProperties.AutomationId="txtConnection" AutomationProperties.Name="连接状态" />
-                    </StackPanel>
-                    <StackPanel x:Name="RailBottom" DockPanel.Dock="Bottom" />
+                    <StackPanel x:Name="RailBottom" DockPanel.Dock="Bottom" Margin="0,0,0,16" />
+                    <DockPanel x:Name="SessionPanel" Margin="0,24,0,12" Visibility="Collapsed">
+                        <Border DockPanel.Dock="Top" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource LineBrush}" Margin="12,0,12,8">
+                            <TextBlock x:Name="SessionTitle" Foreground="{DynamicResource MutedBrush}" Margin="0,16,0,8" FontSize="13" />
+                        </Border>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="SessionList" />
+                        </ScrollViewer>
+                    </DockPanel>
                 </DockPanel>
                 <!-- 选中指示条：3×20，跟着选中的导航按钮滑动 -->
                 <Canvas IsHitTestVisible="False">
@@ -59,23 +46,24 @@
 
         <DockPanel Grid.Column="1">
             <!-- 顶栏：页面标题 + 环境状态胶囊 + 全部停止 -->
-            <Border DockPanel.Dock="Top" Height="{DynamicResource TopHeight}" Background="{DynamicResource ChromeBrush}"
-                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1" Padding="24,0,16,0">
+            <Border DockPanel.Dock="Top" Height="{DynamicResource TopHeight}" Padding="32,0" MaxWidth="1456">
                 <DockPanel>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel x:Name="TopActions" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="EnvPill" Style="{StaticResource GhostButton}" Margin="0,0,8,0" Click="OnEnvPill"
                                 AutomationProperties.AutomationId="pillEnv" AutomationProperties.Name="环境状态">
                             <StackPanel Orientation="Horizontal">
                                 <Ellipse x:Name="EnvDot" Width="8" Height="8" Fill="{DynamicResource IdleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                <TextBlock x:Name="EnvText" Text="正在检测环境" VerticalAlignment="Center"
+                                <TextBlock x:Name="EnvText" MaxWidth="220" TextTrimming="CharacterEllipsis" Text="正在检测环境" VerticalAlignment="Center"
                                            AutomationProperties.AutomationId="txtEnvTop" AutomationProperties.Name="环境状态" />
                             </StackPanel>
                         </Button>
-                        <Button x:Name="BtnStopAll" Content="&#xE7E8;" Style="{StaticResource IconButton}" Foreground="{DynamicResource BadBrush}"
+                        <Button x:Name="BtnStopAll" Content="全部停止" Style="{StaticResource GhostButton}" Foreground="{DynamicResource MutedBrush}"
                                 ToolTip="全部停止：立刻关掉所有浏览器和专属线路"
                                 AutomationProperties.AutomationId="btnStopAll" AutomationProperties.Name="全部停止" Click="OnStopAll" />
                     </StackPanel>
-                    <TextBlock x:Name="TxtPageTitle" FontSize="{DynamicResource FsTitle}" FontWeight="SemiBold" VerticalAlignment="Center"
+                    <Button x:Name="BackAccounts" DockPanel.Dock="Left" Content="←  返回账号列表" Style="{StaticResource GhostButton}"
+                            Margin="0,0,12,0" Visibility="Collapsed" VerticalAlignment="Center" Click="OnBackAccounts" />
+                    <TextBlock x:Name="TxtPageTitle" TextTrimming="CharacterEllipsis" FontSize="{DynamicResource FsTitle}" FontWeight="SemiBold" VerticalAlignment="Center"
                                AutomationProperties.AutomationId="txtPageTitle" AutomationProperties.Name="页面标题" />
                 </DockPanel>
             </Border>
@@ -127,26 +115,6 @@
                     </DockPanel>
                 </Border>
             </StackPanel>
-
-            <!-- 状态栏：环境、反代、浏览器数；右边 Guard -->
-            <Border DockPanel.Dock="Bottom" Height="{DynamicResource StatusHeight}" Background="{DynamicResource ChromeBrush}"
-                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0" Padding="16,0">
-                <DockPanel TextBlock.FontSize="{DynamicResource FsCap}" TextBlock.Foreground="{DynamicResource MutedBrush}">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="StatusGuardDot" Width="6" Height="6" Fill="{DynamicResource IdleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                        <TextBlock x:Name="StatusGuard" Text="Guard 连接中" />
-                    </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="StatusEnvDot" Width="6" Height="6" Fill="{DynamicResource IdleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                        <TextBlock x:Name="StatusEnv" Text="环境检测中" Margin="0,0,16,0"
-                                   AutomationProperties.AutomationId="txtStatusEnv" AutomationProperties.Name="环境" />
-                        <TextBlock x:Name="StatusRelay" Text="反代 —" Margin="0,0,16,0"
-                                   AutomationProperties.AutomationId="txtStatusRelay" AutomationProperties.Name="反代" />
-                        <TextBlock x:Name="StatusBrowsers" Text="浏览器 0 个开着"
-                                   AutomationProperties.AutomationId="txtStatusBrowsers" AutomationProperties.Name="浏览器" />
-                    </StackPanel>
-                </DockPanel>
-            </Border>
 
             <!-- 内容区：进入页常驻（浏览器容器挂在它里面），其它页面放在页面区 -->
             <Grid x:Name="ContentArea" Background="{DynamicResource BgBrush}">

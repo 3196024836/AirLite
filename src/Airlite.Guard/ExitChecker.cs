@@ -94,6 +94,20 @@ internal sealed class ExitChecker : IDisposable
             first.Timezone ?? second.Timezone);
     }
 
+    /// <summary>固定模式的订阅筛选：先核对两个独立站点，稍后再用新连接复测。</summary>
+    internal ExitInfo SampleFixed(TimeSpan timeout, CancellationToken cancel)
+    {
+        ExitInfo baseline = Full(timeout);
+        if (cancel.WaitHandle.WaitOne(650)) throw new OperationCanceledException(cancel);
+        RequireStable(baseline.Ip, Probe(timeout).Ip);
+        return baseline;
+    }
+
+    internal static void RequireStable(string expected, string actual)
+    {
+        if (expected != actual) throw new ExitMismatchException($"出口 IP 发生变化：{expected} → {actual}，不适合固定模式");
+    }
+
     /// <summary>问一个端点。</summary>
     /// <param name="endpoint">端点。</param>
     /// <param name="timeout">超时。</param>

@@ -123,7 +123,7 @@ internal static class ReadyLogic
         return AccountKey(account) switch
         {
             "none" or "checking" => "",
-            "login" => "还没登录 Claude：点下面第 ① 步「登录 Claude」，在弹出的浏览器里登录这个账号。",
+            "login" => "反代还没关联账号。只用网页可以直接打开浏览器；需要反代时点「关联反代账号」。",
             "authorize" => "还没授权反代：点下面第 ② 步「授权反代」，授权后这个账号才能走反代。",
             "node" => text + "。在「节点和出口」里选一个节点并保存。",
             "confirmExit" => text + "。",

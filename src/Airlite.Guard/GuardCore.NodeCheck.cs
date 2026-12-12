@@ -1,5 +1,6 @@
 ﻿// GuardCore.NodeCheck.cs — 节点完整检测（v0.5）：每个节点临时开一个隔离环境（自己的 Mihomo + 后台无窗口浏览器、全新资料目录），
 // 走完和进账号一样的检测流水线（规则 → 网卡 → 线路 → 出口 → Claude 检测页全部项目），测完整个目录删掉。
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Airlite.Core.Lines;
 
@@ -15,18 +16,40 @@ internal sealed partial class GuardCore
     /// <summary>同时检测的节点数上限（每个要一个 Mihomo 和一个后台浏览器内核，约 400 MB 内存）。</summary>
     internal const int NodeCheckParallelMax = 6;
 
-    /// <summary>实际同时检测的节点数：按本机核数和内存算，跟账号视图槽位无关（节点检测走公共路径槽位 0）。</summary>
-    private static int NodeCheckParallel { get; } = NodeCheckParallelFor(Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+    private const long NodeBudget = 400L << 20; // 一个浏览器内核和线路的内存预算
+    private const long SystemReserve = 1L << 30; // 给系统和前台应用留出 1 GiB
+    private int nodeCheckParallel = 2; // 只在每轮开头采样；本轮收尾和重试沿用
 
-    /// <summary>按机器配置算节点检测并发数：每 2 个逻辑核、每 2 GB 内存各够 1 个，取小的，夹在 [2, NodeCheckParallelMax]。</summary>
+    /// <summary>Windows MEMORYSTATUSEX，只读取可用物理内存；其余字段保留 ABI 空间。</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    private struct MemoryStatus
+    {
+        [FieldOffset(0)] public uint Length; // 结构字节数
+        [FieldOffset(16)] public long AvailablePhysical; // 可用物理内存字节数
+    }
+
+    /// <summary>查询系统当前的内存状态。</summary>
+    /// <param name="status">长度已设置的内存状态。</param>
+    /// <returns>查询是否成功。</returns>
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+    /// <summary>采样系统可用物理内存，不把 Guard 的 GC 堆预算当成全机内存。</summary>
+    /// <returns>字节数；查询失败返回零。</returns>
+    internal static long AvailablePhysicalBytes()
+    {
+        MemoryStatus status = new() { Length = (uint)Marshal.SizeOf<MemoryStatus>() }; // 本轮快照
+        return GlobalMemoryStatusEx(ref status) ? status.AvailablePhysical : 0;
+    }
+
+    /// <summary>每两核一个槽位，同时受本轮可用内存限制。</summary>
     /// <param name="cores">逻辑核数。</param>
-    /// <param name="memoryBytes">物理内存字节数（读不到为 0 或负数）。</param>
-    /// <returns>并发数。</returns>
+    /// <param name="memoryBytes">当前可用物理内存字节数。</param>
+    /// <returns>并发数，范围 2 到 6。</returns>
     internal static int NodeCheckParallelFor(int cores, long memoryBytes)
     {
-        long byMemory = memoryBytes > 0 ? memoryBytes / (2L << 30) : 2; // 内存够几个
-        long count = Math.Min(cores / 2, byMemory); // 核数和内存取小
-        return (int)Math.Clamp(count, 2, NodeCheckParallelMax);
+        long byMemory = (Math.Max(memoryBytes, SystemReserve) - SystemReserve) / NodeBudget; // 扣除系统余量
+        return (int)Math.Clamp(Math.Min(cores / 2, byMemory), 2, NodeCheckParallelMax);
     }
 
     /// <summary>槽位被占满时多久再试（毫秒）。</summary>
@@ -36,7 +59,7 @@ internal sealed partial class GuardCore
     private static readonly HashSet<string> NodeFaultKinds = ["claude-check", "verify", "path", "exit-ip", "exit-changed", "node-down", "process"];
 
     /// <summary>排队等测的节点（id、名字），受 sync 保护。</summary>
-    private readonly List<(string NodeId, string Name, string Version, int Attempt)> nodeQueue = [];
+    private readonly List<(string NodeId, string Name, string Version, int Attempt, long ReadyAt)> nodeQueue = [];
 
     /// <summary>正在测的检测会话 id → 节点名字，受 sync 保护。</summary>
     private readonly Dictionary<string, string> nodeActive = [];
@@ -56,7 +79,7 @@ internal sealed partial class GuardCore
     /// <summary>排队的节点为什么还没开始（槽位满等，null = 没在等），受 sync 保护。</summary>
     private string? nodeWaiting;
 
-    /// <summary>槽位满时的重试定时器。</summary>
+    /// <summary>槽位满或等待短暂故障恢复时的单次唤醒定时器。</summary>
     private Timer? nodeRetry;
 
     /// <summary>检测会话的临时目录根。</summary>
@@ -106,10 +129,14 @@ internal sealed partial class GuardCore
             nodeWaiting = null;
             foreach ((string id, string name, string _, string version) in WithChainFronts(targets))
             {
-                nodeQueue.Add((id, name, version, 1));
+                nodeQueue.Add((id, name, version, 1, 0));
             }
 
-            Log.Write($"节点完整检测开始：{nodeQueue.Count} 个节点，同时测 {NodeCheckParallel} 个");
+            long available = AvailablePhysicalBytes(); // 只采一次，日志和调度使用相同数据
+            int cores = Environment.ProcessorCount;
+            nodeCheckParallel = NodeCheckParallelFor(cores, available);
+            Log.Write($"节点完整检测开始：{nodeQueue.Count} 个节点，同时测 {nodeCheckParallel} 个"
+                + $"（{cores} 逻辑核，每 2 核一个；可用物理内存 {available >> 20} MiB，预留 {SystemReserve >> 20} MiB，每个 {NodeBudget >> 20} MiB，范围 2–{NodeCheckParallelMax}）");
             PumpNodeChecksLocked();
             return new JsonObject { ["total"] = nodeTotal };
         }
@@ -193,7 +220,12 @@ internal sealed partial class GuardCore
         }; // 记录
         if (exit is not null)
         {
-            record["exit"] = new JsonObject { ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn };
+            JsonObject endpoint = new() { ["ip"] = exit.Ip, ["country"] = exit.Country, ["asn"] = exit.Asn }; // 只记通过的时区
+            if (state == "passed" && ZonePolicy.Valid(exit.Timezone))
+            {
+                endpoint["timezone"] = exit.Timezone;
+            }
+            record["exit"] = endpoint;
         }
 
         return record;
@@ -253,6 +285,31 @@ internal sealed partial class GuardCore
     private static JsonObject PlanItem(string id, string title, string state, string evidence) =>
         new() { ["id"] = id, ["title"] = title, ["state"] = state, ["evidence"] = evidence };
 
+    internal JsonObject ChangeSettings(JsonObject changes)
+    {
+        lock (sync)
+        {
+            if (changes["defaultExitPolicy"]?.GetValue<string>() is not { } mode || mode == Settings.ExitPolicy)
+                return Settings.Set(changes);
+            if (nodeQueue.Count > 0 || nodeActive.Count > 0 || sessions.Values.Any(s => s.Probe))
+                throw new InvalidOperationException("正在检测，请等本轮结束后再切换出口模式。");
+            if (sessions.Values.Any(s => !s.LineOnly && s.State != GuardState.Locked))
+                throw new InvalidOperationException("请先关闭打开的浏览器，再切换所有账号的出口模式。");
+            JsonObject saved = Settings.Set(changes);
+            foreach (Session session in sessions.Values.ToArray())
+            {
+                if (session.LineOnly && !session.NeedsAck) CloseSessionLocked(session, "出口模式已切换，重新连接线路");
+                else
+                {
+                    session.Config["exitPolicy"] = mode;
+                    session.CandidateExit = null;
+                }
+            }
+            ChangeFeed.Bump();
+            return saved;
+        }
+    }
+
     /// <summary>账号只能选合格的固定节点（建账号、换节点时 Guard 复核，界面过滤之外再挡一道）。</summary>
     /// <param name="nodeId">要选的节点 id；空 = 没选，不检查。</param>
     public void RequireQualifiedNode(string? nodeId)
@@ -277,6 +334,30 @@ internal sealed partial class GuardCore
         !NodeKinds.IsPolicy(node["type"]?.GetValue<string>(), node["name"]?.GetValue<string>())
         && node["check"]?["state"]?.GetValue<string>() == "passed";
 
+    /// <summary>环境停用和服务退出都要撤销排队与重试；已进入回调的定时器拿到锁后也只能看到空队列。</summary>
+    /// <param name="why">中断原因。</param>
+    private void StopNodeQueueLocked(string why)
+    {
+        if (nodeQueue.Count > 0 || nodeActive.Count > 0) nodeAborted = why;
+        nodeQueue.Clear();
+        nodeRetry?.Dispose();
+        nodeRetry = null;
+    }
+
+    /// <summary>重试只唤醒一次，不占用检测槽位；取消本轮时由 StopEnvironmentLocked 一并释放。</summary>
+    /// <param name="delayMs">距离下次调度的毫秒数。</param>
+    private void WakeNodeQueueLocked(int delayMs)
+    {
+        nodeRetry ??= new Timer(_ =>
+        {
+            lock (sync)
+            {
+                PumpNodeChecksLocked();
+            }
+        });
+        nodeRetry.Change(delayMs, Timeout.Infinite);
+    }
+
     /// <summary>按队列开检测会话，直到并发上限或槽位用完（调用方持有 sync）。</summary>
     private void PumpNodeChecksLocked()
     {
@@ -297,15 +378,19 @@ internal sealed partial class GuardCore
             return;
         }
 
-        while (nodeActive.Count < NodeCheckParallel && nodeQueue.Count > 0)
+        while (nodeActive.Count < nodeCheckParallel && nodeQueue.Count > 0)
         {
-            int next = nodeQueue.FindIndex(q => !FrontPendingLocked(q.NodeId)); // 第一个前置链路已测完的节点
+            long now = Environment.TickCount64;
+            int next = nodeQueue.FindIndex(q => q.ReadyAt <= now && !FrontPendingLocked(q.NodeId));
             if (next < 0)
             {
-                return; // 剩下的都在等前置节点：前置测完（会话关掉）会再次进来
+                // 等前置的由前置完成时唤醒；重试冷却中的只在最早到期时唤醒。
+                long due = nodeQueue.Where(q => q.ReadyAt > now).Select(q => q.ReadyAt).DefaultIfEmpty().Min();
+                if (due > now) WakeNodeQueueLocked((int)(due - now));
+                return;
             }
 
-            (string nodeId, string name, string version, int attempt) = nodeQueue[next];
+            (string nodeId, string name, string version, int attempt, _) = nodeQueue[next];
             string id = $"nodecheck-{RandomToken(10)}"; // 检测会话 id（不是账号）
             JsonObject config = new()
             {
@@ -313,7 +398,7 @@ internal sealed partial class GuardCore
                 ["name"] = $"节点检测：{name}",
                 ["nodeId"] = nodeId,
                 ["nodeVersion"] = version,
-                ["exitPolicy"] = "fixed-ip",
+                ["exitPolicy"] = Settings.ExitPolicy,
                 ["attempt"] = attempt,
             }; // 临时配置（只在内存里）
             try
@@ -324,14 +409,7 @@ internal sealed partial class GuardCore
             {
                 nodeWaiting = error.Message;
                 Log.Write($"节点检测暂时开不了（{error.Message}），{NodeCheckRetryMs / 1000} 秒后再试");
-                nodeRetry?.Dispose();
-                nodeRetry = new Timer(_ =>
-                {
-                    lock (sync)
-                    {
-                        PumpNodeChecksLocked();
-                    }
-                }, null, NodeCheckRetryMs, Timeout.Infinite);
+                WakeNodeQueueLocked(NodeCheckRetryMs);
                 return;
             }
 
@@ -371,16 +449,27 @@ internal sealed partial class GuardCore
             (items, claudePassed, recordKind, recordWhy) = ApplyChain(items, claudePassed, kind, why, front.Name, front.Check, session.Exit);
         }
 
-        JsonObject record = NodeCheckRecord(claudePassed, items, recordKind, recordWhy, session.Exit, session.ClaudeScore); // 结论
+        ExitInfo? verified = session.Exit is { } endpoint ? endpoint with { Timezone = session.BrowserZoneIp == endpoint.Ip ? session.BrowserZone : null } : null;
+        JsonObject record = NodeCheckRecord(claudePassed, items, recordKind, recordWhy, verified, session.ClaudeScore); // 结论
+        if (session.Config["exitPolicy"]?.GetValue<string>() == "fixed-ip")
+        {
+            if (record["state"]!.GetValue<string>() == "passed")
+            {
+                record["stableIp"] = true;
+                record["reason"] = "三个独立请求的出口 IP 一致，Claude 检测通过；运行中持续核对";
+            }
+            else if (recordKind is "exit-ip" or "exit-changed") record["unstable"] = true;
+        }
         record["steps"] = StepsJson(session);
         int attempt = session.Config["attempt"]?.GetValue<int>() ?? 1; // 第几次测
         string nodeId = session.Config["nodeId"]!.GetValue<string>(); // 节点
         if (nodeAborted is null && record["state"]!.GetValue<string>() != "passed" && attempt < NodeCheckAttempts && Transient(recordKind, claudePassed))
         {
-            // 一时的网络问题（握手失败、超时、读不到检测页）不算节点不合格：排到队首重测，最多测 NodeCheckAttempts 次
+            // 短暂故障时不要在同一波错误里耗尽三次机会。其他节点可继续测，前置依赖仍然有效。
+            int delay = attempt == 1 ? 1500 : 4500;
             nodeQueue.Insert(0, (nodeId, session.Config["name"]!.GetValue<string>()["节点检测：".Length..],
-                session.Config["nodeVersion"]?.GetValue<string>() ?? "", attempt + 1));
-            Log.Write($"节点检测 {session.Config["name"]}：第 {attempt} 次没测成（{recordWhy}），重测");
+                session.Config["nodeVersion"]?.GetValue<string>() ?? "", attempt + 1, Environment.TickCount64 + delay));
+            Log.Write($"节点检测 {session.Config["name"]}：第 {attempt} 次没测成（{recordWhy}），{delay} ms 后重测");
             return;
         }
 
@@ -422,13 +511,13 @@ internal sealed partial class GuardCore
     /// <summary>一次节点检测最多测几次（一时的网络问题会重测）。</summary>
     internal const int NodeCheckAttempts = 3;
 
-    /// <summary>这次没过是不是一时的网络问题（值得重测）：线路握手 / 超时 / 节点一时查不到出口 / 检测页没读全 / 出口端点结果不一致。
+    /// <summary>这次没过是不是一时的网络问题（值得重测）：线路握手 / 超时 / 节点一时查不到出口 / 检测页没读全。出口不稳定是固定模式的明确失败，不能靠重试碰巧通过。
     /// 检测页明确判了不通过（分数低、地区受限、泄露等）不重测。</summary>
     /// <param name="kind">原因代号。</param>
     /// <param name="claudePassed">检测页结论。</param>
     /// <returns>是否重测。</returns>
     internal static bool Transient(string? kind, bool? claudePassed) =>
-        kind is "verify" or "node-down" or "process" or "exit-ip" || kind == "claude-check" && claudePassed is null;
+        kind is "verify" or "node-down" or "process" || kind == "claude-check" && claudePassed is null;
 
     /// <summary>基础检测各步骤（规则、网卡、线路、出口、Claude）的状态和说明，节点结论里一起记下，界面逐项显示。</summary>
     /// <param name="session">会话。</param>
@@ -444,7 +533,7 @@ internal sealed partial class GuardCore
         nodeActive.Remove(session.Id);
         nodeActiveNodes.Remove(session.Id);
         nodeCleaning.Add(session.Id);
-        ThreadPool.QueueUserWorkItem(_ =>
+        _ = Task.Run(async () =>
         {
             Task closing; // 浏览器收尾任务
             lock (sync)
@@ -452,14 +541,21 @@ internal sealed partial class GuardCore
                 closing = closingTasks.GetValueOrDefault(session.Id) ?? Task.CompletedTask;
             }
 
-            closing.ContinueWith(_ => { }).Wait(GracefulCloseMs + 5_000);
+            try
+            {
+                await closing.ConfigureAwait(false); // 不占着线程池工作线程等另一个任务
+            }
+            catch (Exception error)
+            {
+                Log.Write($"临时浏览器收尾异常：{Log.Redact(error.Message)}");
+            }
             lock (sync)
             {
                 closingTasks.Remove(session.Id);
                 PumpNodeChecksLocked(); // 先放下一个开测：删目录可能要等句柄释放，不能拖住队列
             }
 
-            DeleteDirRetry(SessionDir(session)); // 每个检测会话的目录各不相同，和新开的会话互不干扰
+            await DeleteDirRetryAsync(SessionDir(session)).ConfigureAwait(false); // 每个检测会话的目录各不相同，和新开的会话互不干扰
             lock (sync)
             {
                 nodeCleaning.Remove(session.Id);
@@ -527,14 +623,18 @@ internal sealed partial class GuardCore
 
         foreach (string dir in Directory.GetDirectories(NodeCheckRoot).Where(d => !nodeCleaning.Contains(Path.GetFileName(d))))
         {
-            DeleteDirRetry(dir, patienceMs: 0);
+            DeleteDirOnce(dir);
         }
     }
+
+    /// <summary>持锁清理上轮残留时只尝试一次，不在锁内等文件句柄。</summary>
+    /// <param name="dir">临时目录。</param>
+    private static void DeleteDirOnce(string dir) => DeleteDirRetryAsync(dir, 0).GetAwaiter().GetResult();
 
     /// <summary>删目录，被占用时按时间重试：浏览器内核、Mihomo 刚退出时，文件句柄可能还被杀毒软件等占着，机器忙时要好几秒。</summary>
     /// <param name="dir">目录。</param>
     /// <param name="patienceMs">最多等多久（毫秒）；0 = 只试一次。</param>
-    private static void DeleteDirRetry(string dir, int patienceMs = 30_000)
+    private static async Task DeleteDirRetryAsync(string dir, int patienceMs = 30_000)
     {
         long deadline = Environment.TickCount64 + patienceMs; // 截止时刻
         while (Directory.Exists(dir))
@@ -551,7 +651,7 @@ internal sealed partial class GuardCore
                     return;
                 }
 
-                Thread.Sleep(500);
+                await Task.Delay(500).ConfigureAwait(false);
             }
         }
     }

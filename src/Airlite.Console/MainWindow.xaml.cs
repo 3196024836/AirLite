@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -33,7 +33,7 @@ public partial class MainWindow : Window
     internal static MainWindow Current { get; private set; } = null!;
 
     /// <summary>页面表：键、标题、图标、页面对象、是否在左栏显示。</summary>
-    private readonly List<(string Key, string Title, string Glyph, UserControl Page, bool InNav)> pages = []; // 页面表
+    private readonly List<(string Key, string Title, string Glyph, Lazy<UserControl> Page, bool InNav)> pages = []; // 页面表
 
     /// <summary>隐藏页面高亮哪个导航。</summary>
     private static readonly Dictionary<string, string> NavOf = new() { ["account"] = "accounts", ["enter"] = "accounts", ["new"] = "accounts", ["migrate"] = "settings", ["backup"] = "settings" }; // 隐藏页归属
@@ -98,21 +98,13 @@ public partial class MainWindow : Window
     /// <summary>当前提示属于哪个页面（发出提示时的页面键）；换页时别的页面的提示被清掉。</summary>
     private string infoOwner = ""; // 提示所属页面
 
-    /// <summary>实时保护指示（左栏品牌旁的小盾牌）的雷达波循环（横向放大、纵向放大、淡出各一支）；只在有浏览器开着时跑。</summary>
-    private Loop[] guardRadar = []; // 雷达波循环
-
-    /// <summary>雷达波扩到最大的倍数（14px 盾牌 → 约 34px 的圈）。</summary>
-    private const double RadarReach = 2.4;
-
-    /// <summary>雷达波刚荡出时的不透明度。</summary>
-    private const double RadarStart = 0.6;
-
-    /// <summary>雷达波一圈里“荡开”的那段时长；剩下的时间静止，节奏和 <see cref="Motion.Heart"/> 一致。</summary>
-    private const int RadarSpread = 1600;
-
+    private string sessionKey = "";
+    private readonly HashSet<string> openingBrowsers = [];
+    private int connectionVersion;
+    private int railSize;
 
     /// <summary>提示条自动消失计时器。</summary>
-    private readonly DispatcherTimer infoTimer = new() { Interval = TimeSpan.FromSeconds(8) }; // 提示消失计时
+    private readonly DispatcherTimer infoTimer = new() { Interval = TimeSpan.FromMilliseconds(2600) }; // 提示消失计时
 
     /// <summary>创建主窗口并启动轮询。</summary>
     public MainWindow()
@@ -128,17 +120,17 @@ public partial class MainWindow : Window
         Closing += OnClosingToTray;
         enter = new EnterView();
         ContentArea.Children.Insert(0, enter);
-        pages.Add(("env", "首页", "\ue80f", new EnvPage(), true));
-        pages.Add(("accounts", "账号", "\ue716", new AccountsPage(), true));
-        pages.Add(("subs", "订阅", "\ue968", new LinesPage(), true));
-        pages.Add(("relay", "反代", "\ue71b", new RelayPage(), true));
-        pages.Add(("settings", "设置", "\ue713", new SettingsPage(), true));
-        pages.Add(("account", "账号详情", "", new AccountPage(), false));
-        pages.Add(("enter", "浏览器", "", enter, false));
-        pages.Add(("new", "添加账号", "", new StartPage(), false));
-        pages.Add(("migrate", "旧版迁移", "", new MigratePage(), false));
-        pages.Add(("backup", "备份与导入", "", new BackupPage(), false));
-        foreach ((string key, string title, string glyph, UserControl _, bool inNav) in pages.Where(p => p.InNav))
+        pages.Add(("env", "首页", "\ue80f", new(() => new EnvPage()), true));
+        pages.Add(("subs", "订阅", "\ue968", new(() => new LinesPage()), true));
+        pages.Add(("accounts", "账号", "\ue716", new(() => new AccountsPage()), true));
+        pages.Add(("relay", "反代", "\ue71b", new(() => new RelayPage()), true));
+        pages.Add(("settings", "设置", "\ue713", new(() => new SettingsPage()), true));
+        pages.Add(("account", "账号详情", "", new(() => new AccountPage()), false));
+        pages.Add(("enter", "浏览器", "", new(() => enter), false));
+        pages.Add(("new", "添加账号", "", new(() => new StartPage()), false));
+        pages.Add(("migrate", "旧版迁移", "", new(() => new MigratePage()), false));
+        pages.Add(("backup", "备份与导入", "", new(() => new BackupPage()), false));
+        foreach ((string key, string title, string glyph, Lazy<UserControl> _, bool inNav) in pages.Where(p => p.InNav))
         {
             string captured = key; // 闭包用的键
             StackPanel content = new() { Orientation = Orientation.Horizontal }; // 图标 + 文字
@@ -152,10 +144,10 @@ public partial class MainWindow : Window
             (key == "settings" ? RailBottom : NavPanel).Children.Add(nav);
         }
 
-        btnTheme = new Button { Style = (Style)FindResource("NavButton") };
+        btnTheme = new Button { Style = (Style)FindResource("GhostButton"), Width = 40, ToolTip = "切换深浅" };
         Ui.Ids(btnTheme, "btnTheme", "切换深浅");
         btnTheme.Click += (_, _) => UiPrefs.SetTheme(ThemeManager.IsDark ? "light" : "dark");
-        RailBottom.Children.Insert(0, btnTheme);
+        TopActions.Children.Insert(1, btnTheme);
         ThemeManager.Applied += PaintThemeButton;
         ThemeManager.Applied += () => _ = SendThemeAsync();
         PaintThemeButton();
@@ -163,12 +155,14 @@ public partial class MainWindow : Window
         NavPanel.SizeChanged += (_, _) => MoveIndicator(false);
         RailBottom.SizeChanged += (_, _) => MoveIndicator(false);
 
-        guardRadar =
-        [
-            new Loop(GuardMark, GuardWaveScale, ScaleTransform.ScaleXProperty, RadarCycle(1, RadarReach), "*", 1, Motion.HeartFrameRate),
-            new Loop(GuardMark, GuardWaveScale, ScaleTransform.ScaleYProperty, RadarCycle(1, RadarReach), "*", 1, Motion.HeartFrameRate),
-            new Loop(GuardMark, GuardWave, OpacityProperty, RadarCycle(RadarStart, 0), "*", 0, Motion.HeartFrameRate),
-        ];
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == System.Windows.Input.Key.Escape && BackAccounts.IsVisible)
+            {
+                e.Handled = true;
+                Navigate("accounts");
+            }
+        };
         Loaded += (_, _) => FpsLog.Start();
         infoTimer.Tick += (_, _) =>
         {
@@ -205,6 +199,20 @@ public partial class MainWindow : Window
     internal Snapshot? Latest => latest;
 
     /// <summary>环境闸门是否通过（没连上 Guard 也算没通过）。</summary>
+    internal int NodeNamesVersion { get; private set; }
+    private bool checkingNodes;
+    internal bool CheckingNodes
+    {
+        get => checkingNodes;
+        set
+        {
+            if (checkingNodes == value) return;
+            checkingNodes = value;
+            if (PageHost.Content is StartPage form) form.OnShown();
+            else if (latest is not null && PageHost.Content is EnvPage or AccountsPage or AccountPage)
+                ((IPage)PageHost.Content).OnSnapshot(latest);
+        }
+    }
     internal bool EnvPassed => latest?.Status.O("env").S("state") == "pass";
 
     /// <summary>首页结论（Guard 就绪裁决的翻译）。</summary>
@@ -270,6 +278,10 @@ public partial class MainWindow : Window
         }
 
         currentKey = key;
+        BackAccounts.Visibility = key is "new" or "account" or "enter" ? Visibility.Visible : Visibility.Collapsed;
+        Ui.Ids(BackAccounts, key == "new" ? "btnNewBack" : key == "account" ? "btnDetailAccounts" : "btnBrowserAccounts", "返回账号列表");
+        EnvPill.Visibility = key == "env" ? Visibility.Collapsed : Visibility.Visible;
+        UpdateSessions();
         Motion.Activate(key);
         TxtPageTitle.Text = pages.FirstOrDefault(p => p.Key == key).Title ?? "";
         if (key == "enter")
@@ -287,11 +299,11 @@ public partial class MainWindow : Window
         {
             enter.Shown = false; // 先让进入页藏起浏览器框，再隐藏整个进入页
             enter.Visibility = Visibility.Hidden;
-            UserControl? page = pages.FirstOrDefault(p => p.Key == key).Page; // 目标页面
+            UserControl? page = pages.FirstOrDefault(p => p.Key == key).Page?.Value; // 目标页面
             PageHost.Content = page;
             PageHost.Visibility = Visibility.Visible;
             (page as IPage)?.OnShown();
-            if (latest is not null)
+            if (latest is not null && page is not AccountPage and not AccountsPage)
             {
                 (page as IPage)?.OnSnapshot(latest);
             }
@@ -333,41 +345,35 @@ public partial class MainWindow : Window
     /// <summary>深浅按钮：显示点了会切到哪个。</summary>
     private void PaintThemeButton()
     {
-        StackPanel content = new() { Orientation = Orientation.Horizontal }; // 图标 + 文字
-        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "\ue706" : "\ue708", FontSize = 16, Width = 22, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center }
-            .Paint(TextBlock.FontFamilyProperty, "FontIcon"));
-        content.Children.Add(new TextBlock { Text = ThemeManager.IsDark ? "切到浅色" : "切到深色", VerticalAlignment = VerticalAlignment.Center });
-        btnTheme.Content = content;
-        ShapeRailButton(btnTheme);
+        btnTheme.Content = Kit.Glyph(ThemeManager.IsDark ? "\ue706" : "\ue708", 16);
+        btnTheme.ToolTip = ThemeManager.IsDark ? "切到浅色" : "切到深色";
     }
 
-    /// <summary>窗口比这个窄（设备无关像素）时左栏收成只有图标的窄条，把宽度让给内容（125% / 150% 缩放的笔记本屏常见）。</summary>
-    private const double CompactRailBelow = 1200;
-
+    private const double CompactRailBelow = 980;
     private bool? compactRail; // 左栏现在是不是窄条（null = 还没定）
 
     /// <summary>左栏宽窄切换：窄条 64（只有图标，悬停出名字），宽栏 196（图标 + 文字）。只在跨过阈值时动。</summary>
     /// <param name="compact">要窄条。</param>
     private void ApplyRail(bool compact)
     {
-        if (compactRail == compact)
+        int width = compact ? 64 : ActualWidth < 1160 ? 172 : ActualWidth >= 1600 ? 244 : 212;
+        Resources["TopHeight"] = ActualHeight < 700 ? 66d : width == 244 ? 110d : 92d;
+        if (railSize == width)
         {
             return;
         }
 
+        railSize = width;
         compactRail = compact;
-        Resources["RailWidth"] = new GridLength(compact ? 64 : 196);
+        Resources["RailWidth"] = new GridLength(width);
         RailDock.Margin = new Thickness(compact ? 8 : 12, 0, compact ? 8 : 12, 0);
         BrandRow.Orientation = compact ? Orientation.Vertical : Orientation.Horizontal;
         BrandRow.Margin = compact ? new Thickness(0, 16, 0, 16) : new Thickness(8, 16, 0, 16);
         BrandRow.HorizontalAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         BrandName.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-        GuardMark.Margin = compact ? new Thickness(0, 8, 0, 0) : new Thickness(8, 0, 0, 0);
-        TxtConnection.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-        ConnectionRow.HorizontalAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Left;
-        ConnectionRow.Margin = compact ? new Thickness(0, 8, 0, 16) : new Thickness(8, 8, 0, 16);
-        DotConnection.Width = DotConnection.Height = compact ? 8 : 7;
-        foreach (Button nav in navButtons.Values.Append(btnTheme))
+        sessionKey = "";
+        UpdateSessions();
+        foreach (Button nav in navButtons.Values)
         {
             ShapeRailButton(nav);
         }
@@ -408,6 +414,14 @@ public partial class MainWindow : Window
         UpdateBanners();
     }
 
+    internal bool CanOpenBrowser(string id)
+    {
+        if (CheckingNodes || !EnvPassed || latest?.Config(id) is not JsonObject config || Snapshot.IsDiscarded(config))
+            return false;
+        var ready = latest.Relay.O("ready").Arr("accounts").FirstOrDefault(a => a.S("id") == id);
+        return ready.B("nodeOk") && GateLogic.Decide(latest.Status, id, true) != Gate.Fused;
+    }
+
     /// <summary>
     /// 打开浏览器：切到进入页，建好（或复用）这个账号的浏览器容器，把容器句柄交给 Guard 打开（检测全由 Guard 做，环境没过 Guard 会拒绝）。
     /// </summary>
@@ -415,6 +429,16 @@ public partial class MainWindow : Window
     /// <returns>workspace.open 的响应；失败为 null。</returns>
     internal async Task<JsonNode?> EnterAsync(string id)
     {
+        if (Snapshot.HasBrowser(latest?.Session(id)))
+        {
+            ShowBrowser(id);
+            return latest?.Session(id);
+        }
+        if (!CanOpenBrowser(id))
+        {
+            Info("请先确认防护和专属节点已通过检测。");
+            return null;
+        }
         Select(id);
         Navigate("enter");
         if (!containers.TryGetValue(id, out BrowserContainer? box))
@@ -426,18 +450,36 @@ public partial class MainWindow : Window
             UpdateContainers();
         }
 
-        for (int i = 0; i < 40 && box.Hwnd == IntPtr.Zero; i++)
+        if (!openingBrowsers.Add(id))
         {
-            await Task.Delay(50); // 等容器窗口建好
+            return latest?.Session(id);
         }
 
-        if (box.Hwnd == IntPtr.Zero)
+        int version = connectionVersion;
+        try
         {
-            ReportError("浏览器容器没建好，没有打开");
-            return null;
+            await Dispatcher.InvokeAsync(() => box.UpdateLayout(), DispatcherPriority.Loaded);
+            if (version != connectionVersion || !CanOpenBrowser(id))
+            {
+                return null;
+            }
+            if (box.Hwnd == IntPtr.Zero)
+            {
+                ReportError("浏览器容器没建好，没有打开");
+                return null;
+            }
+            JsonNode? result = await CallAsync(new JsonObject { ["cmd"] = "workspace.open", ["id"] = id,
+                ["parentHwnd"] = box.Hwnd.ToInt64(), ["theme"] = ThemeName() });
+            if (result is not null && version == connectionVersion)
+            {
+                await WaitSnapshotAsync(s => Snapshot.HasBrowser(s.Session(id)), TimeSpan.FromSeconds(3));
+            }
+            return version == connectionVersion ? result : null;
         }
-
-        return await CallAsync(new JsonObject { ["cmd"] = "workspace.open", ["id"] = id, ["parentHwnd"] = box.Hwnd.ToInt64(), ["theme"] = ThemeName() });
+        finally
+        {
+            openingBrowsers.Remove(id);
+        }
     }
 
     /// <summary>回到某个账号已经开着的浏览器。</summary>
@@ -455,9 +497,9 @@ public partial class MainWindow : Window
     {
         if (id.Length > 0 && await CallAsync(new JsonObject { ["cmd"] = "workspace.close", ["id"] = id }) is not null)
         {
-            if (currentKey == "enter")
+            if (currentKey == "enter" && SelectedId == id)
             {
-                Navigate("account");
+                Navigate("accounts");
             }
 
             Info("浏览器已关闭，专属线路已断开"); // 先换页再提示：提示属于换到的页面
@@ -502,13 +544,10 @@ public partial class MainWindow : Window
         EnvText.Text = envText;
         EnvDot.Paint(Shape.FillProperty, envTone.Ink);
         System.Windows.Automation.AutomationProperties.SetName(EnvPill, envText);
-        StatusEnv.Text = envText;
-        StatusEnvDot.Paint(Shape.FillProperty, envTone.Ink);
+        UpdateSessions();
         if (latest is null)
         {
             tray.SetRelay(false, false);
-            StatusRelay.Text = "反代 —";
-            StatusBrowsers.Text = "浏览器 —";
             tray.Show(TrayState.Idle, "AirLite · 正在连接 Guard");
             return;
         }
@@ -526,14 +565,6 @@ public partial class MainWindow : Window
         }
 
         JsonObject? relay = latest.Relay; // 反代
-        StatusRelay.Text = RelaySummary(relay);
-        int open = latest.BrowserCount; // 开着的浏览器（只开线路的不算）
-        StatusBrowsers.Text = $"浏览器 {open} 个开着";
-        GuardMark.Visibility = open > 0 ? Visibility.Visible : Visibility.Collapsed;
-        foreach (Loop wave in guardRadar)
-        {
-            wave.Wanted = open > 0;
-        }
         tray.SetRelay(relay?.B("enabled") == true, (UiPrefs.Protection && HealthLogic.IsReady(Health)) || relay?.B("enabled") == true); // 环境防护关着不能从托盘开反代
         UpdateTray(configs, envText);
     }
@@ -542,6 +573,10 @@ public partial class MainWindow : Window
     /// <returns>(文字, 色调)。</returns>
     internal (string Text, Tone Tone) HealthSummary()
     {
+        if (pollError is not null)
+        {
+            return ("连接中断 · 状态未知", Tone.Bad);
+        }
         Health health = Health; // 结论
         if (!UiPrefs.Protection && health is Health.Ready or Health.NotReady or Health.Checking)
         {
@@ -551,6 +586,17 @@ public partial class MainWindow : Window
         if (!UiPrefs.Protection && health == Health.Running)
         {
             return ("环境防护关着 · 反代仍在运行", Tone.Warn); // 反代是从别处（命令行、旧版本）开的：照实说，不说“已通过”
+        }
+
+        if (health is Health.Ready or Health.Running && latest?.AccountIssue is { } issue)
+        {
+            string name = issue.Name.Length > 12 ? issue.Name[..12] + "…" : issue.Name;
+            return ($"{name} · 账号异常，去处理", Tone.Bad);
+        }
+
+        if (health == Health.Running && !latest!.Relay.B("running"))
+        {
+            return (latest.AuthorizedCount == 0 ? "防护已开启 · 反代待授权" : "防护已开启 · 反代待连接", Tone.Warn);
         }
 
         string text = HealthLogic.Headline(health, HealthLogic.Missing(latest?.Relay)); // 文字
@@ -571,7 +617,7 @@ public partial class MainWindow : Window
     /// <summary>反代的一句话状态。</summary>
     /// <param name="relay">relay.status。</param>
     /// <returns>文字。</returns>
-    internal static string RelaySummary(JsonObject? relay)
+    internal static string RelaySummary(JsonObject? relay, bool blocked = false)
     {
         if (relay is null)
         {
@@ -588,18 +634,22 @@ public partial class MainWindow : Window
             return "反代 已关";
         }
 
-        return relay.B("running") ? $"反代 运行中 · 端口 {relay.I("port")}" : "反代 已开 · 等账号线路连上";
+        return relay.B("running") ? $"反代 运行中 · 端口 {relay.I("port")}" :
+            blocked ? "反代未运行 · 账号异常" : "反代未运行 · 等待可用账号";
     }
 
     /// <summary>拉 lines.list 的节点名。</summary>
     /// <returns>异步任务。</returns>
     private async Task LoadNodeNamesAsync()
     {
+        int version = connectionVersion;
         List<JsonObject>? nodes = await NodeChoices.LoadAsync(); // 节点
-        if (nodes is not null)
+        if (nodes is not null && version == connectionVersion)
         {
             nodeNames = nodes.ToDictionary(n => n.S("id"), n => n.S("name").Length > 0 ? n.S("name") : n.S("id"));
-            lastKey = ""; // 节点名到了：下一轮重画页面
+            NodeNamesVersion++;
+            if (latest is not null && PageHost.Content is EnvPage or AccountsPage or AccountPage)
+                ((IPage)PageHost.Content).OnSnapshot(latest);
         }
     }
 
@@ -671,13 +721,81 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>顶栏环境胶囊：去环境检测页。</summary>
+    /// <summary>破坏性或涉及授权的操作共用确认窗。默认焦点在取消，关闭窗口不提交。</summary>
+    internal bool Confirm(string title, string text, string action)
+    {
+        Window dialog = new()
+        {
+            Owner = this, Title = title, Width = 456, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
+            ShowInTaskbar = false, FontFamily = FontFamily, FontSize = FontSize
+        };
+        dialog.Paint(BackgroundProperty, "SurfaceBrush").Paint(ForegroundProperty, "InkBrush");
+        TextBlock message = Ui.Text(text, 14);
+        message.TextWrapping = TextWrapping.Wrap;
+        Button cancel = Ui.Button("取消", "confirmCancel", (_, _) => dialog.DialogResult = false);
+        cancel.IsCancel = true;
+        Button ok = Ui.Button(action, "confirmAccept", (_, _) => dialog.DialogResult = true, "PrimaryButton");
+        ok.Margin = new Thickness(12, 0, 0, 0);
+        StackPanel actions = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 24, 0, 0), Children = { cancel, ok } };
+        dialog.Content = new StackPanel { Margin = new Thickness(24), Children = {
+            new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 280, Content = message }, actions } };
+        dialog.Loaded += (_, _) => cancel.Focus();
+        return dialog.ShowDialog() == true;
+    }
+
+
+    private void OnBackAccounts(object sender, RoutedEventArgs e) => Navigate("accounts");
+
+    private void UpdateSessions()
+    {
+        var active = latest?.Sessions.Where(Snapshot.HasBrowser).ToList() ?? [];
+        bool compact = compactRail == true;
+        string key = System.Text.Json.JsonSerializer.Serialize(active.Select(x => new { Id = x.S("id"), State = x.S("state"),
+            Name = latest?.Config(x.S("id")).S("name"), Selected = currentKey == "enter" && SelectedId == x.S("id") }));
+        if (sessionKey == key)
+        {
+            return;
+        }
+        sessionKey = key;
+        SessionList.Children.Clear();
+        SessionPanel.Visibility = active.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        SessionTitle.Text = compact ? active.Count.ToString() : $"浏览器会话     {active.Count}";
+        foreach (JsonObject session in active)
+        {
+            string id = session.S("id");
+            JsonObject? config = latest?.Config(id);
+            string name = config.S("name");
+            (string state, Tone tone) = Snapshot.Describe(session);
+            DockPanel row = new() { VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(Kit.Avatar(name, config.S("color"), 25));
+            if (!compact)
+            {
+                TextBlock dot = Ui.Text("●", 11, tone);
+                DockPanel.SetDock(dot, Dock.Right);
+                row.Children.Add(dot);
+                TextBlock label = Ui.Text(name, 13);
+                label.TextTrimming = TextTrimming.CharacterEllipsis;
+                label.Margin = new Thickness(8, 0, 4, 0);
+                label.VerticalAlignment = VerticalAlignment.Center;
+                row.Children.Add(label);
+            }
+            Button item = new() { Style = (Style)FindResource("NavButton"), Content = row, ToolTip = $"{name} · {state}",
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(compact ? 8 : 10, 0, 8, 0),
+                Tag = currentKey == "enter" && SelectedId == id ? "on" : null };
+            Ui.Ids(item, "session_" + id, $"{name} · {state}");
+            item.Click += (_, _) => ShowBrowser(id);
+            SessionList.Children.Add(item);
+        }
+    }
+
     private void OnEnvPill(object sender, RoutedEventArgs e) => Navigate("env");
 
     /// <summary>顶栏和托盘的全部停止也要关防护，避免反代自动恢复。</summary>
     private async void OnStopAll(object sender, RoutedEventArgs e)
     {
-        await ((EnvPage)pages.First(p => p.Key == "env").Page).StopProtectionAsync();
+        await ((EnvPage)pages.First(p => p.Key == "env").Page.Value).StopProtectionAsync();
     }
 
     /// <summary>关窗：设置为“缩到托盘”时只藏窗口（后台照常运行），否则走退出（先锁定全部）。</summary>
@@ -751,24 +869,39 @@ public partial class MainWindow : Window
             TrayState.Warn => " · 账号检测中",
             _ => "",
         };
-        tray.Show(state, $"AirLite · {healthText}{text} · {RelaySummary(latest?.Relay)}");
+        bool blocked = latest?.AccountIssue is not null;
+        tray.Show(blocked ? TrayState.Bad : state, $"AirLite · {healthText}{(blocked ? "" : text)} · {RelaySummary(latest?.Relay, blocked)}");
     }
 
     /// <summary>发命令给 Guard（后台线程跑，不卡界面）。失败时在横幅显示错误并返回 null。</summary>
     /// <param name="request">请求。</param>
     /// <returns>响应 data；没有 data 时返回空对象；失败返回 null。</returns>
-    internal async Task<JsonNode?> CallAsync(JsonObject request)
+    /// <param name="showError">可选：把同一份提示显示在当前对话框里。</param>
+    internal async Task<JsonNode?> CallAsync(JsonObject request, Action<string>? showError = null)
     {
+        int version = connectionVersion;
         try
         {
-            JsonNode? data = await Task.Run(() => GuardClient.CallAsync(request)); // 响应
+            JsonNode? data = await Task.Run(() => GuardClient.CallAsync(request));
+            if (version != connectionVersion) return null;
             commandError = null;
             UpdateBanners();
             return data ?? new JsonObject();
         }
         catch (Exception error)
         {
-            ReportError($"{request["cmd"]} 失败：{error.Message}");
+            if (version == connectionVersion)
+            {
+                string reason = error is GuardException ? error.Message : "操作未完成，请检查后台服务后重试。";
+                string message = request["cmd"]?.GetValue<string>() switch
+                {
+                    "lines.import" when request["url"] is not null => $"订阅导入失败：{reason} 链接已保留在输入框，可直接重试。",
+                    "lines.refresh" => $"订阅刷新失败：{reason} 原链接已保留，可直接重试。",
+                    _ => reason,
+                };
+                ReportError(message);
+                showError?.Invoke(message);
+            }
             return null;
         }
     }
@@ -878,7 +1011,7 @@ public partial class MainWindow : Window
             {
                 lastKey = snapshot.Key;
                 enter.OnSnapshot(snapshot); // 进入页常驻：不在眼前也要知道状态（浏览器框的安全规则不依赖页面）
-                if (pages.FirstOrDefault(p => p.Key == currentKey).Page is IPage page && currentKey != "enter")
+                if (pages.FirstOrDefault(p => p.Key == currentKey).Page?.Value is IPage page && currentKey != "enter")
                 {
                     page.OnSnapshot(snapshot);
                 }
@@ -901,7 +1034,14 @@ public partial class MainWindow : Window
 
         if (snapshot is null && latest is not null)
         {
+            connectionVersion++;
             latest = null;
+            nodeNames.Clear();
+            nodesAt = DateTime.MinValue;
+            checkingNodes = false;
+            enter.OnSnapshot(new Snapshot(new JsonObject(), []));
+            foreach (var wait in waits.ToArray()) wait.Done.TrySetResult(null);
+            foreach (Window child in OwnedWindows.Cast<Window>().ToArray()) child.Close();
             lastKey = "";
             UiPrefs.SyncProtection(false);
             UpdateContainers();
@@ -909,11 +1049,6 @@ public partial class MainWindow : Window
             Navigate("env"); // 不再显示上次成功的放行结果
         }
 
-        TxtConnection.Text = error is null ? "Guard 已连接" : "Guard 未连接";
-        DotConnection.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
-        DotConnection.ToolTip = error is null ? $"Guard 已连接 · 管道 {GuardClient.PipeName}" : "Guard 未连接：" + error;
-        StatusGuard.Text = error is null ? $"Guard 已连接 · {GuardClient.PipeName}" : "Guard 未连接";
-        StatusGuardDot.Paint(Shape.FillProperty, error is null ? Tone.Ok.Ink : Tone.Bad.Ink);
         if (snapshot is not null && !snapshot.Status.B("consoleAttached") && !attaching)
         {
             _ = AttachAsync();
@@ -996,18 +1131,5 @@ public partial class MainWindow : Window
         {
             Info(data.S("message").Length > 0 ? data.S("message") : id.Length == 0 ? "已确认警报" : "已确认，可以重新打开");
         }
-    }
-
-    /// <summary>雷达波一圈：前 <see cref="RadarSpread"/> 毫秒从起点缓出到终点，剩下的时间停在终点，周期 <see cref="Motion.Heart"/>。</summary>
-    /// <param name="from">起点。</param>
-    /// <param name="to">终点。</param>
-    /// <returns>循环动画。</returns>
-    private static DoubleAnimationUsingKeyFrames RadarCycle(double from, double to)
-    {
-        DoubleAnimationUsingKeyFrames cycle = new() { Duration = TimeSpan.FromMilliseconds(Motion.Heart), RepeatBehavior = RepeatBehavior.Forever }; // 一圈
-        cycle.KeyFrames.Add(new DiscreteDoubleKeyFrame(from, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        cycle.KeyFrames.Add(new EasingDoubleKeyFrame(to, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(RadarSpread)), Motion.Out));
-        cycle.KeyFrames.Add(new DiscreteDoubleKeyFrame(to, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(Motion.Heart))));
-        return cycle;
     }
 }

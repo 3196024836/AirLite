@@ -33,6 +33,30 @@ internal static class ZoneTests
         check("时区：手动指定的不自动改", ZonePolicy.Correction("bad", "本地: A Claude出口: Asia/Tokyo", "Europe/Paris", "Europe/Paris", false) is null);
         check("时区：一轮只改一次", ZonePolicy.Correction("bad", "Claude出口: Asia/Tokyo", "Europe/Paris", null, true) is null);
 
+        ExitInfo exit = new("203.0.113.11", "US", null, "lab", "America/Los_Angeles"); // 已确认的出口
+        JsonArray items = [new JsonObject { ["state"] = "ok" }];
+        JsonObject record = GuardCore.NodeCheckRecord(true, items, null, "", exit, 95);
+        check("通过记录包含同一出口的时区", record["exit"]?["timezone"]?.GetValue<string>() == exit.Timezone);
+        check("失败记录不带时区", GuardCore.NodeCheckRecord(false, items, null, "", exit, 95)["exit"]?["timezone"] is null);
+        Random random = new(7312); // 可复现的节点缓存优先级测试
+        bool consistent = true;
+        for (int i = 0; i < 20_000; i++)
+        {
+            string liveIp = $"203.0.113.{random.Next(1, 255)}";
+            string oldIp = random.Next(2) == 0 ? liveIp : "192.0.2.1";
+            string? manual = random.Next(5) == 0 ? "Asia/Seoul" : null;
+            string? corrected = random.Next(5) == 0 ? "Europe/London" : null;
+            string? bound = random.Next(4) == 0 ? "Asia/Tokyo" : null;
+            string? cached = random.Next(4) == 0 ? null : Zones[random.Next(Zones.Length)];
+            string? live = random.Next(3) == 0 ? null : "Europe/Paris";
+            string expected = manual ?? corrected ?? (oldIp == liveIp ? bound ?? cached : null) ?? live ?? "UTC";
+            consistent &= ZonePolicy.Pick(manual, corrected, liveIp, live, oldIp, bound, null, (oldIp, cached)) == expected;
+        }
+        check("时区属性：20000 组手动、本轮修正、绑定、同出口节点、实测、兜底优先级", consistent);
+        check("时区：空 IP、错误时区、失败结果都不能复用",
+            ZonePolicy.Pick(null, null, "", "UTC", null, null, null, ("", "Asia/Tokyo")) == "UTC"
+            && ZonePolicy.Pick(null, null, exit.Ip, "UTC", null, null, null, (exit.Ip, "wrong")) == "UTC"
+            && ZonePolicy.NodeHint(new JsonObject { ["state"] = "failed", ["exit"] = record["exit"]!.DeepClone() }) == default);
         (int failures, string? example) = Property(fixedFlow: true, rounds: 20_000, seed: 20261211);
         check($"时区属性（20000 组随机出口）：浏览器时区最终 = Claude 出口时区，检测项通过{(example is null ? "" : "；反例 " + example)}", failures == 0);
         (int oldFailures, _) = Property(fixedFlow: false, rounds: 2_000, seed: 7);

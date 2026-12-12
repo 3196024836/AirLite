@@ -16,12 +16,14 @@ internal sealed class WorkspaceStore
 {
     private const string ConfigFile = "workspace.json"; // 配置文件名
     private const string HistoryFile = "exit-history.jsonl"; // 出口历史文件名
-    private static readonly string[] Policies = ["fixed-ip", "same-asn", "same-country"]; // 允许的出口策略
+    private static readonly string[] Policies = ["fixed-ip", "variable"]; // 允许的出口策略
     private static readonly string[] TextFields = ["name", "color", "note", "email", "nodeId", "exitPolicy", "language", "timezone", "homeUrl"]; // 可改的文本字段
 
     private readonly string root; // Data\workspaces：资料（用户可写）
     private readonly string configRoot; // Data\config\workspaces：配置（只有 SYSTEM 和 Guard）
     private readonly object sync = new(); // 读写互斥
+
+    internal Func<string>? ExitMode { get; init; }
 
     /// <summary>创建工作区库：建好私有配置目录，迁移旧位置的配置。</summary>
     /// <param name="dataDir">数据根目录。</param>
@@ -131,7 +133,7 @@ internal sealed class WorkspaceStore
             ["tags"] = request["tags"]?.DeepClone() ?? new JsonArray(),
             ["email"] = request["email"]?.GetValue<string>() ?? "",
             ["nodeId"] = request["nodeId"]?.GetValue<string>(),
-            ["exitPolicy"] = request["exitPolicy"]?.GetValue<string>() ?? defaults?["defaultExitPolicy"]?.GetValue<string>() ?? "fixed-ip",
+            ["exitPolicy"] = ExitMode?.Invoke() ?? SettingsStore.NormalizePolicy(defaults?["defaultExitPolicy"]?.GetValue<string>() ?? request["exitPolicy"]?.GetValue<string>()),
             ["expectedExit"] = null,
             ["language"] = request["language"]?.GetValue<string>(),
             ["timezone"] = request["timezone"]?.GetValue<string>(),
@@ -454,24 +456,24 @@ internal sealed class WorkspaceStore
     public JsonObject Get(string id)
     {
         string path = Path.Combine(ConfigDirectoryOf(id), ConfigFile); // 文件
-        return File.Exists(path) ? Upgrade(JsonNode.Parse(File.ReadAllBytes(path))!.AsObject()) : throw new KeyNotFoundException($"没有工作区 {id}");
+        return File.Exists(path) ? Upgrade(JsonNode.Parse(File.ReadAllBytes(path))!.AsObject(), ExitMode?.Invoke()) : throw new KeyNotFoundException($"没有工作区 {id}");
     }
 
     /// <summary>列出全部工作区（含已放弃的）。</summary>
     /// <returns>数组。</returns>
-    public JsonArray List()
+    public JsonArray List() => new(ReadConfigs().Select(w => (JsonNode)Upgrade(w, ExitMode?.Invoke())).ToArray());
+
+    // 首次升级必须读磁盘原值；经过 Upgrade 的账号已经被全局设置覆盖。
+    internal IEnumerable<JsonObject> ReadConfigs()
     {
-        JsonArray list = []; // 结果
         foreach (string directory in Directory.EnumerateDirectories(configRoot).Order())
         {
             string path = Path.Combine(directory, ConfigFile); // 文件
             if (File.Exists(path))
             {
-                list.Add(Upgrade(JsonNode.Parse(File.ReadAllBytes(path))!.AsObject()));
+                yield return JsonNode.Parse(File.ReadAllBytes(path))!.AsObject();
             }
         }
-
-        return list;
     }
 
     /// <summary>追加一条出口历史。</summary>
@@ -536,31 +538,10 @@ internal sealed class WorkspaceStore
     /// <returns>不符合时的原因；符合返回 null。</returns>
     public static string? CheckPolicy(JsonObject workspace, ExitInfo exit)
     {
-        JsonObject expected = workspace["expectedExit"]!.AsObject(); // 绑定的出口
-        string policy = workspace["exitPolicy"]!.GetValue<string>(); // 策略
-        string? want = policy switch
-        {
-            "fixed-ip" => expected["ip"]?.GetValue<string>(),
-            "same-asn" => expected["asn"]?.GetValue<string>(),
-            _ => expected["country"]?.GetValue<string>(),
-        }; // 期望值
-        string? got = policy switch
-        {
-            "fixed-ip" => exit.Ip,
-            "same-asn" => exit.Asn,
-            _ => exit.Country,
-        }; // 实际值
-        if (!string.IsNullOrWhiteSpace(want) && string.Equals(want, got, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        // 节点检测只验证本次线路；账号还必须匹配原绑定。
-        string field = policy switch { "fixed-ip" => "固定 IP", "same-asn" => "运营商 ASN", _ => "国家或地区" };
-        string actual = string.IsNullOrWhiteSpace(got) ? "未知" : got; // 本次结果
-        string bound = string.IsNullOrWhiteSpace(want) ? "未知" : want; // 已绑定值
-        string ip = policy == "fixed-ip" ? "" : $"（IP {exit.Ip}）"; // 非 IP 策略补充本次 IP
-        return $"节点可连通，但账号要求的{field}不匹配：绑定 {bound}，实际 {actual}{ip}。已停止，未改绑。";
+        if (workspace["exitPolicy"]?.GetValue<string>() == "variable") return null;
+        string? bound = workspace["expectedExit"]?["ip"]?.GetValue<string>();
+        return !string.IsNullOrWhiteSpace(bound) && bound == exit.Ip ? null :
+            $"出口 IP 固定：绑定 {bound ?? "未知"}，实际 {exit.Ip}。已停止，未改绑。轮换线路请在订阅页选择「出口可变」。";
     }
 
     /// <summary>进入时出口核对的结论。</summary>
@@ -568,6 +549,9 @@ internal sealed class WorkspaceStore
     {
         /// <summary>还没绑定出口：Claude 检测通过后绑定。</summary>
         FirstBind,
+
+        /// <summary>用户明确确认的新固定 IP，仍须完整检测通过后才能写入。</summary>
+        Rebind,
 
         /// <summary>符合绑定。</summary>
         Pass,
@@ -580,8 +564,19 @@ internal sealed class WorkspaceStore
     /// <param name="workspace">工作区配置。</param>
     /// <param name="exit">这次核对到的出口。</param>
     /// <returns>结论和说明（Pass / FirstBind 说明为 null）。</returns>
-    internal static (ExitVerdict Verdict, string? Note) DecideExit(JsonObject workspace, ExitInfo exit)
+    internal static (ExitVerdict Verdict, string? Note) DecideExit(JsonObject workspace, ExitInfo exit, ExitInfo? confirmed = null)
     {
+        if (confirmed is not null)
+        {
+            if (workspace["exitPolicy"]?.GetValue<string>() != "fixed-ip" || workspace["expectedExit"] is not JsonObject ||
+                confirmed.Ip != exit.Ip || confirmed.Country != exit.Country || confirmed.Asn != exit.Asn)
+            {
+                return (ExitVerdict.Lock, $"复检出口 {exit.Ip} 与确认的出口 {confirmed.Ip} 不一致，保留原绑定。");
+            }
+
+            return (ExitVerdict.Rebind, null);
+        }
+
         if (workspace["expectedExit"] is not JsonObject expected)
         {
             return (ExitVerdict.FirstBind, null);
@@ -594,8 +589,9 @@ internal sealed class WorkspaceStore
     /// <summary>旧版（阶段 2）配置补齐阶段 3 字段。</summary>
     /// <param name="workspace">工作区。</param>
     /// <returns>同一对象。</returns>
-    private static JsonObject Upgrade(JsonObject workspace)
+    private static JsonObject Upgrade(JsonObject workspace, string? mode = null)
     {
+        workspace["exitPolicy"] = mode ?? SettingsStore.NormalizePolicy(workspace["exitPolicy"]?.GetValue<string>());
         workspace["note"] ??= "";
         workspace["tags"] ??= new JsonArray();
         workspace["email"] ??= "";

@@ -1,4 +1,5 @@
-﻿using System.Text.RegularExpressions;
+﻿using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Airlite.Guard;
 
@@ -9,6 +10,25 @@ namespace Airlite.Guard;
 /// </summary>
 internal static partial class ZonePolicy
 {
+    /// <summary>只信上次通过的时区；重测中的记录只使用单独保存的历史提示。</summary>
+    /// <param name="check">节点检测记录。</param>
+    /// <returns>同一次检测的出口与时区；旧版、失败或缺字段时返回空。</returns>
+    internal static (string? Ip, string? Zone) NodeHint(JsonObject? check)
+    {
+        JsonNode? endpoint = check?["state"]?.GetValue<string>() switch
+        {
+            "passed" => check["exit"],
+            "running" => check["priorExit"],
+            _ => null,
+        };
+        if (endpoint is JsonObject obj && obj["ip"] is JsonValue ip && ip.TryGetValue(out string? address)
+            && !string.IsNullOrWhiteSpace(address) && obj["timezone"] is JsonValue tz && tz.TryGetValue(out string? zone) && Valid(zone))
+        {
+            return (address, zone);
+        }
+        return default;
+    }
+
     /// <summary>选浏览器时区（优先级从高到低）。</summary>
     /// <param name="manual">账号里手动填的时区（有就用它，不自动改）。</param>
     /// <param name="corrected">本次会话按检测页改正过的时区。</param>
@@ -17,8 +37,10 @@ internal static partial class ZonePolicy
     /// <param name="boundIp">绑定的出口 IP。</param>
     /// <param name="boundZone">绑定时记下的时区（可能是检测页改正过的）。</param>
     /// <param name="country">出口国家（最后的兜底）。</param>
+    /// <param name="node">该节点上次通过时的出口和时区。</param>
     /// <returns>IANA 时区名。</returns>
-    public static string Pick(string? manual, string? corrected, string? liveIp, string? liveZone, string? boundIp, string? boundZone, string? country)
+    public static string Pick(string? manual, string? corrected, string? liveIp, string? liveZone, string? boundIp, string? boundZone, string? country,
+        (string? Ip, string? Zone) node = default)
     {
         if (Valid(manual))
         {
@@ -30,9 +52,14 @@ internal static partial class ZonePolicy
             return corrected!;
         }
 
-        if (Valid(boundZone) && boundIp is not null && boundIp == liveIp)
+        if (Valid(boundZone) && !string.IsNullOrWhiteSpace(boundIp) && boundIp == liveIp)
         {
             return boundZone!; // 同一个出口：沿用上次检测页认可的时区
+        }
+
+        if (!string.IsNullOrWhiteSpace(liveIp) && node.Ip == liveIp && Valid(node.Zone))
+        {
+            return node.Zone!;
         }
 
         if (Valid(liveZone))
@@ -40,7 +67,7 @@ internal static partial class ZonePolicy
             return liveZone!;
         }
 
-        return Valid(boundZone) ? boundZone! : Locale.TimezoneOf(country);
+        return Locale.TimezoneOf(country);
     }
 
     /// <summary>从检测页的时区说明里取 Claude 出口时区（例：“时区不一致 本地: America/New_York Claude出口: America/Los_Angeles”）。</summary>

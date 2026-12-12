@@ -25,6 +25,13 @@ void Check(string name, bool ok)
     }
 }
 
+if (args is ["--release-071"])
+{
+    Release071Tests.Run(Check, includeRemoval: true);
+    Console.WriteLine($"0.7.1 专项：{passed} 通过，{failed} 失败");
+    return failed == 0 ? 0 : 1;
+}
+
 JsonObject Good() => new()
 {
     ["ip"] = "203.0.113.11", ["score"] = 95, ["region"] = "ok", ["dns"] = "safe", ["webrtc"] = "safe", ["claude"] = "ok", ["timezone"] = "ok",
@@ -1066,6 +1073,7 @@ using (DohResolver loose = new([], allowLocal: true))
         !GuardCore.IsQualifiedNode(Node("Selector", "自动选择", "passed")) && !GuardCore.IsQualifiedNode(Node("URLTest", "自动选择", "passed")));
 }
 
+Release071Tests.Run(Check);
 LineTests.Run(Check); // 线路块：住宅 IP、策略组、检测重置、链式配置
 RelayBackupTests.Run(Check); // 反代多 key、外网识别、加密备份
 RelayLimitsTests.Run(Check); // 反代前门：监听地址、连接上限、空闲超时、停用 key 掐流
@@ -1317,11 +1325,11 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
     Check($"等 Mihomo 监听：进程已退出就马上报错，不等到上限（{dead}）", dead == "ok");
 }
 
-// 账号出口必须遵守所选策略；同国家也不能覆盖固定 IP 或 ASN。
+// 两种出口模式；地区和运营商不影响可变出口。
 {
     Random rng = new(70); // 固定种子，可复现
     string[] countries = ["US", "JP", "SG", "DE", "us", ""]; // 含大小写、空
-    string[] policies = ["fixed-ip", "same-asn", "same-country"];
+    string[] policies = ["fixed-ip", "variable"];
     int bad = 0; // 反例数
     string? example = null; // 第一个反例
     for (int i = 0; i < 5000; i++)
@@ -1338,13 +1346,7 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
         };
         ExitInfo exit = new(nowIp, nowCountry, nowAsn, "test"); // 这次出口
         (WorkspaceStore.ExitVerdict verdict, string? note) = WorkspaceStore.DecideExit(ws, exit);
-        bool sameCountry = boundCountry.Length > 0 && !string.IsNullOrEmpty(nowCountry) && string.Equals(boundCountry, nowCountry, StringComparison.OrdinalIgnoreCase); // 国家没变
-        bool policyOk = policy switch
-        {
-            "fixed-ip" => boundIp == nowIp,
-            "same-asn" => boundAsn == nowAsn,
-            _ => sameCountry,
-        }; // 独立参考模型
+        bool policyOk = policy == "variable" || boundIp == nowIp;
         WorkspaceStore.ExitVerdict want = policyOk ? WorkspaceStore.ExitVerdict.Pass : WorkspaceStore.ExitVerdict.Lock; // 预期
         bool ok = verdict == want && (policyOk ? note is null : note is not null && note.Contains(nowIp))
             && ws["expectedExit"]!["ip"]!.GetValue<string>() == boundIp;
@@ -1369,22 +1371,65 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
         && detail.Contains("203.0.113.1") && detail.Contains("203.0.113.2") && detail.Contains("未改绑"));
 }
 
-// 0.7.0 节点检测并发：按核数、内存算，夹在 [2, 上限]，跟账号视图槽位无关。
+// 每两核、扣掉 1 GiB 余量后每 400 MiB 一个槽位，低配保底 2。
 {
-    bool all = true; // 全部成立
-    for (int cores = 1; cores <= 64; cores++)
+    long free = GuardCore.AvailablePhysicalBytes();
+    int actual = GuardCore.NodeCheckParallelFor(Environment.ProcessorCount, free);
+    Check($"节点并发：本机可用内存 {free >> 20} MiB，选取 {actual} 个槽位",
+        free > 0 && (Environment.ProcessorCount < 6 || free < (2224L << 20) || actual > 2));
+    Random random = new(20261212); // 固定种子，覆盖内存和核数边界
+    bool valid = true;
+    for (int i = 0; i < 20_000; i++)
     {
-        foreach (long gb in new long[] { 0, 2, 4, 8, 16, 32, 64 })
+        int cores = random.Next(1, 65);
+        long available = random.NextInt64(-1L << 30, 12L << 30);
+        int expected = 2;
+        while (expected < 6 && cores >= 2 * (expected + 1) && available >= (1024L + 400 * (expected + 1)) << 20)
         {
-            int n = GuardCore.NodeCheckParallelFor(cores, gb << 30); // 并发数
-            all &= n >= 2 && n <= GuardCore.NodeCheckParallelMax && n <= Math.Max(2, Math.Min(cores / 2, gb == 0 ? 2 : gb / 2));
+            expected++;
         }
+        valid &= GuardCore.NodeCheckParallelFor(cores, available) == expected;
     }
 
-    Check("节点检测并发：始终在 [2, 上限]", all);
-    Check("节点检测并发：16 核 32 GB 同时测 6 个", GuardCore.NodeCheckParallelFor(16, 32L << 30) == 6);
-    Check("节点检测并发：4 核 8 GB 同时测 2 个", GuardCore.NodeCheckParallelFor(4, 8L << 30) == 2);
-    Check($"节点检测并发：本机读得到内存（{GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >> 30} GB）", GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > 1L << 30);
+    Check("节点并发：20000 组取不挤占余量的最大槽位数", valid);
+    Check("节点并发：读不到可用内存时保底", GuardCore.NodeCheckParallelFor(16, 0) == 2);
+    Check("节点并发：内存充足也不能超过核数预算", GuardCore.NodeCheckParallelFor(4, long.MaxValue) == 2);
+    for (int slots = 3; slots <= 6; slots++)
+    {
+        long boundary = (1024L + 400 * slots) << 20;
+        Check($"节点并发：第 {slots} 个槽位边界前后相差一个字节",
+            GuardCore.NodeCheckParallelFor(16, boundary - 1) == slots - 1 && GuardCore.NodeCheckParallelFor(16, boundary) == slots);
+    }
+}
+
+// 管道错误必须可读，第三方返回的原文、地址、查询参数不进界面。
+{
+    const string Raw = "unexpected raw text";
+    (Exception Error, string Hint)[] cases =
+    [
+        (new TaskCanceledException(Raw), "超时"),
+        (new TimeoutException(Raw), "超时"),
+        (new HttpRequestException(HttpRequestError.NameResolutionError, Raw), "域名"),
+        (new HttpRequestException(HttpRequestError.SecureConnectionError, Raw), "安全连接"),
+        (new HttpRequestException(HttpRequestError.ConnectionError, Raw), "连不上"),
+        (new HttpRequestException(HttpRequestError.ConfigurationLimitExceeded, Raw), "大小"),
+        (new HttpRequestException(Raw), "中断"),
+        (new System.Security.Authentication.AuthenticationException(Raw), "安全连接"),
+        (new UnauthorizedAccessException(Raw), "权限"),
+        (new IOException(Raw), "读写"),
+        (new InvalidOperationException("正在检测节点"), "正在检测节点"),
+        (new Exception(Raw), "重试"),
+    ];
+    foreach (var (error, hint) in cases)
+    {
+        string result = PipeServer.CommandError(error);
+        Check($"命令异常：{error.GetType().Name} 转为 {hint}", result.Contains(hint) && !result.Contains(Raw));
+    }
+    Check("HTTP 400–599 保留状态码、不回显响应原文", Enumerable.Range(400, 200).All(code =>
+    {
+        string result = PipeServer.CommandError(new HttpRequestException(Raw, null, (System.Net.HttpStatusCode)code));
+        return result.Contains($"HTTP {code}") && !result.Contains(Raw);
+    }));
 }
 
 // 0.7：状态变化序号（events.wait）——界面不再每秒轮询，靠它叫醒。

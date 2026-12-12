@@ -345,7 +345,6 @@ public partial class SettingsPage : UserControl, IPage
             return;
         }
 
-        NodeChoices.FillPolicies(CmbPolicy, settings.S("defaultExitPolicy"));
         TxtRefresh.Text = settings.S("subscriptionRefreshHours");
         ChkNotify.IsChecked = settings["notify"]?.GetValue<bool>() ?? true;
         TxtWarnDays.Text = settings.S("renewWarnDays");
@@ -413,6 +412,6 @@ public partial class SettingsPage : UserControl, IPage
             return;
         }
 
-        await SetAsync(new JsonObject { ["defaultExitPolicy"] = NodeChoices.Selected(CmbPolicy), ["subscriptionRefreshHours"] = hours }, "设置已保存。");
+        await SetAsync(new JsonObject { ["subscriptionRefreshHours"] = hours }, "设置已保存。");
     }
 }

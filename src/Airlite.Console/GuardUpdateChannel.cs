@@ -103,7 +103,7 @@ internal sealed class GuardUpdateChannel : IGuardUpdateChannel
         }
         catch (Exception ex) when (IsGuardFailure(ex))
         {
-            throw new CloudException("连不上 Guard 服务：" + ex.Message, ex);
+            throw new CloudException("与 Guard 服务通信失败，请稍后重试。", ex);
         }
     }
 
@@ -112,6 +112,6 @@ internal sealed class GuardUpdateChannel : IGuardUpdateChannel
     /// <returns>是返回 true。</returns>
     private static bool IsGuardFailure(Exception ex)
     {
-        return ex is IOException or TimeoutException or InvalidOperationException or Win32Exception or System.Text.Json.JsonException;
+        return ex is GuardException or IOException or TimeoutException or InvalidOperationException or Win32Exception or System.Text.Json.JsonException;
     }
 }

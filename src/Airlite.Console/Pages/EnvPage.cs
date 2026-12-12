@@ -1,6 +1,7 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -30,6 +31,8 @@ internal sealed class EnvPage : UserControl, IPage
     private readonly BigToggle protect = new(true, "环境防护", "swProtect"); // 防护
 
     /// <summary>反代大开关。</summary>
+    private readonly Border accountAlert = new() { Padding = new Thickness(16), CornerRadius = new CornerRadius(12), Margin = new Thickness(0, 0, 0, 16) };
+    private readonly TextBlock accountError = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly BigToggle relayTile = new(false, "反代", "swRelayMaster"); // 反代
 
     /// <summary>正在自动做哪一步（自动修复进行中才显示）。</summary>
@@ -47,6 +50,9 @@ internal sealed class EnvPage : UserControl, IPage
     /// <summary>检测项列表。</summary>
     private readonly StackPanel rowsPanel = new(); // 一列
 
+    private readonly StackPanel recent = new();
+    private readonly TextBlock[] counters = [Ui.Text("—", 17, null, true), Ui.Text("—", 17, null, true), Ui.Text("—", 17, null, true)];
+    private string? recentKey;
     private readonly StackPanel guide = new();
     private readonly Expander checks = new() { Header = "查看检测详情", Margin = new Thickness(0, 0, 0, 12) };
     private string guideKey = "";
@@ -113,14 +119,29 @@ internal sealed class EnvPage : UserControl, IPage
         protect.Switch.Click += async (_, _) => await ProtectAsync();
         relayTile.Switch.Click += async (_, _) => await ToggleAsync();
 
-        // 顶上两个大开关
-        Grid tiles = new() { Margin = new Thickness(0, 0, 0, 16) }; // 两格
-        tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.17, GridUnitType.Star) });
-        tiles.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-        tiles.ColumnDefinitions.Add(new ColumnDefinition());
-        Grid.SetColumn(relayTile.Box, 2);
-        tiles.Children.Add(protect.Box);
-        tiles.Children.Add(relayTile.Box);
+        UniformGrid metrics = new() { Columns = 3, Margin = new Thickness(12, 12, 12, 12) };
+        string[] labels = ["可用节点", "已授权账号", "运行中的浏览器"];
+        string[] destinations = ["subs", "relay", "accounts"];
+        string[] glyphs = ["\ue968", "\ue716", "\ue774"];
+        for (int i = 0; i < counters.Length; i++)
+        {
+            string key = destinations[i];
+            DockPanel row = new();
+            Border tile = Kit.Tile(glyphs[i], i == 2 ? Tone.Ok : Tone.Accent, 40);
+            tile.Margin = new Thickness(0, 0, 12, 0);
+            row.Children.Add(tile);
+            TextBlock arrow = Ui.Text("›", 18, Tone.Muted);
+            arrow.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(arrow, Dock.Right);
+            row.Children.Add(arrow);
+            row.Children.Add(new StackPanel { Children = { Ui.Text(labels[i], 13, Tone.Muted), counters[i] } });
+            Button link = Ui.Button(labels[i], "home_" + key, (_, _) => MainWindow.Current.Navigate(key), "GhostButton");
+            link.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            link.Content = row;
+            link.Height = 64;
+            metrics.Children.Add(link);
+        }
+        Border tiles = protect.Hero(relayTile, metrics);
 
         // 自动修复进度
         DockPanel autoRow = new(); // 一行
@@ -174,9 +195,23 @@ internal sealed class EnvPage : UserControl, IPage
         Ui.Ids(logs, "expLogs", "运行日志");
 
         StackPanel page = new(); // 页面
+        DockPanel issue = new();
+        Button resolve = Ui.Button("去处理", "btnResolveAccount", (_, _) =>
+        {
+            if (MainWindow.Current.Latest?.AccountIssue is not { } problem) return;
+            if (problem.ShowGate) MainWindow.Current.ShowBrowser(problem.Id);
+            else MainWindow.Current.OpenAccount(problem.Id);
+        });
+        DockPanel.SetDock(resolve, Dock.Right);
+        resolve.Margin = new Thickness(16, 0, 0, 0);
+        issue.Children.Add(resolve);
+        issue.Children.Add(accountError.Paint(TextBlock.ForegroundProperty, "BadBrush"));
+        accountAlert.Child = issue;
+        page.Children.Add(accountAlert.Paint(Border.BackgroundProperty, "BadSoftBrush"));
         page.Children.Add(tiles);
         page.Children.Add(autoBar);
         page.Children.Add(lockNote);
+        page.Children.Add(recent);
         page.Children.Add(list);
         page.Children.Add(Blocks.Card(logs, "cardEnvLogs", "运行日志"));
         Content = Blocks.Page(page);
@@ -248,7 +283,34 @@ internal sealed class EnvPage : UserControl, IPage
         btnRecheck.Visibility = intent ? Visibility.Visible : Visibility.Collapsed;
         btnAck.Visibility = snapshot?.Alert is null ? Visibility.Collapsed : Visibility.Visible;
 
-        bool guided = relay is not null && (!intent || HealthLogic.IsReady(health) && !relay.O("ready").Arr("accounts").Any(a => a.B("loggedIn") && a.B("relayOn")));
+        int count = snapshot?.Configs.Count(a => !Snapshot.IsDiscarded(a)) ?? 0;
+        counters[0].Text = relay is null ? "—" : MainWindow.Current.CheckingNodes ? "检测中" : relay.O("ready").Texts("qualifiedNodes").Count.ToString();
+        counters[1].Text = relay is null ? "—" : $"{snapshot!.AuthorizedCount} / {count}";
+        counters[2].Text = snapshot is null ? "—" : $"{snapshot.BrowserCount} / {count}";
+        string? recentVersion = snapshot is null ? null : $"{snapshot.Key}|{MainWindow.Current.NodeNamesVersion}|{MainWindow.Current.CheckingNodes}";
+        if (recentKey != recentVersion)
+        {
+            recentKey = recentVersion;
+            recent.Children.Clear();
+            if (snapshot is not null && count > 0)
+            {
+                Button all = Ui.Button("全部账号  →", "homeAll", (_, _) => MainWindow.Current.Navigate("accounts"), "GhostButton");
+                recent.Children.Add(Blocks.Head("我的账号", "", all));
+                recent.Children.Add(AccountsPage.TableHeader());
+                foreach (JsonObject config in snapshot.Configs.Where(a => !Snapshot.IsDiscarded(a))
+                    .OrderByDescending(a => Snapshot.HasBrowser(snapshot.Session(a.S("id")))).Take(3))
+                {
+                    var verdict = relay.O("ready").Arr("accounts").FirstOrDefault(a => a.S("id") == config.S("id"));
+                    recent.Children.Add(AccountsPage.AccountRow(snapshot, config, verdict, verdict.Texts("problems"), true));
+                }
+                recent.Margin = new Thickness(0, 4, 0, 16);
+            }
+        }
+        var problem = snapshot?.AccountIssue;
+        accountAlert.Visibility = problem is null ? Visibility.Collapsed : Visibility.Visible;
+        accountError.Text = problem is { } issue ? $"{issue.Name}：{issue.Reason}" : "";
+        if (problem is not null) summary.Text = "账号异常 · 请先处理上方提示";
+        bool guided = problem is null && relay is not null && (!intent || HealthLogic.IsReady(health) && !relay.O("ready").Arr("accounts").Any(a => a.B("loggedIn") && a.B("relayOn")));
         guide.Visibility = guided ? Visibility.Visible : Visibility.Collapsed;
         if (guided)
         {
@@ -295,8 +357,8 @@ internal sealed class EnvPage : UserControl, IPage
 
         guideKey = key;
         guide.Children.Clear();
-        string[] titles = ["导入订阅", "开启环境防护", "添加账号", "登录账号"];
-        string[] hints = ["导入后自动筛选可用节点。", "自动检测并修复，通过后同时开启反代。", "确认名称和专属节点，创建独立环境。", "在内置浏览器中登录，再确认反代授权。"];
+        string[] titles = ["导入订阅", "开启环境防护", "添加账号", "关联反代账号"];
+        string[] hints = ["导入后自动筛选可用节点。", "自动检测并修复，通过后同时开启反代。", "确认名称和专属节点，创建独立环境。", "只用网页可跳过。需要反代时关联并授权。"];
         if (intent && !relayOn)
         {
             titles[1] = "开启反代";
@@ -388,6 +450,15 @@ internal sealed class EnvPage : UserControl, IPage
         if (reason.Length > 0 || row is null)
         {
             relayTile.Paint(Tone.Idle, reason.Length > 0 ? "环境防护开启后自动打开" : "连上 Guard 后显示");
+            return;
+        }
+
+        if (on && !relay.B("running"))
+        {
+            bool blocked = MainWindow.Current.Latest?.AccountIssue is not null;
+            bool pending = MainWindow.Current.Latest?.AuthorizedCount == 0;
+            relayTile.Paint(pending ? Tone.Warn : blocked ? Tone.Bad : Tone.Warn, pending ? "待授权 · 尚未监听本机端口" :
+                blocked ? "账号线路被阻断，反代未运行" : "等待已授权账号的线路连接");
             return;
         }
 
@@ -668,6 +739,11 @@ internal sealed class EnvPage : UserControl, IPage
     internal async Task StopProtectionAsync()
     {
         if (stopping) return;
+        if (!MainWindow.Current.Confirm("全部停止", "将关闭所有浏览器、专属线路和反代。确定停止防护？", "全部停止"))
+        {
+            Render(MainWindow.Current.Latest);
+            return;
+        }
         opening = false;
         autoTurn++; // 正在跑的自动修复停下
         autoStep = "";
@@ -677,8 +753,9 @@ internal sealed class EnvPage : UserControl, IPage
         {
             if (await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "protection.set", ["enabled"] = false }) is not null)
             {
-                await MainWindow.Current.WaitSnapshotAsync(s => s.Status.O("env").S("state") == "off" && !s.Relay.B("enabled"), TimeSpan.FromSeconds(3));
-                MainWindow.Current.Info("环境防护已关：浏览器、专属线路和反代都已停");
+                Snapshot? stopped = await MainWindow.Current.WaitSnapshotAsync(s => s.Status.O("env").S("state") == "off"
+                    && s.Sessions.Count == 0 && s.Relay is not null && !s.Relay.B("enabled") && !s.Relay.B("running"), TimeSpan.FromSeconds(3));
+                MainWindow.Current.Info(stopped is null ? "未收到停止确认，状态未知" : "环境防护已关：浏览器、专属线路和反代都已停");
             }
         }
         finally

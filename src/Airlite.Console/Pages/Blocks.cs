@@ -19,7 +19,7 @@ internal static class Blocks
     /// <returns>滚动容器。</returns>
     public static ScrollViewer Page(StackPanel body)
     {
-        body.Margin = new Thickness(32, 24, 32, 32);
+        body.Margin = new Thickness(32, 0, 32, 32);
         body.SetResourceReference(FrameworkElement.MaxWidthProperty, "PageWidth"); // 和 XAML 页同一个页宽
         return new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
     }
@@ -33,7 +33,7 @@ internal static class Blocks
     {
         Border card = new()
         {
-            Child = child, CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(1), Padding = new Thickness(24),
+            Child = child, CornerRadius = new CornerRadius(16), BorderThickness = new Thickness(1), Padding = new Thickness(24),
             Margin = new Thickness(0, 0, 0, 16),
         }; // 卡片
         Ui.Ids(card, id, name);

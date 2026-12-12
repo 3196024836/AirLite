@@ -1,4 +1,4 @@
-﻿<UserControl x:Class="AirLite.Gui.Pages.SettingsPage"
+<UserControl x:Class="AirLite.Gui.Pages.SettingsPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <!-- 原型 15：左边分组导航，右边一次只显示一组；每组一张卡，一行一个设置（左边说明，右边控件） -->
@@ -10,7 +10,7 @@
         </Style>
         <!-- 行标题 -->
         <Style x:Key="SetTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontSize" Value="14" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
         </Style>
@@ -27,13 +27,13 @@
         </Style>
         <!-- 卡片标题 -->
         <Style x:Key="GroupTitle" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="{DynamicResource FsLead}" />
+            <Setter Property="FontSize" Value="18" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
             <Setter Property="Margin" Value="0,0,0,16" />
         </Style>
     </UserControl.Resources>
-    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24,32,32">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,0,32,32">
         <Grid MaxWidth="{StaticResource PageWidth}">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="200" />
@@ -132,8 +132,8 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel>
-                                <TextBlock Style="{StaticResource FieldLabel}" Text="新账号默认出口策略" Margin="0,0,0,8" />
-                                <ComboBox x:Name="CmbPolicy" AutomationProperties.AutomationId="cmbDefaultPolicy" AutomationProperties.Name="默认出口策略" />
+                                <TextBlock Style="{StaticResource FieldLabel}" Text="出口模式" Margin="0,0,0,8" />
+                                <TextBlock Style="{StaticResource SetHint}" Text="请在「订阅」页统一切换" />
                             </StackPanel>
                             <StackPanel Grid.Column="2">
                                 <TextBlock Style="{StaticResource FieldLabel}" Text="订阅自动更新间隔（小时）" Margin="0,0,0,8" />

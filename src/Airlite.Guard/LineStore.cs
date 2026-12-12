@@ -15,6 +15,20 @@ namespace Airlite.Guard;
 /// </summary>
 internal sealed class LineStore
 {
+    internal Func<string>? ExitMode { get; init; }
+
+    // 只投影本模式下可用的实测结果，不覆盖已存证据。旧记录没有稳定性样本，不能冒充固定出口。
+    internal static JsonObject CheckForMode(JsonObject? check, string mode)
+    {
+        if (check is null) return PendingCheck();
+        if (mode == "fixed-ip" && check["state"]?.GetValue<string>() == "passed" &&
+            (check["stableIp"]?.GetValue<bool>() != true || check["exit"]?["ip"]?.GetValue<string>() is not { Length: > 0 }))
+            return new JsonObject { ["state"] = "pending", ["reason"] = "尚未核对出口稳定性，请点「完整检测」" };
+        if (mode == "variable" && check["unstable"]?.GetValue<bool>() == true)
+            return new JsonObject { ["state"] = "pending", ["reason"] = "已切换出口可变，请重新完整检测" };
+        return (JsonObject)check.DeepClone();
+    }
+
     private const int MaxDownloadBytes = 4 * 1024 * 1024; // 订阅最大 4 MB
     private static readonly byte[] Entropy = "AirLite.Nodes/1"u8.ToArray(); // DPAPI 附加熵
 
@@ -38,7 +52,11 @@ internal sealed class LineStore
     /// <param name="text">订阅内容或节点 URI 列表（可空）。</param>
     /// <param name="clientPid">发起方 PID（审计用）。</param>
     /// <returns>导入结果（节点数、忽略、拒绝，均已脱敏）。</returns>
-    public JsonObject Import(string name, string? url, string? text, int clientPid)
+    public JsonObject Import(string name, string? url, string? text, int clientPid) =>
+        ImportCore(name, url, text, clientPid, null);
+
+    // 刷新下载不持锁，落盘时必须还是原来的来源，不能把用户刚删除的订阅重新导入。
+    private JsonObject ImportCore(string name, string? url, string? text, int clientPid, string? refreshId)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 48)
         {
@@ -79,6 +97,11 @@ internal sealed class LineStore
             JsonObject? existing = FindByName(sources, name); // 同名旧来源（含并发导入时刚写进去的）
             string? staleKey = existing?["vault"]?.GetValue<string>(); // 旧来源的保管库键
             string? oldId = existing?["id"]?.GetValue<string>(); // 旧来源 id
+            if (refreshId is not null && (oldId != refreshId || oldId != sourceId))
+            {
+                throw new InvalidOperationException("订阅已删除或替换，本次更新已取消");
+            }
+
             if (existing is not null)
             {
                 sources.Remove(existing);
@@ -146,13 +169,63 @@ internal sealed class LineStore
     public JsonObject Refresh(string name, int clientPid)
     {
         string? key; // 保管库键：以来源清单里记的为准（兼容旧版 sub:名字）
+        string id;
         lock (sync)
         {
-            key = FindByName(LoadSources(), name)?["vault"]?.GetValue<string>();
+            JsonObject source = FindByName(LoadSources(), name) ?? throw new KeyNotFoundException("订阅已删除");
+            key = source["vault"]?.GetValue<string>();
+            id = source["id"]!.GetValue<string>();
         }
 
         string url = (key is null ? null : vault.Get(key)) ?? throw new KeyNotFoundException($"来源 {name} 没有订阅链接");
-        return Import(name, url, null, clientPid);
+        return ImportCore(name, url, null, clientPid, id);
+    }
+
+    /// <summary>按来源 id 删除订阅或 YAML。先核对账号和链式引用，保留其他来源及住宅 IP。</summary>
+    public bool RemoveSource(string id, int clientPid)
+    {
+        lock (sync)
+        {
+            JsonArray sources = LoadSources();
+            JsonObject? source = sources.OfType<JsonObject>().FirstOrDefault(s => s["id"]?.GetValue<string>() == id);
+            if (source is null) return false;
+            if (id == ResidentialSourceId) throw new InvalidOperationException("住宅 IP 请逐条删除");
+
+            JsonObject file = LoadNodes();
+            JsonArray nodes = file["nodes"]!.AsArray();
+            List<JsonObject> removed = nodes.OfType<JsonObject>().Where(n => n["source"]?.GetValue<string>() == id).ToList();
+            HashSet<string> ids = removed.Select(n => n["id"]!.GetValue<string>()).ToHashSet();
+            List<string> users = ids.SelectMany(n => NodeUsers?.Invoke(n) ?? []).Distinct().ToList();
+            if (users.Count > 0)
+            {
+                throw new InvalidOperationException($"账号「{string.Join("」「", users.Take(3))}」正在使用这个来源。请先在账号详情更换节点，再删除来源。");
+            }
+
+            if (nodes.OfType<JsonObject>().Any(n => n["chain"]?.GetValue<string>() is { } front && ids.Contains(front)))
+            {
+                throw new InvalidOperationException("有住宅 IP 使用这个来源作为前置节点。请先解除链式引用，再删除来源。");
+            }
+
+            string path = Path.Combine(directory, "sources.json");
+            byte[] original = File.ReadAllBytes(path);
+            sources.Remove(source);
+            foreach (JsonObject node in removed) nodes.Remove(node);
+            SaveNodes(file);
+            try
+            {
+                SecureStore.WriteAtomic(path, Encoding.UTF8.GetBytes(sources.ToJsonString()));
+                if (source["vault"]?.GetValue<string>() is { } key) vault.Delete(key, clientPid);
+            }
+            catch
+            {
+                foreach (JsonObject node in removed) nodes.Add(node);
+                SaveNodes(file);
+                SecureStore.WriteAtomic(path, original);
+                throw;
+            }
+
+            return true;
+        }
     }
 
     /// <summary>订阅链接在保管库里的键。只用来源 id（小写十六进制），所以显示名里有空格、符号、emoji 都不影响。</summary>
@@ -180,6 +253,7 @@ internal sealed class LineStore
     {
         lock (sync)
         {
+            string mode = ExitMode?.Invoke() ?? "variable";
             JsonArray nodes = new(LoadNodes()["nodes"]!.AsArray().OfType<JsonObject>()
                 .Where(n => !NodeKinds.IsPolicy(n["type"]?.GetValue<string>(), n["name"]?.GetValue<string>())).Select(n =>
             {
@@ -190,7 +264,7 @@ internal sealed class LineStore
                     ["name"] = n["name"]!.GetValue<string>(),
                     ["type"] = n["type"]!.GetValue<string>(),
                     ["udp"] = n["transport"]!.GetValue<byte>() == 17,
-                    ["check"] = n["check"]?.DeepClone() ?? PendingCheck(),
+                    ["check"] = CheckForMode(n["check"] as JsonObject, mode),
                 }; // 节点摘要
                 if (n["tag"] is JsonNode tag)
                 {
@@ -202,7 +276,7 @@ internal sealed class LineStore
 
                 return (JsonNode)item;
             }).ToArray()); // 节点列表
-            return new JsonObject { ["sources"] = LoadSources(), ["nodes"] = nodes };
+            return new JsonObject { ["sources"] = LoadSources(), ["nodes"] = nodes, ["exitPolicy"] = mode };
         }
     }
 
@@ -235,7 +309,16 @@ internal sealed class LineStore
                 return false; // 节点已被刷新订阅删掉或定义已变，结果作废
             }
 
-            node["check"] = check.DeepClone();
+            JsonObject next = check.DeepClone().AsObject(); // 重测不能让旧结果继续作为通过凭证
+            if (next["state"]?.GetValue<string>() == "running" && node["check"] is JsonObject previous)
+            {
+                var hint = ZonePolicy.NodeHint(previous); // 只把上次通过的 IP、时区带到重测（含临时重试）
+                if (hint.Zone is not null)
+                {
+                    next["priorExit"] = new JsonObject { ["ip"] = hint.Ip, ["timezone"] = hint.Zone };
+                }
+            }
+            node["check"] = next;
             SaveNodes(file);
             return true;
         }
@@ -536,13 +619,20 @@ internal sealed class LineStore
     /// </summary>
     /// <param name="id">节点 id。</param>
     /// <returns>节点。</returns>
-    public NodeDef GetNode(string id)
+    public NodeDef GetNode(string id) => GetNode(id, out _);
+
+    /// <summary>从同一份节点快照读取定义和上次通过的时区，避免额外解密整个节点库。</summary>
+    /// <param name="id">节点编号。</param>
+    /// <param name="hint">上次实测出口和时区；不能当作通过凭证。</param>
+    /// <returns>节点定义。</returns>
+    public NodeDef GetNode(string id, out (string? Ip, string? Zone) hint)
     {
         lock (sync)
         {
             JsonArray list = LoadNodes()["nodes"]!.AsArray(); // 节点数组
             JsonObject node = list.OfType<JsonObject>()
                 .FirstOrDefault(n => n["id"]?.GetValue<string>() == id) ?? throw new KeyNotFoundException($"没有节点 {id}"); // 节点
+            hint = ZonePolicy.NodeHint(node["check"] as JsonObject);
             JsonObject mihomo = node["mihomo"]!.AsObject().DeepClone().AsObject(); // mihomo 定义
             if (node["vault"]?.GetValue<string>() is string key)
             {
@@ -578,17 +668,14 @@ internal sealed class LineStore
             throw new InvalidDataException("订阅链接必须是 http(s)");
         }
 
-        using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AutomaticDecompression = DecompressionMethods.All })
+        using HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AutomaticDecompression = DecompressionMethods.All, ConnectTimeout = TimeSpan.FromSeconds(12) })
         {
-            Timeout = TimeSpan.FromSeconds(20),
+            Timeout = TimeSpan.FromSeconds(60),
             MaxResponseContentBufferSize = MaxDownloadBytes,
         }; // 直连客户端
         http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("clash.meta", null));
         using HttpResponseMessage response = http.GetAsync(uri).GetAwaiter().GetResult(); // 响应
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidDataException($"订阅下载失败：HTTP {(int)response.StatusCode}");
-        }
+        response.EnsureSuccessStatusCode(); // 保留结构化状态码，由管道统一转成中文
 
         string text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult(); // 内容
         string? info = response.Headers.TryGetValues("subscription-userinfo", out IEnumerable<string>? values)

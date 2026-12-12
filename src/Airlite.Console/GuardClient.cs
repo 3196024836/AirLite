@@ -97,7 +97,22 @@ internal static class GuardClient
     /// <returns>响应里的 data（可能为 null）。</returns>
     public static async Task<JsonNode?> CallAsync(JsonObject request, int timeoutMs = 0, CancellationToken token = default)
     {
-        string text = await CallRawAsync(request, null, timeoutMs, null, token).ConfigureAwait(false); // 响应文本
+        string text; // 统一处理界面命令、状态长连接、更新和隧道面板的管道错误
+        try
+        {
+            text = await CallRawAsync(request, null, timeoutMs, null, token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is TimeoutException or IOException or Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            throw new GuardException(error switch
+            {
+                TimeoutException => "连接后台服务超时，请稍后重试。",
+                IOException => "与后台服务的连接已断开，请稍后重试。",
+                InvalidOperationException when error.Message.Contains("拒绝通信") => "无法确认后台服务身份，已停止通信。",
+                UnauthorizedAccessException => "没有连接后台服务的权限。",
+                _ => "无法连接后台服务，请确认服务正在运行。",
+            });
+        }
         JsonNode? node; // 响应 JSON
         try
         {
@@ -115,7 +130,9 @@ internal static class GuardClient
 
         if (obj["ok"]?.GetValue<bool>() != true)
         {
-            throw new GuardException(obj["error"]?.ToString() ?? "Guard 返回失败");
+            string? reason = obj["error"]?.ToString(); // 兼容尚未升级、直接回传系统异常的服务
+            throw new GuardException(reason?.Any(ch => ch is >= '一' and <= '鿿') == true
+                ? reason : "后台服务未能完成操作，请稍后重试。");
         }
 
         return obj["data"];

@@ -275,6 +275,9 @@ internal sealed class WfpRules
     {
         List<WfpFilterSpec> list = []; // 结果
 
+        // 增补或修复按标识匹配，不能让多个同名程序共享一个显示名。
+        static string Label(ManagedProgram p) => $"{Path.GetFileName(p.Path)} [slot {p.Slot}]";
+
         // R1/R2/R4：业务程序四层硬拒绝，持久一份 + 开机一份。
         foreach (ManagedProgram program in policy.Programs.Where(p => p.Role is not (ProgramRole.Console or ProgramRole.BrowserHost)))
         {
@@ -288,9 +291,9 @@ internal sealed class WfpRules
             {
                 WfpCondition[] app = [new WfpCondition.App(program.Path)]; // 条件：只认该路径
                 string id = $"{rule}/{layerName}/{program.Path}"; // 键的来源
-                list.Add(new WfpFilterSpec(KeyOf("deny/" + id), $"AirLite {rule} deny {layerName} {Path.GetFileName(program.Path)}",
+                list.Add(new WfpFilterSpec(KeyOf("deny/" + id), $"AirLite {rule} deny {layerName} {Label(program)}",
                     layer, false, DenyWeight, FilterPersistent, app));
-                list.Add(new WfpFilterSpec(KeyOf("boot/" + id), $"AirLite {rule} boot {layerName} {Path.GetFileName(program.Path)}",
+                list.Add(new WfpFilterSpec(KeyOf("boot/" + id), $"AirLite {rule} boot {layerName} {Label(program)}",
                     layer, false, DenyWeight, FilterBootTime, app));
             }
         }
@@ -305,9 +308,9 @@ internal sealed class WfpRules
                     ? new WfpCondition.RemoteV4(IPAddress.Parse("127.0.0.0"), 8)
                     : new WfpCondition.RemoteV6(IPAddress.IPv6Loopback, 128); // 回环地址段
                 string id = $"R5/{layerName}/{program.Path}"; // 键的来源
-                list.Add(new WfpFilterSpec(KeyOf("deny/" + id), $"AirLite R5 deny {layerName} {Path.GetFileName(program.Path)}",
+                list.Add(new WfpFilterSpec(KeyOf("deny/" + id), $"AirLite R5 deny {layerName} {Label(program)}",
                     layer, false, DenyWeight, FilterPersistent, [new WfpCondition.App(program.Path)]));
-                list.Add(new WfpFilterSpec(KeyOf("loop/" + id), $"AirLite R5 loopback {layerName} {Path.GetFileName(program.Path)}",
+                list.Add(new WfpFilterSpec(KeyOf("loop/" + id), $"AirLite R5 loopback {layerName} {Label(program)}",
                     layer, true, PermitWeight, FilterPersistent, [new WfpCondition.App(program.Path), loopback]));
             }
         }
@@ -324,7 +327,7 @@ internal sealed class WfpRules
                 foreach (ManagedProgram program in policy.Of(reservation.Role))
                 {
                     list.Add(new WfpFilterSpec(KeyOf($"own/{id}/{program.Path}"),
-                        $"AirLite R3 owner {layerName} {reservation.Low}-{reservation.High} {Path.GetFileName(program.Path)}",
+                        $"AirLite R3 owner {layerName} {reservation.Low}-{reservation.High} {Label(program)}",
                         layer, true, PermitWeight, FilterPersistent, [new WfpCondition.App(program.Path), ports]));
                 }
             }

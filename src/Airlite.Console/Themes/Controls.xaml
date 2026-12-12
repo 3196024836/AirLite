@@ -1,4 +1,4 @@
-﻿<!--
+<!--
     控件样式：只引用令牌（DynamicResource），深浅切换时自动换色。
     样式键名沿用旧版（PlainButton / PrimaryButton / Card / FieldLabel …），各页不用改引用。
     悬停、按下只用透明度和颜色的瞬时切换；需要过渡的动效统一在代码里走 Motion（尊重"减少动效"）。
@@ -677,30 +677,30 @@
     <!-- 开关样式的勾选框：没文字，轨道 + 圆钮；勾上时主色轨道淡入、圆钮滑到右边（说明文字放在同一行左边）。
          滑动和淡入由 Interact 的类处理器播（Motion.Base）；下面的触发器只是处理器接手前的静态兜底，终值一致。 -->
     <Style x:Key="SwitchCheck" TargetType="{x:Type CheckBox}">
-        <Setter Property="Width" Value="40" />
-        <Setter Property="Height" Value="22" />
+        <Setter Property="Width" Value="48" />
+        <Setter Property="Height" Value="27" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="FocusVisualStyle" Value="{x:Null}" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type CheckBox}">
-                    <!-- 三态：关 = 暗轨道；开 = 主色轨道 + 外圈光晕 + 一道光流过（反代总开关开着时每 2.6 秒流一次）；
+                    <!-- 三态：关 = 暗轨道；开 = 主色轨道 + 外圈光晕 + 一道光流过；
                          锁住 = 轨道变淡、虚线描边，圆钮上一把锁的锁梁从上方扣下，扣上时荡开一圈。动画都由 Interact 经 Motion 播 -->
                     <Grid Background="Transparent">
-                        <Border x:Name="glow" CornerRadius="11" Background="{DynamicResource AccentBrush}" Opacity="0" IsHitTestVisible="False"
+                        <Border x:Name="glow" CornerRadius="13.5" Background="{DynamicResource SwitchOnBrush}" Opacity="0" IsHitTestVisible="False"
                                 RenderTransformOrigin="0.5,0.5">
                             <Border.RenderTransform>
-                                <ScaleTransform ScaleX="1.2" ScaleY="1.45" />
+                                <ScaleTransform ScaleX="1.08" ScaleY="1.16" />
                             </Border.RenderTransform>
                             <Border.Effect>
                                 <BlurEffect Radius="8" />
                             </Border.Effect>
                         </Border>
-                        <Border x:Name="track" CornerRadius="11" Background="{DynamicResource LineStrongBrush}" />
-                        <Border x:Name="trackOn" CornerRadius="11" Background="{DynamicResource AccentBrush}" Opacity="0" />
+                        <Border x:Name="track" CornerRadius="13.5" Background="{DynamicResource LineStrongBrush}" />
+                        <Border x:Name="trackOn" CornerRadius="13.5" Background="{DynamicResource SwitchOnBrush}" Opacity="0" />
                         <Grid IsHitTestVisible="False">
                             <Grid.Clip>
-                                <RectangleGeometry Rect="0,0,40,22" RadiusX="11" RadiusY="11" />
+                                <RectangleGeometry Rect="0,0,48,27" RadiusX="13.5" RadiusY="13.5" />
                             </Grid.Clip>
                             <!-- 光带：主色上的反白，两头渐隐（用遮罩渐隐，颜色仍走令牌） -->
                             <Rectangle x:Name="flow" Width="16" HorizontalAlignment="Left" Opacity="0" Fill="{DynamicResource OnAccentBrush}">
@@ -713,19 +713,19 @@
                                 </Rectangle.OpacityMask>
                             </Rectangle>
                         </Grid>
-                        <Rectangle x:Name="lockRim" RadiusX="11" RadiusY="11" StrokeThickness="1" StrokeDashArray="2 2"
+                        <Rectangle x:Name="lockRim" RadiusX="13.5" RadiusY="13.5" StrokeThickness="1" StrokeDashArray="2 2"
                                    Stroke="{DynamicResource IdleBrush}" Opacity="0" IsHitTestVisible="False" />
-                        <Border x:Name="ring" CornerRadius="11" BorderThickness="1" BorderBrush="Transparent" />
-                        <Ellipse x:Name="knob" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Fill="{DynamicResource SurfaceBrush}" />
+                        <Border x:Name="ring" CornerRadius="13.5" BorderThickness="1" BorderBrush="Transparent" />
+                        <Ellipse x:Name="knob" Width="21" Height="21" Margin="3,0" HorizontalAlignment="Left" Fill="{DynamicResource OnAccentBrush}" />
                         <!-- 锁扣合上时荡开的一圈 -->
-                        <Ellipse x:Name="lockWave" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" StrokeThickness="1.5"
+                        <Ellipse x:Name="lockWave" Width="21" Height="21" Margin="3,0" HorizontalAlignment="Left" StrokeThickness="1.5"
                                  Stroke="{DynamicResource IdleBrush}" Opacity="0" IsHitTestVisible="False" RenderTransformOrigin="0.5,0.5">
                             <Ellipse.RenderTransform>
                                 <ScaleTransform />
                             </Ellipse.RenderTransform>
                         </Ellipse>
                         <!-- 锁：锁梁（lockShackle）单独一层，锁住时从上方扣下；锁身固定 -->
-                        <Canvas x:Name="lockMark" Width="16" Height="16" Margin="3,0" HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False">
+                        <Canvas x:Name="lockMark" Width="16" Height="16" Margin="6,0" HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False">
                             <Path x:Name="lockShackle" Data="M5.5,8 V6 A2.5,2.5 0 0 1 10.5,6 V8" Stroke="{DynamicResource IdleBrush}" StrokeThickness="1.5" />
                             <Rectangle Canvas.Left="4" Canvas.Top="7.5" Width="8" Height="6" RadiusX="1.5" RadiusY="1.5" Fill="{DynamicResource IdleBrush}" />
                         </Canvas>
@@ -735,7 +735,7 @@
                             <Setter TargetName="trackOn" Property="Opacity" Value="1" />
                             <Setter TargetName="knob" Property="RenderTransform">
                                 <Setter.Value>
-                                    <TranslateTransform X="18" />
+                                    <TranslateTransform X="21" />
                                 </Setter.Value>
                             </Setter>
                             <Setter TargetName="knob" Property="Fill" Value="{DynamicResource OnAccentBrush}" />
@@ -834,7 +834,11 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="{x:Type ListBox}">
-                    <ItemsPresenter />
+                    <ScrollViewer Focusable="False" CanContentScroll="False"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}">
+                        <ItemsPresenter />
+                    </ScrollViewer>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

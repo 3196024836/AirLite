@@ -89,7 +89,7 @@ internal sealed partial class GuardCore
 
         if (!bound.Contains(id))
         {
-            return "第 ① 步还没做：先登录 Claude";
+            return "第 ① 步还没做：先关联反代账号（与网页登录状态无关）";
         }
 
         if (config["relay"]?["enabled"]?.GetValue<bool>() != true)

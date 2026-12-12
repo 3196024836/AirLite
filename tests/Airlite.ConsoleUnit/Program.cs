@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
@@ -326,9 +326,9 @@ foreach (string file in sources.Where(f => f.EndsWith(".xaml", StringComparison.
 
 Check("页面 XAML 不写死颜色、颜色用 DynamicResource", hardcoded.Count == 0, string.Join(", ", hardcoded));
 
-// 间距和字号只用设计档位（airlite-ui 技能）；零碎值（14/18/22、13.5…）会让各页对不齐
+// 间距和字号只用设计档位（airlite-ui 技能）；零碎值（15/17、13.5…）会让各页对不齐
 HashSet<double> spaceScale = [0, 1, 2, 4, 8, 12, 16, 24, 32, 40, 48]; // 间距档位（0/1/2 用于细线和微调）
-HashSet<double> fontScale = [12, 13, 14, 16, 20, 28]; // 字号档位
+HashSet<double> fontScale = [12, 13, 14, 16, 18, 20, 22, 28]; // 字号档位
 List<string> offScale = [];
 foreach (string file in sources.Where(f => !f.Contains($"{Path.DirectorySeparatorChar}Themes{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
 {
@@ -381,14 +381,16 @@ Check("文本框、密码框的 Padding 不在文字宿主外再套一次", doub
 string all = string.Join("\n", sources.Select(File.ReadAllText)); // 全部源码
 string[] requiredIds =
 [
-    "winMain", "browserFrame", "btnStopAll", "btnAckAlert", "btnDismissError", "dotConnection",
-    "txtAlert", "txtConnection", "txtError", "txtInfo", "tabBrowser", "btnCloseBrowser", "swProtect", "btnCheckAccountNetwork", "btnReverify", "btnAckStop", "btnBusy",
+    "winMain", "browserFrame", "btnStopAll", "btnAckAlert", "btnDismissError", "btnNewBack", "btnCheckAccounts", "modeFixed",
+    "txtAlert", "btnDetailAccounts", "txtError", "txtInfo", "btnBrowserAccounts", "btnCloseBrowser", "swProtect", "btnCheckAll", "btnReverify", "btnAckStop", "btnBusy",
     "txtClaudeCount", "alertBanner", "gateCard", "btnTheme", "chkReduceMotion",
-    "pillEnv", "txtEnvTop", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers", // v3 外壳：环境状态常驻
+    "pillEnv", "txtEnvTop", "btnOpenImport", "cardAuthorization", "modeVariable", // v8：标题栏保留单一状态入口
     "txtEnvState", "btnRecheck", "noteEnvLocked", "swRelayMaster", "btnAddAccount", // v3 环境门（v4：横幅撤掉，反代开关并进首页总开关）
     "btnBackAccounts", "btnBrowserBack", "txtBarRelay", "txtCardRelay", "btnBackAccount", "btnCopyAddress", "btnCopyFreshKey", "btnSaveQuota", // v4 账号详情、浏览器顶条、反代页
     "btnTestAll", "chkAutostart", "btnCheckUpdate", "btnOpenBackup", "chkAutoEnable", // v3 订阅、设置
 ]; // 浏览器通过后直接显示，进入按钮改为浏览器标签
+Check("v8 不再重复连接、浏览器标签和底栏状态", new[] { "dotConnection", "txtConnection", "tabBrowser", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers" }
+    .All(id => !all.Contains($"\"{id}\"", StringComparison.Ordinal)));
 List<string> lost = requiredIds.Where(id => !all.Contains($"\"{id}\"", StringComparison.Ordinal)).ToList(); // 丢了的
 Check("0.7 主要操作和状态的自动化编号齐全", lost.Count == 0, string.Join(", ", lost));
 Check("导航编号前缀还在", all.Contains("\"nav_\" +", StringComparison.Ordinal));
@@ -743,13 +745,16 @@ NodeFilterTests.Run((name, ok, detail) => Check(name, ok, detail)); // 节点筛
 string linesPage = File.ReadAllText(Path.Combine(consoleDir, "Pages", "LinesPage.xaml.cs")) + File.ReadAllText(Path.Combine(consoleDir, "Pages", "NodeView.cs")); // 订阅页源码（节点行在 NodeView）
 Check("节点详情的结论行走 NodeFilter.Verdict（合格的不写“原因”、不标红）", linesPage.Contains("NodeFilter.Verdict(state,") && !linesPage.Contains("\"原因：\" + check.S(\"reason\")"), "");
 string motionSource = File.ReadAllText(Path.Combine(consoleDir, "Motion.cs")); // 动效源码
-System.Text.RegularExpressions.Match heartFps = System.Text.RegularExpressions.Regex.Match(motionSource, @"HeartFrameRate = (\d+);"); // 心跳帧率常量
-string mainWindowSource = File.ReadAllText(Path.Combine(consoleDir, "MainWindow.xaml.cs")); // 主窗口源码
-Check("实时防护心跳限帧（≤24 帧/秒，不按 WPF 默认 60 帧白耗 CPU）", heartFps.Success && int.Parse(heartFps.Groups[1].Value) <= 24 && mainWindowSource.Contains("Motion.HeartFrameRate)"), heartFps.Value);
+string mainWindowSource = File.ReadAllText(Path.Combine(consoleDir, "MainWindow.xaml.cs"));
+Check("v8 外壳没有常驻心跳动画", !motionSource.Contains("HeartFrameRate") &&
+    !mainWindowSource.Contains("RepeatBehavior.Forever") && !mainWindowSource.Contains("Motion.Heart"));
 string interactSource = File.ReadAllText(Path.Combine(consoleDir, "Interact.cs")); // 开关动效源码（只给 CheckBox 挂处理器）
 string controlsXaml = File.ReadAllText(Path.Combine(consoleDir, "Themes", "Controls.xaml")); // 控件样式
 int switchStart = controlsXaml.IndexOf("x:Key=\"SwitchCheck\"", StringComparison.Ordinal); // 开关样式起点
 string switchStyle = switchStart < 0 ? "" : controlsXaml[switchStart..controlsXaml.IndexOf("</Style>", switchStart, StringComparison.Ordinal)]; // 开关样式整段
+Check("开关模板静止位置与动画终点一致，光带完全退出轨道",
+    switchStyle.Contains("Width\" Value=\"48\"") && switchStyle.Contains("TranslateTransform X=\"21\"")
+    && interactSource.Contains("KnobTravel = 21;") && interactSource.Contains("FlowEnd = 48;"));
 List<string> partNames = System.Text.RegularExpressions.Regex.Matches(interactSource, @"FindName\(""(\w+)""").Select(m => m.Groups[1].Value).Distinct().ToList(); // Interact 要找的模板部件
 List<string> missingParts = partNames.Where(n => !switchStyle.Contains($"x:Name=\"{n}\"")).ToList(); // 开关样式里缺的部件（缺了就静默不画，比如锁）
 Check("开关样式有 Interact 要的全部部件（锁住状态真能画出锁）", partNames.Contains("lockMark") && missingParts.Count == 0, "缺：" + string.Join(",", missingParts));

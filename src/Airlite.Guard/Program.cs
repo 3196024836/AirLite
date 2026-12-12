@@ -20,6 +20,7 @@ try
         "service" => RunService(policyPath),
         "console" => RunConsole(policyPath, !args.Contains("--no-wfp"), Option(args, "--pipe"), Option(args, "--usage-url")),
         "install-rules" => InstallRules(policyPath),
+        "rollback-views" => RollbackViews(policyPath, Option(args, "--previous") ?? throw new ArgumentException("缺少旧策略")),
         "uninstall-rules" => UninstallRules(policyPath),
         "rules" => ShowRules(policyPath),
         "selfcheck" => SelfCheck(policyPath),
@@ -105,6 +106,23 @@ static int RunConsole(string path, bool wfp, string? pipeName, string? usageUrl)
     input.Start();
     done.Wait();
     return 0;
+}
+
+// 仅在停止服务后的升级回滚中使用。禁止改动旧策略的任何规则，也不清扫未知规则。
+static int RollbackViews(string path, string previous)
+{
+    GuardPolicy current = GuardPolicy.Load(path);
+    GuardPolicy old = GuardPolicy.Load(previous);
+    if (old.SlotCount != 1 || current.SlotCount <= old.SlotCount || current.DataDir != old.DataDir)
+        throw new InvalidDataException("并非原地扩展槽位");
+    WfpRules before = new(old);
+    WfpRules expanded = new(current);
+    HashSet<Guid> keep = before.Specs.Select(s => s.Key).ToHashSet();
+    if (!keep.SetEquals(new WfpRules(new GuardPolicy { Programs = current.Programs.Where(p => p.Slot <= old.SlotCount).ToList(), Reservations = current.Reservations }).Specs.Select(s => s.Key)))
+        throw new InvalidDataException("旧规则集不匹配");
+    using WfpEngine engine = new(dynamic: false, "AirLite rollback views");
+    foreach (WfpFilterSpec spec in expanded.Specs.Where(s => !keep.Contains(s.Key))) engine.DeleteFilter(spec.Key);
+    return before.Inspect(engine, new ActiveKeySet()).Intact ? 0 : 2;
 }
 
 /// <summary>安装持久规则和开机过滤器（需要管理员）。</summary>

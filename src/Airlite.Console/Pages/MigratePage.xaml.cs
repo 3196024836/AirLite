@@ -27,6 +27,8 @@ public partial class MigratePage : UserControl, IPage
     private bool busy; // 忙碌标记
 
     /// <summary>创建页面。</summary>
+    private void OnBack(object sender, RoutedEventArgs e) => MainWindow.Current.Navigate("settings");
+
     public MigratePage()
     {
         InitializeComponent();

@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 
 namespace AirLite.Gui;
 
@@ -39,6 +39,45 @@ internal sealed class Snapshot
         Key = copy.ToJsonString() + "|" + string.Join("|", configs.Select(c => c.ToJsonString())) + "|" + relay?.ToJsonString();
     }
 
+    /// <summary>优先显示正在阻断的会话，其次是已结束、仍需处理的账号检测。</summary>
+    public (string Id, string Name, string Reason, bool ShowGate)? AccountIssue
+    {
+        get
+        {
+            foreach (JsonObject account in Configs.Where(c => !IsDiscarded(c)))
+            {
+                string id = account.S("id");
+                Gate gate = GateLogic.Decide(Status, id, true);
+                if (gate is Gate.Fail or Gate.Fused)
+                {
+                    JsonObject? state = gate == Gate.Fail ? Session(id) : Status.O("lastStops").O(id);
+                    string reason = state.S("reason");
+                    return (id, account.S("name"), reason.Length > 0 ? reason : GateLogic.TextOf(gate), true);
+                }
+            }
+
+            foreach (JsonObject item in Relay.O("ready").Arr("accounts"))
+            {
+                if (item.S("light") != "red" || item.B("claudeChecking") || Config(item.S("id")) is not { } config || IsDiscarded(config)) continue;
+                string reason = item.Texts("problems").FirstOrDefault() ?? item.O("next").S("text");
+                return (item.S("id"), config.S("name"), reason, false);
+            }
+
+            return null;
+        }
+    }
+
+    public int AuthorizedCount => Relay.O("ready").Arr("accounts").Count(a => a.B("loggedIn") && a.B("relayOn"));
+
+    public static string Authorization(JsonObject? account)
+    {
+        if (account.B("loggedIn") && account.B("relayOn"))
+        {
+            return "已授权";
+        }
+        return account.B("loggedIn") ? "待授权" : "未登录";
+    }
+
     /// <summary>全局警报（规则被外部改了等）；没有返回 null。</summary>
     public JsonObject? Alert => Status.O("alert");
 
@@ -56,7 +95,7 @@ internal sealed class Snapshot
     public static bool HasBrowser(JsonObject? session) => session is not null && !session.B("lineOnly");
 
     /// <summary>开着浏览器的会话数（不算只开线路的）。</summary>
-    public int BrowserCount => Sessions.Count(HasBrowser);
+    public int BrowserCount => Sessions.Count(s => HasBrowser(s) && s.S("state") == "Open" && s.I("browserPid") > 0);
 
     /// <summary>取某工作区配置。</summary>
     /// <param name="id">工作区 id。</param>

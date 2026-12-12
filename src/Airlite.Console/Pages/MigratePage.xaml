@@ -30,6 +30,7 @@
     </UserControl.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24">
         <StackPanel MaxWidth="{StaticResource PageWidth}">
+            <Button Style="{StaticResource GhostButton}" Content="← 返回设置" HorizontalAlignment="Left" Click="OnBack" Margin="0,0,0,12" AutomationProperties.AutomationId="btnMigrateBack" />
             <!-- 标题 + “只读预览”胶囊 -->
             <StackPanel Orientation="Horizontal" Margin="0,0,0,24">
                 <Border CornerRadius="11" Padding="8,4" VerticalAlignment="Center" Background="{DynamicResource OkSoftBrush}"

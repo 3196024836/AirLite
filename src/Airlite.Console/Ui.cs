@@ -144,19 +144,7 @@ internal static class Ui
             : iso;
     }
 
-    /// <summary>出口策略的中文名。</summary>
-    /// <param name="policy">fixed-ip / same-asn / same-country。</param>
-    /// <returns>中文名。</returns>
-    public static string PolicyName(string policy) => policy switch
-    {
-        "fixed-ip" => "固定 IP（推荐）",
-        "same-asn" => "同一运营商 ASN",
-        "same-country" => "同一国家",
-        _ => policy,
-    };
 
-    /// <summary>出口策略的全部取值。</summary>
-    public static readonly string[] Policies = ["fixed-ip", "same-asn", "same-country"]; // 出口策略
 }
 
 /// <summary>

@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -35,10 +35,12 @@ internal sealed class EnterView : UserControl, IPage
     private readonly TextBlock barName = new() { FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }; // 浏览器顶条：账号
     private readonly TextBlock barExit = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：出口
     private readonly TextBlock barRelay = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：这个账号的反代
-    private string? scanning; // 正在复核的账号
     private readonly Button btnStart; // 开始检测
     private readonly Button btnBusy; // 检测中
+    private readonly Button btnAcceptExit;
     private readonly Button btnReverify; // 重新检测
+    private readonly Button btnRetryPage;
+    private readonly Button btnSubscription;
     private readonly Button btnRepair; // 去修复
     private readonly Button btnAckStop; // 我已确认
     private readonly Button btnClose; // 关闭浏览器
@@ -48,26 +50,19 @@ internal sealed class EnterView : UserControl, IPage
     private bool rowsShown; // 检测行已在眼前
     private bool shown; // 进入页在眼前
     private Snapshot? last; // 最近快照
-    private readonly Grid scanHost = new() { ClipToBounds = true }; // 检测项 + 扫描光线
-    private readonly TranslateTransform beamMove = new(); // 扫描光线的位置
-    private readonly Grid beam = new() { Height = ScanBeam, VerticalAlignment = VerticalAlignment.Top, Opacity = 0, IsHitTestVisible = false }; // 扫描光线（一条主色细线 + 上方渐隐的拖尾）
-    private int scanTurn; // 第几次扫描（扫描途中状态变了或又点了一次，旧的那次作废）
-
-    /// <summary>放行前复核：每一项的间隔。</summary>
-    private const int ScanStep = 140;
-
-    /// <summary>扫描光线（含拖尾）的高度。</summary>
-    private const double ScanBeam = 24;
-
     /// <summary>浏览器框：容器挂在这里；仅当前标签放行且复核后显示。</summary>
     public Grid Frame { get; } = new() { Visibility = Visibility.Hidden };
 
     /// <summary>建页面。</summary>
     public EnterView()
     {
-        btnStart = Kit.Button("\ue768", "开始检测", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
+        btnStart = Kit.Button("\ue768", "检测并打开浏览器", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
         btnBusy = Kit.Button("\ue895", "检测中…", "btnBusy", (_, _) => { }, "LargeButton");
+        btnAcceptExit = Kit.Button("\ue73e", "接受新出口并重新检测", "btnAcceptExit", async (_, _) => await AcceptExitAsync(), "LargePrimaryButton");
         btnReverify = Kit.Button("\ue72c", "重新检测", "btnReverify", async (_, _) => await Reverify(), "LargePrimaryButton");
+        btnRetryPage = Kit.Button("\ue8a7", "重检通过后打开 Claude 检测页", "btnRetryPage", async (_, _) =>
+            await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.verify", ["id"] = MainWindow.Current.SelectedId, ["showCheckPage"] = true }), "LargeButton");
+        btnSubscription = Kit.Button("\ue774", "去订阅检查出口模式", "btnExitMode", (_, _) => MainWindow.Current.Navigate("subs"), "LargeButton");
         btnRepair = Kit.Button("\ue90f", "去修复", "btnRepair", (_, _) => MainWindow.Current.Navigate("env"), "LargeButton");
         btnAckStop = Kit.Button("\ue73e", "我已确认", "btnAckStop", async (_, _) => await Ack(), "LargePrimaryButton");
         btnClose = Kit.Button("\ue711", "关闭浏览器", "btnCloseBrowser", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "LargeButton");
@@ -84,10 +79,7 @@ internal sealed class EnterView : UserControl, IPage
             stepList.Children.Add(row.Box);
         }
 
-        BuildBeam();
-        scanHost.Children.Add(stepList);
-        scanHost.Children.Add(beam);
-        card.Children.Add(scanHost);
+        card.Children.Add(stepList);
         card.Children.Add(claudeCount.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         card.Children.Add(cardRelay.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         Ui.Ids(cardRelay, "txtCardRelay", "这个账号的反代");
@@ -106,8 +98,8 @@ internal sealed class EnterView : UserControl, IPage
         DockPanel bar = new() { Margin = new Thickness(16, 8, 16, 8) }; // 顶条
         StackPanel right = new() { Orientation = Orientation.Horizontal }; // 右侧按钮
         DockPanel.SetDock(right, Dock.Right);
-        Button fold = Kit.Button("\ue70e", "隐藏浏览器", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("account")); // 收起：回账号详情，浏览器在后台继续开着
-        fold.ToolTip = "回到账号详情，浏览器在后台继续开着（专属线路和隔离不变）；点「浏览器」标签即可返回";
+        Button fold = Kit.Button("\ue70e", "账号详情", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("account")); // 收起：回账号详情，浏览器在后台继续开着
+        fold.ToolTip = "查看账号详情，浏览器保持打开";
         right.Children.Add(fold);
         Button close = Kit.Button("\ue711", "关闭浏览器", "btnBrowserClose", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "DangerButton"); // 关闭
         close.Margin = new Thickness(8, 0, 0, 0);
@@ -118,7 +110,6 @@ internal sealed class EnterView : UserControl, IPage
         bar.Children.Add(barExit.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         bar.Children.Add(barRelay.Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         Ui.Ids(barRelay, "txtBarRelay", "这个账号的反代");
-        bar.Children.Add(new TextBlock { Text = "用完记得关掉", FontSize = 12, Margin = new Thickness(16, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }.Paint(TextBlock.ForegroundProperty, "WarnBrush"));
         DockPanel.SetDock(bar, Dock.Top);
         browserLayer.Children.Add(bar);
         Border frameBox = new()
@@ -131,9 +122,7 @@ internal sealed class EnterView : UserControl, IPage
         Grid root = new(); // 两层叠放
         root.Children.Add(checkLayer);
         root.Children.Add(browserLayer);
-        Border tabs = AccountPage.Tabs(true, true, true);
-        DockPanel.SetDock(tabs, Dock.Top);
-        Content = new DockPanel { Children = { tabs, root } };
+        Content = root;
         Render(new Snapshot(new JsonObject(), []));
     }
 
@@ -165,83 +154,6 @@ internal sealed class EnterView : UserControl, IPage
         Render(snapshot);
     }
 
-    /// <summary>当前账号的闸门状态。</summary>
-    /// <returns>状态。</returns>
-    private Gate CurrentGate()
-    {
-        string id = MainWindow.Current.SelectedId; // 当前账号
-        return GateLogic.Decide(last?.Status, id, last?.Config(id) is not null);
-    }
-
-    /// <summary>
-    /// 自动进入前先放一遍复核过场——一道光线从上往下扫过五项，扫到哪项哪项亮一下、图标弹一下，
-    /// 扫完再看一次闸门，仍是放行才真的显示浏览器（扫描途中状态变了就不放）。减少动效时不扫，直接按闸门放行。
-    /// </summary>
-    private void Reveal()
-    {
-        string id = MainWindow.Current.SelectedId; // 点的是哪个账号
-        int turn = ++scanTurn; // 这次扫描
-        if (Motion.Reduced || CurrentGate() != Gate.Open)
-        {
-            Release(id);
-            return;
-        }
-
-        UiLog.Write($"放行前复核扫描 开始 账号={id}");
-        scanning = id;
-        double travel = Math.Max(stepList.ActualHeight, ScanBeam); // 光线要走的距离
-        int total = ScanStep * rows.Length; // 扫完要多久
-        for (int i = 0; i < rows.Length; i++)
-        {
-            rows[i].Sweep(ScanStep * i);
-        }
-
-        Motion.Blip(beam, UIElement.OpacityProperty, 0, 1, total + ScanStep);
-        Motion.To(beamMove, TranslateTransform.YProperty, travel, total + ScanStep, Motion.InOut, -ScanBeam, () =>
-        {
-            if (turn != scanTurn)
-            {
-                return; // 又点了一次或换了账号：这次作废
-            }
-
-            scanning = null;
-            bool still = shown && MainWindow.Current.EnvPassed && last?.Alert is null && MainWindow.Current.SelectedId == id && CurrentGate() == Gate.Open; // 扫完仍是放行
-            UiLog.Write($"放行前复核扫描 结束 账号={id} 仍放行={still}");
-            if (still)
-            {
-                Release(id);
-            }
-        });
-    }
-
-    /// <summary>按闸门放行并重画。</summary>
-    /// <param name="id">账号。</param>
-    private void Release(string id)
-    {
-        enterGate.Reveal(id, CurrentGate());
-        if (last is not null)
-        {
-            Render(last);
-        }
-    }
-
-    /// <summary>建扫描光线：底部一条 2px 主色线，上方 22px 主色拖尾由实到虚。</summary>
-    private void BuildBeam()
-    {
-        System.Windows.Shapes.Rectangle trail = new()
-        {
-            Opacity = 0.35,
-            OpacityMask = new LinearGradientBrush(Colors.Transparent, Colors.Black, 90),
-        }; // 拖尾
-        trail.Paint(System.Windows.Shapes.Shape.FillProperty, "AccentBrush");
-        System.Windows.Shapes.Rectangle line = new() { Height = 2, VerticalAlignment = VerticalAlignment.Bottom }; // 光线
-        line.Paint(System.Windows.Shapes.Shape.FillProperty, "AccentBrush");
-        beam.Children.Add(trail);
-        beam.Children.Add(line);
-        beam.RenderTransform = beamMove;
-        Ui.Ids(beam, "enterScan", "放行前复核扫描");
-    }
-
     /// <summary>
     /// 重画：第一件事是决定浏览器画面显不显示（不该显示就同步藏起），然后才更新卡片。
     /// </summary>
@@ -252,13 +164,8 @@ internal sealed class EnterView : UserControl, IPage
         JsonObject? config = snapshot.Config(id); // 配置
         Gate gate = GateLogic.Decide(snapshot.Status, id, config is not null); // 闸门状态
         bool allowed = MainWindow.Current.EnvPassed && snapshot.Alert is null && gate == Gate.Open;
-        if (scanning is not null && (!allowed || !shown || scanning != id))
-        {
-            scanTurn++;
-            scanning = null;
-        }
-
         bool visible = enterGate.Update(id, allowed ? Gate.Open : Gate.Locked, shown); // 离开放行立即撤画面
+        if (allowed && shown && !visible) visible = enterGate.Reveal(id, gate);
         if (!visible && Frame.Visibility == Visibility.Visible)
         {
             Frame.Visibility = Visibility.Hidden;
@@ -276,13 +183,7 @@ internal sealed class EnterView : UserControl, IPage
         barRelay.Text = "· " + RelayLine(snapshot, id, config, session);
         cardRelay.Text = "反代：" + RelayLine(snapshot, id, config, session);
         cardRelay.Visibility = config is null ? Visibility.Collapsed : Visibility.Visible;
-        FillCard(snapshot, gate, id, config, session, stop);
-
-        if (allowed && shown && !visible && scanning is null)
-        {
-            Reveal();
-            return;
-        }
+        if (!visible) FillCard(snapshot, gate, id, config, session, stop);
 
         if (visible && Frame.Visibility != Visibility.Visible)
         {
@@ -307,7 +208,11 @@ internal sealed class EnterView : UserControl, IPage
         }
 
         int count = snapshot.Relay.Arr("accounts").Count(a => a.S("workspace") == id); // Claude 账号数
-        string who = count > 0 ? $"{count} 个 Claude 账号" : "还没登录 Claude"; // 账号
+        if (count == 0)
+        {
+            return "待授权 · 网页登录不等于授权";
+        }
+        string who = $"已关联 {count} 个账号";
         return session.B("relay") ? $"已开 · {who}" : $"已开 · {who} · 这次浏览器没带反代入口，重开后生效";
     }
 
@@ -323,18 +228,18 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Empty when MainWindow.Current.Latest is null => ("正在连接 Guard", "连上后才能检测"),
             Gate.Empty => ("还没选账号", "到「账号」点一个账号，再点「打开浏览器」"),
             Gate.Locked => ($"{name}：还没检测", "打开浏览器前会先检测网络和环境，全部通过才能进入"),
-            Gate.Checking => ($"{name}：正在检测", "任何一项不过都不放行"),
-            Gate.Claude => ($"{name}：Claude 环境检测中", "最后一项：在专属线路里跑 Claude 环境检测"),
+            Gate.Checking => ($"{name}：正在连接专属线路", "连接前核对防护和出口，不会改用直连"),
+            Gate.Claude => ($"{name}：Claude 环境检测中", "正在通过专属线路打开 Claude 检测页面，通过后自动进入"),
             Gate.Open => ($"{name}：全部通过", "正在进入浏览器…"),
             Gate.Line => ($"{name}：只开着反代线路", "没开浏览器，反代经这个账号的专属线路照常服务。要用浏览器点「检测并打开浏览器」"),
-            Gate.Fail when claudeFail => ($"{name}：Claude 环境检测没过", $"已通过 {ok}/{Math.Max(items.Count, 7)}，网络保持断开"),
+            Gate.Fail when claudeFail => ($"{name}：Claude 环境检测没过", $"{session.S("reason")} · 已断开专属线路"),
             Gate.Fail => ($"{name}：没通过", session.S("reason").Length > 0 ? session.S("reason") : "网络保持断开"),
             _ => ($"{name}：已自动断开", stop.S("reason").Length > 0 ? stop.S("reason") : "所有连接已切断"),
         };
         title.Paint(TextBlock.ForegroundProperty, "InkBrush");
 
         // 五步清单：常驻五行就地更新；换账号或刚出现时逐行错峰进场，状态变化时逐项弹出结果
-        bool showSteps = gate is not Gate.Empty and not Gate.Fused; // 显示五步
+        bool showSteps = gate == Gate.Fail; // 显示五步
         Dictionary<string, JsonObject> steps = session.Arr("steps").GroupBy(s => s.S("id")).ToDictionary(g => g.Key, g => g.First()); // 各步
         if (rowsFor != id)
         {
@@ -403,6 +308,8 @@ internal sealed class EnterView : UserControl, IPage
 
         // 按钮：每个状态一个主按钮
         actions.Children.Clear();
+        bool canAccept = gate == Gate.Fail && session.S("kind") == "exit-changed" && session.O("candidateExit").S("ip").Length > 0;
+        btnReverify.SetResourceReference(StyleProperty, canAccept ? "LargeButton" : "LargePrimaryButton");
         foreach (Button button in gate switch
         {
             Gate.Empty => [btnBack],
@@ -410,7 +317,12 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Checking or Gate.Claude => [btnBusy, btnClose],
             Gate.Open => [btnClose],
             Gate.Line => [btnStart, btnBack],
+            Gate.Fail when canAccept
+                => [btnAcceptExit, btnReverify, session.B("probe") ? btnBack : btnClose],
+            Gate.Fail when session.B("needsAck") && session.S("kind") is "exit-ip" or "exit-changed" => [btnSubscription, btnAckStop, btnBack],
+            Gate.Fail when session.B("needsAck") => [btnAckStop, btnBack],
             Gate.Fail when session.B("lineOnly") => [btnStart, btnRepair, btnBack], // 只开线路没过：走浏览器模式重新检测
+            Gate.Fail when session.S("kind") == "claude-check" && !session.B("probe") => [btnReverify, btnRetryPage, btnClose],
             Gate.Fail => [btnReverify, btnRepair, btnClose],
             _ => new[] { btnAckStop, btnRepair },
         })
@@ -444,6 +356,24 @@ internal sealed class EnterView : UserControl, IPage
     /// <returns>异步任务。</returns>
     private static Task Ack() => MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.ack", ["id"] = MainWindow.Current.SelectedId });
 
+    /// <summary>确认当前显示的两个 IP；复检时出口再变则保留原绑定。</summary>
+    private static async Task AcceptExitAsync()
+    {
+        MainWindow main = MainWindow.Current;
+        string id = main.SelectedId;
+        JsonObject? session = main.Latest?.Session(id);
+        string previous = session.O("expectedExit").S("ip");
+        string candidate = session.O("candidateExit").S("ip");
+        if (candidate.Length == 0 || previous.Length == 0) return;
+        string question = $"将固定出口从 {previous} 改为 {candidate}？\n更换出口可能触发账号安全验证。只有复检仍是这个出口且五项全部通过，才替换原绑定。";
+        if (MessageBox.Show(main, question, "确认新出口", MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
+        await main.CallAsync(new JsonObject
+        {
+            ["cmd"] = "workspace.acceptExit", ["id"] = id, ["previousIp"] = previous, ["candidateIp"] = candidate,
+        });
+    }
+
     /// <summary>重新检测：会话还在就 workspace.verify，否则重新打开。</summary>
     /// <returns>异步任务。</returns>
     private static async Task Reverify()
@@ -452,6 +382,16 @@ internal sealed class EnterView : UserControl, IPage
         if (MainWindow.Current.Latest?.Session(id) is null)
         {
             await MainWindow.Current.EnterAsync(id);
+            return;
+        }
+
+        if (MainWindow.Current.Latest.Session(id).B("needsAck"))
+        {
+            if (MessageBox.Show(MainWindow.Current, "确认已核对这次安全提示，按原绑定重新检测？", "保留原出口",
+                MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK)
+            {
+                await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "workspace.ack", ["id"] = id });
+            }
             return;
         }
 

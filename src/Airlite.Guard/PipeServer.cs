@@ -28,6 +28,7 @@ internal sealed class PipeServer : IDisposable
 {
     public const string DefaultName = "AirLite.Guard"; // 正式管道名
 
+    private readonly object nodeBinding = new(); // 删除来源与账号选节点不能交错
     private readonly GuardCore core; // 核心
     private readonly GuardPolicy policy; // 策略
     private readonly string name; // 管道名
@@ -118,7 +119,7 @@ internal sealed class PipeServer : IDisposable
             }
             catch (Exception error)
             {
-                response = Fail(error.Message);
+                response = Fail(CommandError(error));
             }
 
             response["role"] = role.ToString();
@@ -146,6 +147,37 @@ internal sealed class PipeServer : IDisposable
             }
         }
     }
+
+    /// <summary>在管道边界统一翻译异常，既不回传网络异常原文，也不把请求链接写进日志。</summary>
+    /// <param name="error">命令异常。</param>
+    /// <returns>供界面和命令行共用的中文原因。</returns>
+    internal static string CommandError(Exception error) => error switch
+    {
+        TimeoutException or OperationCanceledException => "请求超时，服务器没有及时回应。",
+        HttpRequestException { StatusCode: { } code } => (int)code switch
+        {
+            401 or 403 => $"服务器拒绝访问（HTTP {(int)code}），请确认链接或访问权限是否有效。",
+            404 => "服务器找不到这个地址（HTTP 404），请检查链接。",
+            429 => "请求过于频繁（HTTP 429），请稍后再试。",
+            >= 500 => $"服务器暂时无法处理请求（HTTP {(int)code}），请稍后再试。",
+            _ => $"服务器返回错误（HTTP {(int)code}）。",
+        },
+        HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError }
+            or System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.TryAgain }
+            => "无法解析服务器域名，请检查地址和网络连接。",
+        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+            or System.Security.Authentication.AuthenticationException => "无法建立安全连接，请检查服务器证书和电脑时间。",
+        HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded } => "下载内容超过允许的大小。",
+        HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }
+            or System.Net.Sockets.SocketException => "连不上服务器，请检查网络连接。",
+        HttpRequestException => "下载中断，请检查网络后重试。",
+        UnauthorizedAccessException => "没有访问权限，请检查文件或目录权限。",
+        System.Text.Json.JsonException => "数据格式不正确，请检查内容后重试。",
+        _ when error.Message.Any(ch => ch is >= '一' and <= '鿿') => Log.Redact(error.Message),
+        FileNotFoundException or DirectoryNotFoundException => "找不到需要的文件或目录。",
+        IOException => "读写失败，请检查磁盘空间和文件占用情况。",
+        _ => "操作未完成，请重试。若仍然失败，请查看诊断日志。",
+    };
 
     /// <summary>执行一条命令。</summary>
     /// <param name="role">客户端角色。</param>
@@ -222,6 +254,11 @@ internal sealed class PipeServer : IDisposable
                     request["text"]?.GetValue<string>(), clientPid));
             case "lines.refresh":
                 return Ok(core.Lines.Refresh(Str(request, "name"), clientPid));
+            case "lines.remove":
+                lock (nodeBinding)
+                {
+                    return Ok(new JsonObject { ["removed"] = core.Lines.RemoveSource(Str(request, "id"), clientPid) });
+                }
             case "lines.list":
                 return Ok(core.Lines.List());
             case "lines.test":
@@ -256,19 +293,26 @@ internal sealed class PipeServer : IDisposable
                 return Ok(new JsonObject { ["items"] = Lines(core.Vault.AuditTail(Limit(request, 100))) });
             case "workspace.create":
                 JsonObject createInput = request["workspace"]?.AsObject() ?? throw new InvalidDataException("缺少 workspace"); // 新账号配置
-                core.RequireQualifiedNode(createInput["nodeId"]?.GetValue<string>()); // 账号只许用通过完整检测的固定节点
-                return Ok(core.Workspaces.Create(createInput, core.Settings.Get()));
+                lock (nodeBinding)
+                {
+                    core.RequireQualifiedNode(createInput["nodeId"]?.GetValue<string>());
+                    return Ok(core.Workspaces.Create(createInput, core.Settings.Get()));
+                }
             case "workspace.list":
                 return Ok(new JsonObject { ["items"] = core.Workspaces.List() });
             case "workspace.update":
                 string updateId = Str(request, "id"); // 工作区 id
                 JsonObject changes = request["changes"]?.AsObject() ?? throw new InvalidDataException("缺少 changes"); // 要改的项
-                if (changes.ContainsKey("nodeId"))
+                JsonObject updated;
+                lock (nodeBinding)
                 {
-                    core.RequireQualifiedNode(changes["nodeId"]?.GetValue<string>()); // 换节点也只许换成合格的
+                    if (changes.ContainsKey("exitPolicy")) throw new InvalidDataException("请在订阅页统一切换出口模式");
+                    if (changes.ContainsKey("nodeId"))
+                    {
+                        core.RequireQualifiedNode(changes["nodeId"]?.GetValue<string>());
+                    }
+                    updated = core.Workspaces.Update(updateId, changes, core.IsOpen(updateId));
                 }
-
-                JsonObject updated = core.Workspaces.Update(updateId, changes, core.IsOpen(updateId)); // 改后的配置
                 core.SyncRelayLines("改了账号设置"); // 反代开关可能变了
                 return Ok(updated);
             case "workspace.enable":
@@ -307,7 +351,8 @@ internal sealed class PipeServer : IDisposable
                     throw new InvalidDataException("请用环境防护或反代开关，不能通过普通设置修改");
                 }
 
-                JsonObject saved = core.Settings.Set(settingChanges); // 新设置
+                JsonObject saved;
+                lock (nodeBinding) saved = core.ChangeSettings(settingChanges);
                 core.Relay.Changed(); // 反代开关、端口可能变了
                 core.SyncRelayLines("改了设置");
                 return Ok(saved);
@@ -412,8 +457,10 @@ internal sealed class PipeServer : IDisposable
                 core.CloseWorkspace(request["id"]?.GetValue<string>(), "用户关闭工作区");
                 core.SyncRelayLines("关闭浏览器"); // 开着反代的账号：浏览器关了，专属线路按只开线路重新开
                 return Ok(core.Status());
+            case "workspace.acceptExit":
+                return Ok(core.AcceptExit(Str(request, "id"), Str(request, "previousIp"), Str(request, "candidateIp")));
             case "workspace.verify":
-                return Ok(core.Reverify(request["id"]?.GetValue<string>()));
+                return Ok(core.Reverify(request["id"]?.GetValue<string>(), request["showCheckPage"]?.GetValue<bool>() == true));
             case "ack":
                 return Ok(new JsonObject { ["message"] = core.Ack() });
             case "repair":

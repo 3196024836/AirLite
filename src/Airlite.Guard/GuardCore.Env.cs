@@ -75,14 +75,7 @@ internal sealed partial class GuardCore
     /// <param name="why">停机原因。</param>
     private void StopEnvironmentLocked(string kind, string why)
     {
-        if (nodeQueue.Count > 0 || nodeActive.Count > 0)
-        {
-            nodeAborted = why;
-            nodeQueue.Clear();
-            nodeRetry?.Dispose();
-            nodeRetry = null;
-        }
-
+        StopNodeQueueLocked(why);
         LockAll(LockClass.Environment, kind, why);
     }
 

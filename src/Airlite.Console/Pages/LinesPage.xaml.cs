@@ -26,11 +26,14 @@ public partial class LinesPage : UserControl, IPage
     private sealed record TestResult(bool? Ok, double Ms, string Detail);
 
     private readonly Dictionary<string, TestResult> results = []; // 延迟结果
-    private readonly Dictionary<string, NodeView> views = []; // 节点行（跨刷新复用）
+    private Dictionary<string, string> sourcesById = [];
+    private Window? importDialog;
+    private int listRevision;
+    private bool listAvailable;
+    private bool importing;
+    private bool startingCheck;
+    private sealed record NodeRow(string Id, string Name, string Source, string Exit, string Delay, string Result, string Phase);
     private readonly System.Windows.Threading.DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromSeconds(1) }; // 完整检测进度（只在检测中才开）
-    private readonly StackPanel restList = new(); // 未合格节点
-    private readonly TextBlock restWord = Ui.Text("", 12, Tone.Muted); // 未合格那组的小结
-    private readonly Fold restFold; // 未合格（可收起）
     private readonly ScaleTransform fill = new(0, 1); // 总进度条长度
     private readonly Border bar = new() { Height = 6, CornerRadius = new CornerRadius(3), RenderTransformOrigin = new Point(0, 0.5) }; // 总进度条
     private readonly TextBlock count = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }; // done / total
@@ -38,34 +41,17 @@ public partial class LinesPage : UserControl, IPage
     private readonly ContentControl pillSlot = new() { VerticalAlignment = VerticalAlignment.Center, Focusable = false }; // 状态胶囊
     private readonly WrapPanel chips = new() { Margin = new Thickness(0, 12, 0, 0) }; // 计数小块
     private readonly Border progressCard; // 进度卡
-    private readonly Border accountCard;
-    private readonly Button checkAccounts;
-    private readonly TextBlock accountSummary = Ui.Text("", 12, Tone.Muted);
-    private readonly ScaleTransform accountFill = new(0, 1);
     private List<JsonObject> nodes = []; // 最近读到的节点
     private JsonNode? status; // 最近读到的检测进度
     private int sourceCount; // 已有来源个数（给没填名字的新来源起名用）
     private int lastDone = -1; // 上次轮询时测完的个数（变了就重读节点）
     private bool testing; // 正在测延迟
     private bool polling; // 正在读检测进度
-    private bool restTouched; // 用户自己点过未合格那组（之后不再自动开合）
 
-    /// <summary>创建页面：进度卡和未合格那组在代码里建。</summary>
     public LinesPage()
     {
         InitializeComponent();
         progressTimer.Tick += async (_, _) => await PollCheckAsync();
-        Cols.SizeChanged += (_, e) => FitColumns(e.NewSize.Width);
-
-        StackPanel restHead = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 8) }; // 未合格标题
-        restHead.Children.Add(Ui.Text("未合格和待检测", 14, Tone.Ink_, true));
-        restWord.Margin = new Thickness(12, 0, 0, 0);
-        restWord.VerticalAlignment = VerticalAlignment.Center;
-        restHead.Children.Add(restWord);
-        restFold = new Fold(restHead, restList, "unqualified", "未合格节点");
-        restFold.Toggled += _ => restTouched = true;
-        RestSlot.Content = restFold.Root;
-
         StackPanel body = new(); // 进度卡内容
         DockPanel head = new() { Margin = new Thickness(0, 0, 0, 16) }; // 头部
         DockPanel.SetDock(pillSlot, Dock.Right);
@@ -95,32 +81,45 @@ public partial class LinesPage : UserControl, IPage
         body.Children.Add(chips);
         progressCard = Blocks.Card(body, "cardCheckProgress", "完整检测进度");
         progressCard.Margin = new Thickness(0);
-        // 账号进度来自 Guard 的账号快照，不跟随订阅轮询，也不共用按钮忙碌状态。
-        checkAccounts = Kit.Button("", "检测账号网络", "btnCheckAccountNetwork", async (_, _) => await MainWindow.Current.ClaudeRecheckAsync());
-        DockPanel accountHead = Blocks.Head("账号网络", "", checkAccounts);
-        accountSummary.TextWrapping = TextWrapping.Wrap;
-        accountSummary.Margin = new Thickness(0, 0, 0, 12);
-        Grid accountTrack = new();
-        accountTrack.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3) }.Paint(Border.BackgroundProperty, "LineBrush"));
-        accountTrack.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3), RenderTransform = accountFill }
-            .Paint(Border.BackgroundProperty, "BarAccentBrush"));
-        accountCard = Blocks.Card(new StackPanel { Children = { accountHead, accountSummary, accountTrack } }, "cardAccountNetwork", "账号网络进度");
-        accountCard.Margin = new Thickness(0, 12, 0, 0);
-        accountCard.Visibility = Visibility.Collapsed;
-        ProgressSlot.Content = new StackPanel { Children = { progressCard, accountCard } };
+        ProgressSlot.Content = progressCard;
     }
 
-    /// <summary>窄窗口（右栏放不下）时把「导入」和节点清单叠成上下一栏，宽了再并排。</summary>
-    /// <param name="width">两栏总宽。</param>
-    private void FitColumns(double width)
+    private void OnOpenImport(object sender, RoutedEventArgs e)
     {
-        bool stack = LayoutLogic.Stack(width, 360, 480); // 叠成一栏
-        Cols.ColumnDefinitions[0].Width = stack ? new GridLength(1, GridUnitType.Star) : new GridLength(360);
-        Cols.ColumnDefinitions[1].Width = new GridLength(stack ? 0 : 16);
-        Cols.ColumnDefinitions[2].Width = stack ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-        Grid.SetColumn(RightCol, stack ? 0 : 2);
-        Grid.SetRow(RightCol, stack ? 1 : 0);
-        RightCol.Margin = new Thickness(0, stack ? 16 : 0, 0, 0);
+        FormParking.Content = null;
+        ImportError.Text = "";
+        Window dialog = new()
+        {
+            Owner = MainWindow.Current, Title = "导入订阅", Width = 540, SizeToContent = SizeToContent.Height,
+            MaxHeight = Math.Max(420, MainWindow.Current.ActualHeight - 48), ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
+            FontFamily = FontFamily, FontSize = FontSize
+        };
+        dialog.Paint(Window.BackgroundProperty, "SurfaceBrush").Paint(Window.ForegroundProperty, "InkBrush");
+        ScrollViewer scroll = new() { Content = ImportForm, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        dialog.Content = scroll;
+        dialog.PreviewKeyDown += (_, key) =>
+        {
+            if (key.Key != System.Windows.Input.Key.Escape || importing) return;
+            key.Handled = true;
+            dialog.Close();
+        };
+        importDialog = dialog;
+        dialog.Closing += (_, e) => e.Cancel = importing && MainWindow.Current.Latest is not null;
+        try
+        {
+            dialog.ShowDialog();
+        }
+        finally
+        {
+            importDialog = null;
+            scroll.Content = null;
+            FormParking.Content = ImportForm;
+            PwdUrl.Clear();
+            TxtNodeText.Clear();
+            TxtResText.Clear();
+            TxtSourceName.Clear();
+        }
     }
 
     /// <summary>页面显示时读线路；还在检测就接着显示进度；还有节点没测过延迟就补测一次。</summary>
@@ -131,44 +130,108 @@ public partial class LinesPage : UserControl, IPage
     private async Task ShowAsync()
     {
         await LoadAsync();
+        if (!IsVisible || changingMode || !listAvailable) return;
         await PollCheckAsync();
-        if (nodes.Any(n => !NodeFilter.IsPolicy(n) && !results.ContainsKey(n.S("id"))))
+        if (IsVisible && nodes.Any(n => !NodeFilter.IsPolicy(n) && !results.ContainsKey(n.S("id"))))
         {
             await TestAllAsync();
         }
     }
 
-    /// <summary>单列账号网络的当前结果，未检测不能算通过，重检时不重复计算旧结果。</summary>
-    /// <param name="snapshot">服务快照。</param>
-    void IPage.OnSnapshot(Snapshot snapshot)
-    {
-        List<JsonObject> accounts = snapshot.Relay.O("ready").Arr("accounts");
-        accountCard.Visibility = accounts.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        if (accounts.Count == 0) return;
+    void IPage.OnSnapshot(Snapshot snapshot) { }
 
-        int active = accounts.Count(a => a.B("claudeChecking"));
-        int passed = accounts.Count(a => !a.B("claudeChecking") && a.B("claudePassed"));
-        int failed = accounts.Count(a => !a.B("claudeChecking") && !a.B("claudePassed") && a.O("claudeLast")?["passed"]?.GetValue<bool>() == false);
-        bool allowed = MainWindow.Current.EnvPassed && snapshot.Alert is null;
-        checkAccounts.IsEnabled = allowed && active == 0;
-        accountSummary.Text = allowed
-            ? $"通过 {passed}   ·   未通过 {failed}   ·   检测中 {active}   ·   待检测 {accounts.Count - passed - failed - active}"
-            : "请先在首页开启环境防护。账号网络检测不需要等待订阅节点全部测完。";
-        Ui.Ids(accountSummary, "txtAccountNetworkProgress", accountSummary.Text);
-        Motion.To(accountFill, ScaleTransform.ScaleXProperty, allowed ? (passed + failed) / (double)accounts.Count : 0, Motion.State, Motion.Out);
+    private string exitMode = "";
+    private int modeRevision;
+    private bool changingMode;
+
+    private void ShowMode(string mode)
+    {
+        exitMode = mode;
+        FixedMode.IsChecked = mode == "fixed-ip";
+        VariableMode.IsChecked = mode == "variable";
+        ModeBar.IsEnabled = mode is "fixed-ip" or "variable";
+        ModeHint.Text = mode == "fixed-ip"
+            ? "完整检测时采样 3 次，只保留 IP 一致的节点。以后变化仍会停用线路。"
+            : "适合轮换线路。不要求 IP 固定，仍检查专属线路和 Claude 环境。";
+    }
+
+    private async void OnMode(object sender, RoutedEventArgs e)
+    {
+        string mode = (string)((RadioButton)sender).Tag;
+        if (mode == exitMode) return;
+        if (changingMode || startingCheck || status.B("running"))
+        {
+            ShowMode(exitMode);
+            ModeBar.IsEnabled = false;
+            return;
+        }
+        string before = exitMode;
+        if (MainWindow.Current.Latest?.Sessions.Any(Snapshot.HasBrowser) == true)
+        {
+            ShowMode(before);
+            MainWindow.Current.Info("请先关闭正在运行的浏览器，再切换全局出口模式。账号不会自动改绑。");
+            return;
+        }
+        int affected = MainWindow.Current.Latest?.Configs.Count(x => !Snapshot.IsDiscarded(x)) ?? 0;
+        if (affected > 0 && !MainWindow.Current.Confirm("切换出口模式",
+            $"此设置对全部 {affected} 个账号生效。节点将按新模式筛选，不合格的节点不能用于新开浏览器。不会自动改绑。", "切换模式"))
+        {
+            ShowMode(before);
+            return;
+        }
+        changingMode = true;
+        modeRevision++;
+        SourceList.IsEnabled = OpenImport.IsEnabled = CheckAll.IsEnabled = ModeBar.IsEnabled = false;
+        try
+        {
+            JsonNode? saved = await MainWindow.Current.CallAsync(new JsonObject
+            {
+                ["cmd"] = "settings.set", ["changes"] = new JsonObject { ["defaultExitPolicy"] = mode },
+            });
+            if (saved.S("defaultExitPolicy") != mode) return;
+            exitMode = mode;
+            status = null;
+            nodes.Clear();
+            RefreshList();
+            await LoadNodesAsync();
+            RefreshChainChoices();
+            if (nodes.Any(n => !NodeFilter.IsPolicy(n) && NodeFilter.State(n) == "pending"))
+            {
+                await StartCheckAsync(null);
+            }
+            MainWindow.Current.Info(mode == "fixed-ip" ? "已切到固定模式，只有采样一致的节点可选。" : "已切到可变模式，仍须通过线路和 Claude 检测。");
+        }
+        finally
+        {
+            modeRevision++;
+            changingMode = false;
+            ShowMode(exitMode == mode ? mode : before);
+            RefreshList();
+        }
     }
 
     /// <summary>读 lines.list 和 vault.list 并重画来源与节点。</summary>
     /// <returns>异步任务。</returns>
     private async Task LoadAsync()
     {
-        JsonNode? lines = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.list" }); // 线路
-        JsonNode? vault = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "vault.list" }); // 保管库
+        int revision = modeRevision;
+        int request = ++listRevision;
+        Task<JsonNode?> list = MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.list" });
+        Task<JsonNode?> masks = MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "vault.list" });
+        JsonNode? lines = await list;
+        JsonNode? vault = await masks;
+        if (revision != modeRevision || request != listRevision || changingMode) return;
+        listAvailable = lines is not null;
         if (lines is null)
         {
+            nodes.Clear();
+            RefreshList();
+            SourceList.IsEnabled = ModeBar.IsEnabled = CheckAll.IsEnabled = false;
+            TxtNoGood.Text = "未能读取订阅，请重新进入本页重试。";
             return;
         }
 
+        ShowMode(lines.S("exitPolicy"));
         SecretView.MaskAll();
         Dictionary<string, string> masked = []; // 记录名到打码值
         foreach (JsonObject item in vault.Arr("items"))
@@ -179,6 +242,7 @@ public partial class LinesPage : UserControl, IPage
         SourceList.Children.Clear();
         List<JsonObject> sources = lines.Arr("sources"); // 来源
         sourceCount = sources.Count;
+        sourcesById = sources.ToDictionary(a => a.S("id"), a => a.S("name"));
         if (sources.Count == 0)
         {
             SourceList.Children.Add(Ui.Text("还没有导入任何来源", 12, Tone.Faint));
@@ -198,12 +262,14 @@ public partial class LinesPage : UserControl, IPage
     /// <returns>异步任务。</returns>
     private async Task LoadNodesAsync()
     {
+        int revision = modeRevision;
+        int request = listRevision;
         JsonNode? lines = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.list" }); // 线路
-        if (lines is not null)
-        {
-            nodes = lines.Arr("nodes");
-            RefreshList();
-        }
+        if (revision != modeRevision || request != listRevision) return;
+        listAvailable = lines is not null && lines.S("exitPolicy") == exitMode;
+        nodes = listAvailable ? lines.Arr("nodes") : [];
+        RefreshList();
+        if (!listAvailable) TxtNoGood.Text = "未能读取当前出口模式的节点，请重新进入本页重试。";
     }
 
     /// <summary>画一个来源条目：状态点 + 名称 · 节点数，右边导入时间；有订阅的下一行是打码值和“立即更新”（每个订阅各自更新）。</summary>
@@ -215,149 +281,144 @@ public partial class LinesPage : UserControl, IPage
         string id = source.S("id"); // 来源 id
         string name = source.S("name"); // 来源名
         string vaultName = source.S("vault"); // 保管库记录名
-        DockPanel head = new(); // 标题行
-        TextBlock time = Ui.Text(Ui.ShortTime(source.S("importedAt")), 12, Tone.Faint); // 导入时间
-        time.VerticalAlignment = VerticalAlignment.Center;
-        DockPanel.SetDock(time, Dock.Right);
-        head.Children.Add(time);
-        Border dot = Kit.Tile("", Tone.Ok, 24); // 状态小圆
-        dot.CornerRadius = new CornerRadius(12);
-        dot.Child = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4) }.Paint(Border.BackgroundProperty, Tone.Ok.Ink);
-        dot.Margin = new Thickness(0, 0, 8, 0);
-        head.Children.Add(dot);
-        TextBlock title = Ui.Text($"{name} · {source.S("nodeCount")} 个节点", 13, null, true); // 名称
-        title.VerticalAlignment = VerticalAlignment.Center;
-        title.TextTrimming = TextTrimming.CharacterEllipsis;
-        head.Children.Add(title);
-        StackPanel panel = new() { Margin = new Thickness(0, 0, 0, 12) }; // 内容
-        panel.Children.Add(head);
-        if (source.S("userInfo").Length > 0)
+        DockPanel row = new() { MinHeight = 58, LastChildFill = true };
+        if (id != "residential")
         {
-            TextBlock info = Ui.Text(source.S("userInfo"), 12, Tone.Muted); // 流量信息
-            info.Margin = new Thickness(32, 4, 0, 0);
-            panel.Children.Add(info);
-        }
-
-        if (vaultName.Length > 0)
-        {
-            // 竖排：打码链接一行（窄时截断，按钮不被挤出卡片），「立即更新」另起一行
-            StackPanel row = new() { Margin = new Thickness(32, 8, 0, 0) }; // 操作区
-            row.Children.Add(new SecretView(vaultName, masked.GetValueOrDefault(vaultName, "")));
-            Button refresh = Ui.Button("立即更新", "btnRefresh_" + id, async (_, _) => await RefreshAsync(name)); // 更新按钮
-            refresh.HorizontalAlignment = HorizontalAlignment.Left;
-            refresh.Margin = new Thickness(0, 8, 0, 0);
-            row.Children.Add(refresh);
-            panel.Children.Add(row);
-        }
-
-        Ui.Ids(panel, "source_" + id, name);
-        return panel;
-    }
-
-    /// <summary>
-    /// 重画节点清单：合格的按延迟排在上面；其余收在「未合格和待检测」里，按 检测中 → 排队 → 没过 → 待检测 排。
-    /// 节点行跨刷新复用（展开状态、动画都保留），顺序没变就不动。检测进行中自动展开未合格那组（用户点过就不再自动）。
-    /// </summary>
-    private void RefreshList()
-    {
-        List<JsonObject> real = nodes.Where(n => !NodeFilter.IsPolicy(n)).ToList(); // 真节点（策略组不算）
-        HashSet<string> alive = real.Select(n => n.S("id")).ToHashSet(); // 还在的节点
-        foreach (string gone in views.Keys.Where(k => !alive.Contains(k)).ToList())
-        {
-            views.Remove(gone);
-        }
-
-        List<(NodeView View, NodeLive.Row Row, double Rank)> rows = []; // 每个节点
-        foreach (JsonObject n in real)
-        {
-            string id = n.S("id"); // 节点 id
-            if (!views.TryGetValue(id, out NodeView? view))
+            Button remove = Ui.Button("删除", "btnRemoveSource_" + id, async (_, _) =>
             {
-                view = new NodeView(n, NextIndex(), DeleteResidentialAsync);
-                views[id] = view;
+                var ids = nodes.Where(n => n.S("source") == id).Select(n => n.S("id")).ToHashSet();
+                var users = MainWindow.Current.Latest?.Configs.Where(a => !Snapshot.IsDiscarded(a) && ids.Contains(a.S("nodeId"))).ToList() ?? [];
+                if (users.Count > 0)
+                {
+                    string names = string.Join("、", users.Select(a => a.S("name")));
+                    if (MainWindow.Current.Confirm("来源正在使用", $"「{name}」正由 {names} 使用。先改绑才能删除。", "前往账号详情"))
+                    {
+                        MainWindow.Current.OpenAccount(users[0].S("id"));
+                    }
+                    return;
+                }
+                string question = $"删除「{name}」及其 {source.S("nodeCount")} 个节点？保存的订阅链接也会删除。";
+                if (!MainWindow.Current.Confirm("删除来源", question, "确认删除"))
+                {
+                    return;
+                }
+                int index = SourceList.Children.IndexOf(row);
+                row.IsEnabled = false;
+                JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.remove", ["id"] = id });
+                row.IsEnabled = true;
+                if (data is null)
+                {
+                    return;
+                }
+                MainWindow.Current.Info(data.B("removed") ? $"已删除来源「{name}」" : "来源已不存在，已刷新列表");
+                await LoadAsync();
+                if (IsVisible && sourceCount > 0 && SourceList.Children[Math.Clamp(index, 0, sourceCount - 1)] is FrameworkElement next)
+                {
+                    next.MoveFocus(new System.Windows.Input.TraversalRequest(System.Windows.Input.FocusNavigationDirection.First));
+                }
+                else if (IsVisible)
+                {
+                    OpenImport.Focus();
+                }
+            }, "GhostButton");
+            DockPanel.SetDock(remove, Dock.Right);
+            row.Children.Add(remove.Paint(Control.ForegroundProperty, "BadBrush"));
+            if (vaultName.Length > 0)
+            {
+                Button refresh = Ui.Button("更新", "btnRefresh_" + id, async (_, _) => await RefreshAsync(name), "GhostButton");
+                DockPanel.SetDock(refresh, Dock.Right);
+                row.Children.Add(refresh);
+                Expander show = new() { Header = "订阅链接", VerticalAlignment = VerticalAlignment.Center, MaxWidth = 360,
+                    Content = new SecretView(vaultName, masked.GetValueOrDefault(vaultName, "")) };
+                DockPanel.SetDock(show, Dock.Right);
+                row.Children.Add(show.Paint(Control.ForegroundProperty, "MutedBrush"));
             }
-
-            NodeLive.Row row = view.Update(n, status); // 显示内容
-            TestResult? r = results.GetValueOrDefault(id); // 延迟
-            view.Latency(r?.Ok, r?.Ms ?? 0, r?.Detail ?? "", r is not null);
-            rows.Add((view, row, Rank(r)));
         }
-
-        static int Order(string phase) => phase switch { NodeLive.Running => 0, NodeLive.Queued => 1, NodeLive.Failed => 2, _ => 3 };
-        List<NodeView> good = rows.Where(x => x.Row.Phase == NodeLive.Passed).OrderBy(x => x.Rank).Select(x => x.View).ToList(); // 合格
-        List<NodeView> rest = rows.Where(x => x.Row.Phase != NodeLive.Passed).OrderBy(x => Order(x.Row.Phase)).ThenBy(x => x.Rank).Select(x => x.View).ToList(); // 其余
-        Place(GoodList, good);
-        Place(restList, rest);
-
-        NodeLive.Progress sum = NodeLive.Sum(real, status); // 计数
-        TxtGoodCount.Text = $"{good.Count} 个合格 / 共 {real.Count} 个";
-        Ui.Ids(TxtGoodCount, "txtGoodCount", TxtGoodCount.Text);
-        TxtSub.Text = real.Count == 0 ? "填好名称和订阅链接，点「导入」" : $"{good.Count} 个合格 / 共 {real.Count} 个";
-        TxtNoGood.Text = real.Count == 0 ? "还没有节点：在左边填名称、粘贴订阅链接，再点「导入」"
-            : sum.Running ? "正在检测，合格的节点会一个个出现在这里" : "还没有合格节点：点右上「完整检测」，或展开下面看每个节点没过的原因";
-        TxtNoGood.Visibility = good.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        RestBox.Visibility = rest.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        List<string> parts = []; // 未合格小结
-        AddPart(parts, sum.Active, "检测中");
-        AddPart(parts, sum.Queued, "排队");
-        AddPart(parts, sum.Failed, "没过");
-        AddPart(parts, sum.Untested, "待检测");
-        restWord.Text = string.Join(" · ", parts);
-        if (!restTouched)
-        {
-            bool want = sum.Running || good.Count == 0 && sum.Failed > 0; // 检测中或没有合格节点时展开
-            restFold.Set(want, restFold.IsOpen != want);
-        }
-
-        RenderProgress(sum);
+        TextBlock meta = Ui.Text($"{source.S("nodeCount")} 个节点    {Ui.ShortTime(source.S("importedAt"))}", 13, Tone.Muted);
+        meta.VerticalAlignment = VerticalAlignment.Center;
+        meta.Margin = new Thickness(12, 0, 24, 0);
+        meta.ToolTip = source.S("userInfo");
+        DockPanel.SetDock(meta, Dock.Right);
+        row.Children.Add(meta);
+        Border icon = Kit.Tile("\ue968", Tone.Accent, 36);
+        icon.Margin = new Thickness(0, 0, 12, 0);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(icon);
+        TextBlock title = Ui.Text(name, 14, null, true);
+        title.ToolTip = name;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        title.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(title);
+        Ui.Ids(row, "source_" + id, name);
+        return row;
     }
 
-    /// <summary>下一个自动化编号序号（节点行用）。</summary>
-    /// <returns>序号。</returns>
-    private int NextIndex() => nextIndex++;
+    private void OnFilter(object sender, RoutedEventArgs e) => FilterRows();
 
-    private int nextIndex = 1; // 节点行序号
-
-    /// <summary>把节点行按顺序放进清单；顺序没变就不动（不打断动画）。</summary>
-    /// <param name="list">清单。</param>
-    /// <param name="order">新顺序。</param>
-    private static void Place(Panel list, List<NodeView> order)
+    private void FilterRows()
     {
-        if (list.Children.Count == order.Count && order.Select((v, i) => ReferenceEquals(list.Children[i], v.Root)).All(x => x))
+        if (NodeTable.ItemsSource is null)
         {
             return;
         }
-
-        list.Children.Clear();
-        foreach (NodeView view in order)
-        {
-            if (view.Root.Parent is Panel old)
-            {
-                old.Children.Remove(view.Root); // 从另一组挪过来
-            }
-
-            list.Children.Add(view.Root);
-        }
+        var view = System.Windows.Data.CollectionViewSource.GetDefaultView(NodeTable.ItemsSource);
+        view.Filter = item => item is NodeRow row && (FilterAll.IsChecked == true ||
+            row.Phase == (FilterGood.IsChecked == true ? NodeLive.Passed : NodeLive.Failed));
+        TxtNoGood.Visibility = view.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
+        TxtNoGood.Text = nodes.Count == 0 ? "还没有节点，点击「导入订阅」开始。" : "没有符合条件的节点。";
     }
 
-    /// <summary>非零才加一段计数。</summary>
-    /// <param name="parts">段落。</param>
-    /// <param name="n">个数。</param>
-    /// <param name="word">名字。</param>
-    private static void AddPart(List<string> parts, int n, string word)
+    private void OnNodeSelected(object sender, SelectionChangedEventArgs e)
     {
-        if (n > 0)
+        SelectedNode.Content = null;
+        if (NodeTable.SelectedItem is NodeRow item && nodes.FirstOrDefault(n => n.S("id") == item.Id) is { } node)
         {
-            parts.Add($"{word} {n}");
+            NodeView detail = new(node, NodeTable.SelectedIndex + 1, DeleteResidentialAsync);
+            detail.Update(node, status);
+            TestResult? delay = results.GetValueOrDefault(item.Id);
+            detail.Latency(delay?.Ok, delay?.Ms ?? 0, delay?.Detail ?? "", delay is not null);
+            SelectedNode.Content = detail.Root;
         }
     }
 
-    /// <summary>画进度卡：状态胶囊、说明、总进度条（done / total）、通过 / 没过 / 检测中 / 排队 / 待检测计数。</summary>
-    /// <param name="sum">计数。</param>
+    private void RefreshList()
+    {
+        List<JsonObject> real = nodes.Where(n => !NodeFilter.IsPolicy(n)).ToList();
+        var rows = new List<NodeRow>(real.Count);
+        foreach (JsonObject node in real.OrderBy(n => Rank(results.GetValueOrDefault(n.S("id")))))
+        {
+            string id = node.S("id");
+            NodeLive.Row state = NodeLive.Of(node, status);
+            TestResult? result = results.GetValueOrDefault(id);
+            string delay = result is null ? "未测" : NodeFilter.Latency(result.Ok, result.Ms, result.Detail).Text;
+            var check = node.O("check");
+            string ip = check.O("exit").S("ip");
+            rows.Add(new NodeRow(id, node.S("name"), sourcesById.GetValueOrDefault(node.S("source"), node.S("type")),
+                check.B("unstable") ? "采样有变化" : ip.Length > 0 ? ip : "—", delay, state.Word, state.Phase));
+        }
+        string? keep = (NodeTable.SelectedItem as NodeRow)?.Id;
+        NodeTable.ItemsSource = rows;
+        NodeLive.Progress sum = NodeLive.Sum(real, status);
+        FilterAll.Content = $"全部  {rows.Count}";
+        FilterGood.Content = $"可用  {sum.Passed}";
+        FilterBad.Content = $"未通过  {sum.Failed}";
+        FilterRows();
+        if (keep is not null)
+        {
+            NodeTable.SelectedItem = rows.FirstOrDefault(a => a.Id == keep);
+        }
+        MainWindow.Current.CheckingNodes = sum.Running || startingCheck || changingMode;
+        bool idle = !sum.Running && !startingCheck && !changingMode;
+        OpenImport.IsEnabled = idle;
+        SourceList.IsEnabled = CheckAll.IsEnabled = idle && listAvailable;
+        ModeBar.IsEnabled = idle && listAvailable && exitMode is "fixed-ip" or "variable";
+        RenderProgress(sum);
+    }
+
     private void RenderProgress(NodeLive.Progress sum)
     {
         int all = sum.Passed + sum.Failed + sum.Queued + sum.Active + sum.Untested; // 全部节点
-        progressCard.Visibility = all == 0 ? Visibility.Collapsed : Visibility.Visible;
+        progressCard.Visibility = sum.Running ? Visibility.Visible : Visibility.Collapsed;
         (string word, Tone tone) = sum.Running ? ("检测中", Tone.Warn) : sum.Untested == all ? ("还没检测", Tone.Idle) : sum.Untested > 0 ? ("部分已测", Tone.Warn) : sum.Passed > 0 ? ("已测完", Tone.Ok) : ("全部没过", Tone.Bad);
         Border pill = Kit.Pill(word, tone); // 状态
         Ui.Ids(pill, "pillCheck", "完整检测：" + word);
@@ -471,7 +532,7 @@ public partial class LinesPage : UserControl, IPage
         string text = TxtResText.Text.Trim(); // 住宅文本
         if (text.Length == 0)
         {
-            MainWindow.Current.ReportError("请粘贴住宅 IP，每行一条。");
+            ImportError.Text = "请粘贴住宅 IP，每行一条。";
             return;
         }
 
@@ -479,7 +540,7 @@ public partial class LinesPage : UserControl, IPage
         string chainId = (CmbChain.SelectedItem as ComboBoxItem)?.Tag as string ?? ""; // 机场节点
         if (chain && chainId.Length == 0)
         {
-            MainWindow.Current.ReportError("链式需要先有一个合格的机场节点：先导入订阅并等检测完成，或改选直连。");
+            ImportError.Text = "链式需要先有一个合格的机场节点：先导入订阅并等检测完成，或改选直连。";
             return;
         }
 
@@ -489,13 +550,8 @@ public partial class LinesPage : UserControl, IPage
             request["chain"] = chainId;
         }
 
-        JsonNode? data = await MainWindow.Current.CallAsync(request); // 响应
-        if (data is null)
-        {
-            return;
-        }
-
-        TxtResText.Clear();
+        JsonNode? data = await SubmitImportAsync(request);
+        if (data is null) return;
         List<string> rejected = data.Texts("rejected"); // 拒绝的行
         MainWindow.Current.Info($"已导入住宅 IP {data.S("imported")} 条" + (rejected.Count > 0 ? $"，{rejected.Count} 条格式不对（{string.Join("；", rejected.Take(3))}）" : ""));
         await LoadAsync();
@@ -569,7 +625,7 @@ public partial class LinesPage : UserControl, IPage
         return name.Length > 0 ? name : $"订阅 {sourceCount + 1}";
     }
 
-    /// <summary>导入订阅链接（只在点「导入」时调用；粘贴不会自动导入）。</summary>
+    /// <summary>导入订阅链接（只在点「导入并检测」时调用；粘贴不会自动导入）。</summary>
     /// <param name="sender">按钮。</param>
     /// <param name="e">事件。</param>
     private async void OnImportUrl(object sender, RoutedEventArgs e)
@@ -578,16 +634,15 @@ public partial class LinesPage : UserControl, IPage
         string url = PwdUrl.Password.Trim(); // 订阅链接
         if (!IsUrl(url))
         {
-            MainWindow.Current.ReportError("请在订阅链接框里粘贴 http(s) 开头的订阅链接。");
+            ImportError.Text = "请在订阅链接框里粘贴 http(s) 开头的订阅链接。";
             return;
         }
 
-        PwdUrl.Clear();
-        TxtSourceName.Clear();
         MainWindow.Current.Info($"正在导入 {name}…");
-        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.import", ["name"] = name, ["url"] = url }); // 响应
+        JsonNode? data = await SubmitImportAsync(new JsonObject { ["cmd"] = "lines.import", ["name"] = name, ["url"] = url }); // 响应
         if (data is not null)
         {
+
             MainWindow.Current.Info($"已导入 {name}：{Summary(data)}");
             await LoadAsync();
             await StartCheckAsync(null);
@@ -604,15 +659,14 @@ public partial class LinesPage : UserControl, IPage
         string text = TxtNodeText.Text.Trim(); // 节点文本
         if (text.Length == 0)
         {
-            MainWindow.Current.ReportError("请粘贴节点文本。");
+            ImportError.Text = "请粘贴节点文本。";
             return;
         }
 
-        JsonNode? data = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.import", ["name"] = name, ["text"] = text }); // 响应
+        JsonNode? data = await SubmitImportAsync(new JsonObject { ["cmd"] = "lines.import", ["name"] = name, ["text"] = text }); // 响应
         if (data is not null)
         {
-            TxtNodeText.Clear();
-            TxtSourceName.Clear();
+
             MainWindow.Current.Info($"已导入 {name}：{Summary(data)}");
             await LoadAsync();
             await StartCheckAsync(null);
@@ -620,6 +674,33 @@ public partial class LinesPage : UserControl, IPage
         }
     }
 
+
+    private async Task<JsonNode?> SubmitImportAsync(JsonObject request)
+    {
+        if (importing || importDialog is not Window dialog) return null;
+        importing = true;
+        ImportError.Text = "正在导入…";
+        ImportForm.IsEnabled = false;
+        try
+        {
+            string? failure = null; // 不从全局横幅读取，避免被并发命令覆盖
+            JsonNode? result = await MainWindow.Current.CallAsync(request, message => failure = message);
+            if (dialog != importDialog) return null;
+            if (result is null)
+            {
+                ImportError.Text = failure ?? "导入未完成。输入已保留，可直接重试。";
+                return null;
+            }
+            importing = false;
+            dialog.Close();
+            return result;
+        }
+        finally
+        {
+            importing = false;
+            ImportForm.IsEnabled = true;
+        }
+    }
 
     /// <summary>刷新延迟（lines.test）。</summary>
     /// <param name="sender">按钮。</param>
@@ -686,20 +767,24 @@ public partial class LinesPage : UserControl, IPage
     /// <returns>异步任务。</returns>
     private async Task StartCheckAsync(string? source)
     {
-        JsonObject request = new() { ["cmd"] = "lines.check" }; // 请求
-        if (source is not null)
+        if (startingCheck || status.B("running")) return;
+        startingCheck = true;
+        RefreshList();
+        try
         {
-            request["source"] = source;
+            JsonObject request = new() { ["cmd"] = "lines.check" };
+            if (source is not null) request["source"] = source;
+            JsonNode? data = await MainWindow.Current.CallAsync(request);
+            if (data is null) return;
+            lastDone = -1;
+            await PollOnceAsync();
+            if (status is not null && !status.B("running")) await LoadNodesAsync();
         }
-
-        JsonNode? data = await MainWindow.Current.CallAsync(request); // 响应
-        if (data is null)
+        finally
         {
-            return;
+            startingCheck = false;
+            RefreshList();
         }
-
-        restTouched = false; // 新一轮：自动展开未合格那组，让人看到每个节点的进度
-        await PollCheckAsync();
     }
 
     /// <summary>
@@ -709,7 +794,7 @@ public partial class LinesPage : UserControl, IPage
     /// <returns>异步任务。</returns>
     private async Task PollCheckAsync()
     {
-        if (polling)
+        if (polling || startingCheck || changingMode)
         {
             return; // 上一次还没回来（管道慢时计时器不叠请求）
         }
@@ -729,10 +814,22 @@ public partial class LinesPage : UserControl, IPage
     /// <returns>异步任务。</returns>
     private async Task PollOnceAsync()
     {
-        JsonNode? next = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.checkStatus" }); // 进度
+        int revision = modeRevision;
+        JsonNode? next = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "lines.checkStatus" });
+        if (revision != modeRevision) return;
+        if (next is null)
+        {
+            progressTimer.Stop();
+            status = null;
+            listAvailable = false;
+            nodes.Clear();
+            RefreshList();
+            ModeBar.IsEnabled = CheckAll.IsEnabled = false;
+            return;
+        }
         bool was = status.B("running"); // 之前在测
         status = next;
-        if (next is not null && next.B("running"))
+        if (next.B("running"))
         {
             progressTimer.Start();
             int done = next.I("done", 0); // 测完几个

@@ -82,25 +82,5 @@ internal static class NodeChoices
     /// <returns>节点 id；没选返回空串。</returns>
     public static string Selected(ComboBox combo) => (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
 
-    /// <summary>把出口策略填进下拉框；Tag 存策略值。</summary>
-    /// <param name="combo">下拉框。</param>
-    /// <param name="selected">要选中的策略。</param>
-    public static void FillPolicies(ComboBox combo, string selected)
-    {
-        combo.Items.Clear();
-        foreach (string policy in Ui.Policies)
-        {
-            ComboBoxItem item = new() { Content = Ui.PolicyName(policy), Tag = policy }; // 选项
-            combo.Items.Add(item);
-            if (policy == selected)
-            {
-                combo.SelectedItem = item;
-            }
-        }
 
-        if (combo.SelectedItem is null)
-        {
-            combo.SelectedIndex = 0;
-        }
-    }
 }

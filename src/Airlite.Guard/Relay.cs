@@ -201,7 +201,7 @@ internal sealed partial class RelayHost : IDisposable
         NetworkChange.NetworkAddressChanged -= OnAddressChanged;
         stop.Cancel();
         wake.Set();
-        worker.Join(5000);
+        if (worker.IsAlive) worker.Join(5000); // 初始化失败、还没 Start 也能安全释放
         lock (gate)
         {
             StopLoginLocked("服务停止");

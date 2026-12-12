@@ -1,10 +1,10 @@
-﻿# AirLite 正式安装（管理员）：检查 → 布置目录和槽位 1 视图 → 策略（钉路径和哈希）→ ACL → install-rules → 服务 → 开始菜单和桌面快捷方式 → 卸载项 → 启动服务。
+﻿# AirLite 正式安装（管理员）：检查 → 布置目录和多槽位视图 → 策略（钉路径和哈希）→ ACL → install-rules → 服务 → 开始菜单和桌面快捷方式 → 卸载项 → 启动服务。
 # 用法（管理员 PowerShell）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File <仓库目录>\tools\install\install.ps1 `
 #     -WebView2FixedDir '<固定版运行时目录，含 msedgewebview2.exe>' [-MihomoExe <路径>] [-CpaExe <路径>]
 # 参数：
 #   -WebView2FixedDir  必填。不能用系统常青版（R1 按路径拦，会拦到别的程序）。
-#   -MihomoExe         可选。没给就不装 Mihomo（也没有槽位 1 的 Mihomo 视图）。
+#   -MihomoExe         可选。没给就不装 Mihomo（也没有各槽位的 Mihomo 视图）。
 #   -CpaExe            可选。没给就不装反代（策略里没有 Cpa 角色）。
 #   -PublishDir        可选。已发布产物（AirLite.Guard.exe、AirLite.exe、browser\AirLite.Browser.exe）；没给就自己 dotnet publish。
 #   -Root              安装目录，默认 %ProgramFiles%\AirLite。
@@ -178,7 +178,7 @@ try
     $touched = $true
     New-Item -ItemType Directory -Force -Path $Root | Out-Null
     Set-Content (Join-Path $Root $MarkerName) 'AirLite 安装目录标记：卸载脚本只删带这个文件的目录。' -Encoding UTF8
-    foreach ($d in 'app', 'runtime', 'Data', 'bin', 'views\1') { New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null }
+    foreach ($d in 'app', 'runtime', 'Data', 'bin', 'views') { New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null }
     foreach ($f in Get-AppFiles $PublishDir) { Copy-Item $f.Source (Join-Path $Root $f.Rel) -Recurse -Force }
     Copy-Item $WebView2FixedDir (Join-Path $Root 'runtime\webview2') -Recurse -Force
     Copy-Item $UninstallScript (Join-Path $Root 'uninstall.ps1') -Force
@@ -193,20 +193,10 @@ try
         Copy-Item $CpaExe (Join-Path $Root 'bin\cpa\cli-proxy-api.exe') -Force
     }
 
-    # 槽位 1 路径视图：硬链接副本（同一文件、不同路径 → WFP App ID 不同），由安装器预先做好，Guard 不生成。
-    if ($MihomoExe)
-    {
-        New-Item -ItemType HardLink -Path (Join-Path $Root 'views\1\mihomo.exe') -Target (Join-Path $Root 'bin\mihomo\mihomo.exe') | Out-Null
-    }
-    $rtSrc = Join-Path $Root 'runtime\webview2'
-    $rtView = Join-Path $Root 'views\1\webview2'
-    New-Item -ItemType Directory -Force -Path $rtView | Out-Null
-    Get-ChildItem $rtSrc -Recurse -Directory | ForEach-Object {
-        New-Item -ItemType Directory -Force -Path (Join-Path $rtView $_.FullName.Substring($rtSrc.Length)) | Out-Null }
-    Get-ChildItem $rtSrc -Recurse -File | ForEach-Object {
-        New-Item -ItemType HardLink -Path (Join-Path $rtView $_.FullName.Substring($rtSrc.Length)) -Target $_.FullName | Out-Null }
+    . (Join-Path $PSScriptRoot 'views.ps1')
+    Build-Views $Root
 
-    # ---- 4. 策略：受管程序钉路径和哈希（槽位 0 公共路径 + 槽位 1 视图）。正式策略不带 testMode，出口端点用 Guard 默认值。 ----
+    # ---- 4. 策略：受管程序钉路径和哈希（槽位 0 公共路径 + 多槽位视图）。正式策略不带 testMode，出口端点用 Guard 默认值。 ----
     Write-Host '[安装] 生成策略'
     function Program-Entry([string]$Role, [string]$Rel, [int]$Slot = 0)
     {
@@ -217,19 +207,17 @@ try
     }
     $programs = @(
         (Program-Entry 'Browser' 'runtime\webview2\msedgewebview2.exe'),
-        (Program-Entry 'Browser' 'views\1\webview2\msedgewebview2.exe' 1),
         (Program-Entry 'BrowserHost' 'app\browser\AirLite.Browser.exe'),
         (Program-Entry 'Console' 'app\AirLite.exe')
     )
     if ($MihomoExe)
     {
         $programs += (Program-Entry 'Mihomo' 'bin\mihomo\mihomo.exe')
-        $programs += (Program-Entry 'Mihomo' 'views\1\mihomo.exe' 1)
     }
     if ($CpaExe) { $programs += (Program-Entry 'Cpa' 'bin\cpa\cli-proxy-api.exe') }
     $policy = [ordered]@{
         version           = 'airlite-safety/1'
-        programs          = $programs
+        programs          = @(Expand-ViewPrograms $Root $programs)
         reservations      = @(@{ role = 'Mihomo'; low = 7900; high = 7999 })
         userSid           = $userSid
         dataDir           = (Join-Path $Root 'Data')

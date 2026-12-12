@@ -8,9 +8,10 @@ namespace AirLite.Gui.Pages;
 internal sealed class BigToggle
 {
     private readonly bool shield;
-    private readonly TextBlock titleText;
-    private readonly TextBlock detail = new() { FontSize = 14, TextWrapping = TextWrapping.Wrap, MaxHeight = 48, TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock status = new() { FontSize = 16, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock detail = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, MaxHeight = 40,
+        TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock status = new() { FontSize = 13, Margin = new Thickness(12, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center };
     private readonly Image art = new() { Stretch = Stretch.Uniform, IsHitTestVisible = false };
     private bool? lastActive;
 
@@ -22,70 +23,71 @@ internal sealed class BigToggle
     {
         shield = protection;
         Switch.Style = (Style)Application.Current.FindResource("SwitchCheck");
-        Switch.LayoutTransform = new ScaleTransform(1.5, 1.5);
         Switch.VerticalAlignment = VerticalAlignment.Center;
-        Switch.Margin = new Thickness(0, 0, 12, 0);
         Ui.Ids(Switch, id, title);
-        titleText = Ui.Text(title, 25, Tone.Ink_, true);
-        titleText.Margin = new Thickness(0, 0, 0, 8);
         Ui.Ids(detail, id + "Detail", title + "现状");
-
-        Grid content = new() { Height = 192 };
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.55, GridUnitType.Star) });
-        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        Image field = new() { Source = Waves(protection), Stretch = Stretch.Fill, IsHitTestVisible = false, Margin = new Thickness(12) };
-        Grid.SetColumnSpan(field, 2);
-        content.Children.Add(field);
-        StackPanel words = new() { Margin = new Thickness(24, 24, 0, 0) };
-        words.Children.Add(titleText);
-        words.Children.Add(detail);
-        content.Children.Add(words);
-        TranslateTransform lift = new();
-        art.RenderTransform = lift;
-        Grid.SetColumn(art, 1);
-        content.Children.Add(art);
-        StackPanel controls = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(24, 0, 0, 24), Children = { Switch, status } };
-        Grid.SetColumnSpan(controls, 2);
-        content.Children.Add(controls);
-        Box = Blocks.Card(content, id + "Tile", title);
-        Box.CornerRadius = new CornerRadius(20);
-        Box.Margin = Box.Padding = Box.BorderThickness = new Thickness(0);
-        Box.MouseEnter += (_, _) => Motion.To(lift, TranslateTransform.YProperty, -3, 500, Motion.Out);
-        Box.MouseLeave += (_, _) => Motion.To(lift, TranslateTransform.YProperty, 0, 500, Motion.Out);
+        DockPanel row = new() { MinHeight = 96, Margin = new Thickness(0, 0, 12, 0) };
+        DockPanel.SetDock(Switch, Dock.Right);
+        row.Children.Add(Switch);
+        Border tile = Kit.Tile(shield ? "\ue72e" : "\ue8ab", Tone.Accent, 44);
+        tile.VerticalAlignment = VerticalAlignment.Center;
+        tile.Margin = new Thickness(0, 0, 16, 0);
+        row.Children.Add(tile);
+        StackPanel head = new() { Orientation = Orientation.Horizontal };
+        head.Children.Add(Ui.Text(title, 18, Tone.Ink_, true));
+        head.Children.Add(status);
+        detail.Margin = new Thickness(0, 8, 12, 0);
+        row.Children.Add(new StackPanel { VerticalAlignment = VerticalAlignment.Center,
+            Children = { head, detail.Paint(TextBlock.ForegroundProperty, "MutedBrush") } });
+        Box = new Border { Child = row, BorderThickness = new Thickness(0, 0, 0, shield ? 1 : 0) };
+        Box.Paint(Border.BorderBrushProperty, "LineBrush");
+        Ui.Ids(Box, id + "Tile", title);
         Paint(Tone.Idle, "正在连接…");
     }
 
-    /// <summary>防护只有实际放行才用蓝底；等待账号不等于反代已关闭。</summary>
+    public Border Hero(BigToggle relay, UIElement metrics)
+    {
+        Grid body = new();
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star), MinWidth = 430 });
+        body.ColumnDefinitions.Add(new ColumnDefinition());
+        body.Children.Add(new StackPanel { Margin = new Thickness(32, 12, 0, 12), Children = { Box, relay.Box } });
+        Image waves = new() { Source = Waves(), Stretch = Stretch.Fill, IsHitTestVisible = false };
+        Grid.SetColumn(waves, 1);
+        Grid.SetColumn(art, 1);
+        art.Height = 210;
+        body.Children.Add(waves);
+        body.Children.Add(art);
+        Border top = new() { Child = body, CornerRadius = new CornerRadius(16, 16, 0, 0) };
+        top.Paint(Border.BackgroundProperty, "HeroBrush");
+        Border card = Blocks.Card(new StackPanel { Children = { top, metrics } }, "cardOverview", "防护和反代");
+        card.Padding = new Thickness(0);
+        return card;
+    }
+
     public void Paint(Tone tone, string text)
     {
-        bool active = shield ? tone == Tone.Ok : Switch.IsChecked == true;
-        bool hot = shield && active;
+        bool active = Switch.IsChecked == true;
         detail.Text = text;
         detail.ToolTip = text;
-        status.Text = active ? "已开启" : tone == Tone.Bad ? "已阻断" : tone == Tone.Warn ? "检测中" :
-            !shield && Interact.GetLocked(Switch) ? "已锁定" : "未开启";
-        Box.Paint(Border.BackgroundProperty, !shield ? "RelayTileBrush" : hot ? "GuardOnBrush" : tone == Tone.Bad ? "BadSoftBrush" : "GuardOffBrush");
-        titleText.Paint(TextBlock.ForegroundProperty, hot ? "OnAccentBrush" : "InkBrush");
-        detail.Paint(TextBlock.ForegroundProperty, hot ? "OnAccentBrush" : "MutedBrush");
-        status.Paint(TextBlock.ForegroundProperty, hot ? "OnAccentBrush" : tone == Tone.Bad ? "BadBrush" : "InkBrush");
-        if (lastActive != active)
+        status.Text = !shield && active && tone == Tone.Warn ? (text.Contains("待授权") ? "待授权" : "待连接") :
+            tone == Tone.Bad ? "已阻断" : active ? "已开启" : tone == Tone.Warn ? "检测中" : "未开启";
+        status.Paint(TextBlock.ForegroundProperty, tone == Tone.Bad ? "BadBrush" : tone == Tone.Warn ? "WarnBrush" : "MutedBrush");
+        if (shield && lastActive != active)
         {
             lastActive = active;
-            art.Source = Artwork(shield, active);
-            Motion.To(art, UIElement.OpacityProperty, 1, Motion.State, Motion.Out, .72);
+            art.Source = Artwork(active);
         }
     }
 
     /// <summary>装饰曲线只生成一次，不用定时器重绘。</summary>
-    private static DrawingImage Waves(bool shield)
+    private static DrawingImage Waves()
     {
         DrawingGroup group = new();
         using (DrawingContext dc = group.Open())
         {
             dc.DrawRectangle(Brushes.Transparent, null, new Rect(0, 0, 600, 216));
             dc.PushClip(new RectangleGeometry(new Rect(0, 0, 600, 216)));
-            Pen pen = new(new SolidColorBrush(shield ? Color.FromArgb(40, 92, 157, 245) : Color.FromArgb(34, 148, 129, 250)), .85);
+            Pen pen = new(new SolidColorBrush(Color.FromArgb(58, 92, 157, 245)), .85);
             for (int i = 0; i < 17; i++)
             {
                 dc.DrawGeometry(null, pen, Geometry.Parse($"M-8 {190+i*4} C145 {235-i*5} 184 {80+i*7} 311 {138+i*4} S468 {47+i*6} 618 {79+i*5}"));
@@ -96,7 +98,7 @@ internal sealed class BigToggle
     }
 
     /// <summary>气闸盾、三层双向箭头和轨道。在高 DPI 下仍然用矢量绘制。</summary>
-    private static DrawingImage Artwork(bool shield, bool active)
+    private static DrawingImage Artwork(bool active)
     {
         static Color Hex(string hex) => (Color)ColorConverter.ConvertFromString(hex);
         static LinearGradientBrush Gloss(string a, string b, string c) => new(
@@ -114,7 +116,6 @@ internal sealed class BigToggle
                 dc.Pop();
             }
             dc.Pop();
-            if (shield)
             {
                 dc.PushTransform(new TranslateTransform(6, 0));
                 dc.PushTransform(new RotateTransform(8, 121, 104));
@@ -133,21 +134,6 @@ internal sealed class BigToggle
                 }
                 dc.Pop();
                 dc.Pop();
-            }
-            else
-            {
-                for (int i = 0; i < 3; i++)
-                {
-                    dc.PushTransform(new TranslateTransform(0, 46 - i * 31));
-                    dc.DrawGeometry(Gloss("#D4CFFF", "#9386FF", "#564CDF"), null, Geometry.Parse("m48 92 64-34q10-5 20 0l65 34v12q0 5-8 9l-58 31q-9 5-18 0l-58-31q-7-4-7-9Z"));
-                    dc.DrawGeometry(Gloss("#F9F9FF", "#BDAEFF", "#8B7AFA"), White(1.8), Geometry.Parse("M56 84 112 54Q122 49 132 54L190 84Q205 92 190 100L132 131Q122 136 112 131L56 100Q40 92 56 84Z"));
-                    dc.DrawEllipse(Brushes.White, null, new Point(171, 116), 2.4, 2.4);
-                    if (i == 2)
-                    {
-                        dc.DrawGeometry(null, White(5), Geometry.Parse("M93 88h51l-12-7m19 17h-51l12 7"));
-                    }
-                    dc.Pop();
-                }
             }
             dc.DrawGeometry(Brushes.White, null, Geometry.Parse("m196 31 2.7 8.3L207 42l-8.3 2.7L196 53l-2.7-8.3L185 42l8.3-2.7Z M56 150l2 6 6 2-6 2-2 6-2-6-6-2 6-2Z"));
         }

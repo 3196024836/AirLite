@@ -3,43 +3,43 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
     <!-- 窗口底色 -->
-    <Color x:Key="BgColor">#0B0F17</Color>
+    <Color x:Key="BgColor">#101521</Color>
     <SolidColorBrush x:Key="BgBrush" Color="{StaticResource BgColor}" />
     <!-- 左栏、顶栏、状态栏 -->
-    <Color x:Key="ChromeColor">#111723</Color>
+    <Color x:Key="ChromeColor">#191F2F</Color>
     <SolidColorBrush x:Key="ChromeBrush" Color="{StaticResource ChromeColor}" />
     <!-- 卡片、输入框 -->
-    <Color x:Key="SurfaceColor">#161D2B</Color>
+    <Color x:Key="SurfaceColor">#191F2F</Color>
     <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
     <!-- 悬停、次级底 -->
     <Color x:Key="SoftColor">#1C2536</Color>
     <SolidColorBrush x:Key="SoftBrush" Color="{StaticResource SoftColor}" />
     <!-- 选中行 -->
-    <Color x:Key="SelectedColor">#22304A</Color>
+    <Color x:Key="SelectedColor">#27365E</Color>
     <SolidColorBrush x:Key="SelectedBrush" Color="{StaticResource SelectedColor}" />
     <!-- 分隔线、描边 -->
-    <Color x:Key="LineColor">#243047</Color>
+    <Color x:Key="LineColor">#2C354C</Color>
     <SolidColorBrush x:Key="LineBrush" Color="{StaticResource LineColor}" />
     <!-- 按钮描边、门缝 -->
     <Color x:Key="LineStrongColor">#33415C</Color>
     <SolidColorBrush x:Key="LineStrongBrush" Color="{StaticResource LineStrongColor}" />
     <!-- 正文 -->
-    <Color x:Key="InkColor">#E6EBF5</Color>
+    <Color x:Key="InkColor">#EEF2FF</Color>
     <SolidColorBrush x:Key="InkBrush" Color="{StaticResource InkColor}" />
     <!-- 次要文字 -->
-    <Color x:Key="MutedColor">#8A96AD</Color>
+    <Color x:Key="MutedColor">#9CAEC9</Color>
     <SolidColorBrush x:Key="MutedBrush" Color="{StaticResource MutedColor}" />
     <!-- 更淡的文字 -->
     <Color x:Key="FaintColor">#5B6780</Color>
     <SolidColorBrush x:Key="FaintBrush" Color="{StaticResource FaintColor}" />
     <!-- 强调色 -->
-    <Color x:Key="AccentColor">#4D8BFF</Color>
+    <Color x:Key="AccentColor">#365BEA</Color>
     <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}" />
     <!-- 强调色文字 -->
-    <Color x:Key="AccentInkColor">#8DB4FF</Color>
+    <Color x:Key="AccentInkColor">#9AB1FF</Color>
     <SolidColorBrush x:Key="AccentInkBrush" Color="{StaticResource AccentInkColor}" />
     <!-- 强调色浅底 -->
-    <Color x:Key="AccentSoftColor">#244D8BFF</Color>
+    <Color x:Key="AccentSoftColor">#27365E</Color>
     <SolidColorBrush x:Key="AccentSoftBrush" Color="{StaticResource AccentSoftColor}" />
     <!-- 强调色上的文字 -->
     <Color x:Key="OnAccentColor">#FFFFFF</Color>
@@ -51,19 +51,19 @@
     <Color x:Key="IdleSoftColor">#247C8AA5</Color>
     <SolidColorBrush x:Key="IdleSoftBrush" Color="{StaticResource IdleSoftColor}" />
     <!-- 检测中 -->
-    <Color x:Key="WarnColor">#F5A524</Color>
+    <Color x:Key="WarnColor">#F7C572</Color>
     <SolidColorBrush x:Key="WarnBrush" Color="{StaticResource WarnColor}" />
     <!-- 检测中浅底 -->
     <Color x:Key="WarnSoftColor">#24F5A524</Color>
     <SolidColorBrush x:Key="WarnSoftBrush" Color="{StaticResource WarnSoftColor}" />
     <!-- 已放行 -->
-    <Color x:Key="OkColor">#2FD27A</Color>
+    <Color x:Key="OkColor">#65DDB1</Color>
     <SolidColorBrush x:Key="OkBrush" Color="{StaticResource OkColor}" />
     <!-- 已放行浅底 -->
     <Color x:Key="OkSoftColor">#212FD27A</Color>
     <SolidColorBrush x:Key="OkSoftBrush" Color="{StaticResource OkSoftColor}" />
     <!-- 要处理/熔断 -->
-    <Color x:Key="BadColor">#F04461</Color>
+    <Color x:Key="BadColor">#FF98A3</Color>
     <SolidColorBrush x:Key="BadBrush" Color="{StaticResource BadColor}" />
     <!-- 要处理浅底 -->
     <Color x:Key="BadSoftColor">#24F04461</Color>
@@ -94,4 +94,9 @@
     <LinearGradientBrush x:Key="GuardOffBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#192D4C" /><GradientStop Offset="1" Color="#21436B" /></LinearGradientBrush>
     <LinearGradientBrush x:Key="GuardOnBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#204CC6" /><GradientStop Offset="1" Color="#467DEA" /></LinearGradientBrush>
     <LinearGradientBrush x:Key="RelayTileBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#30294C" /><GradientStop Offset="1" Color="#443875" /></LinearGradientBrush>
+    <SolidColorBrush x:Key="SwitchOnBrush" Color="#4F74FF" />
+    <LinearGradientBrush x:Key="HeroBrush" StartPoint="0,0" EndPoint="1,0.2">
+        <GradientStop Offset="0.46" Color="#1D2947" />
+        <GradientStop Offset="1" Color="#294A8A" />
+    </LinearGradientBrush>
 </ResourceDictionary>

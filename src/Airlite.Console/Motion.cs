@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -82,7 +82,7 @@ internal static class Motion
     public const int Base = 180;
 
     /// <summary>页面进出 220ms。</summary>
-    public const int Page = 240;
+    public const int Page = 170;
 
     /// <summary>状态变化 320ms。</summary>
     public const int State = 320;
@@ -104,12 +104,6 @@ internal static class Motion
 
     /// <summary>转圈一周 1100ms。</summary>
     public const int Spin = 1100;
-
-    /// <summary>实时防护心跳一个来回 2400ms（比转圈慢，克制）。</summary>
-    public const int Heart = 2400;
-
-    /// <summary>心跳每秒 20 帧：2.4 秒才一个来回的淡入淡出，20 帧肉眼看不出差别，实测控制台 CPU 比 60 帧少约三分之一（单核 8.7% → 5.9%）。</summary>
-    public const int HeartFrameRate = 20;
 
     /// <summary>转圈每秒 60 帧（旋转要顺，只在进入过场的几秒里跑）。</summary>
     public const int SpinFrameRate = 60;

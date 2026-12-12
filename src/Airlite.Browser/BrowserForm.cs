@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 
 using Microsoft.Web.WebView2.Core;
@@ -21,6 +21,28 @@ internal sealed partial class BrowserForm : Form
     private readonly Panel toolbarLine = new() { Dock = DockStyle.Top, Height = 1 }; // 工具栏下沿
     private readonly AddressBar addressBar = new(); // 地址栏（圆角框）
     private readonly Badge badge = new("安全状态"); // 安全徽章：已放行 / 检测中 / 锁定
+    // WinForms 的 Flat 按钮禁用时会忽略 ForeColor，深色工具栏上变成黑字。
+    private sealed class CheckPageButton : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled || !Chrome.IsDark)
+            {
+                base.OnPaint(e);
+                return;
+            }
+
+            e.Graphics.Clear(Chrome.Bar);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Chrome.Sub,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+    }
+
+    private readonly CheckPageButton checkPage = new()
+    {
+        Dock = DockStyle.Right, AutoSize = true, FlatStyle = FlatStyle.Flat, Enabled = false,
+        Text = "打开 Claude 检测页面", AccessibleName = "打开 Claude 检测页面", Cursor = Cursors.Hand,
+    };
     private readonly Badge exitBadge = new("出口") { MaxWidth = 260 }; // 出口徽章：地区 · IP
     private readonly IconButton back = new("\uE72B", "后退"); // 后退
     private readonly IconButton forward = new("\uE72A", "前进"); // 前进
@@ -34,6 +56,7 @@ internal sealed partial class BrowserForm : Form
     private readonly bool hidden; // 只做 Claude 检测（首页重新检测）：后台无窗口，不进任务栏、不抢焦点、不弹框
     private readonly System.Windows.Forms.Timer fit = new() { Interval = 200 }; // 嵌入模式：跟随容器大小、发现容器消失
     private BrowserTab? checkTab; // 显示 Claude 检测页的标签
+    private bool checkRejected; // 失败已由 Guard 确认；快速重试时，两次状态查询之间可能错过 Locked
     private bool checkSent; // 本轮检测读数已交
     private DateTime checkSince = DateTime.Now; // 本轮检测开始时刻
     private string lastReadings = string.Empty; // 上一次抓到的完整读数（连续两次一致才交，避免页面还在变）
@@ -88,6 +111,12 @@ internal sealed partial class BrowserForm : Form
         toolbar.Controls.Add(addressBar);
         toolbar.Controls.Add(gap);
         toolbar.Controls.Add(badgeGap);
+        checkPage.FlatAppearance.BorderSize = 0;
+        checkPage.Click += async (_, _) =>
+        {
+            if (state.IsOpen) await AddTabAsync(session.CheckUrl);
+        };
+        toolbar.Controls.Add(checkPage);
         toolbar.Controls.Add(exitBadge);
         toolbar.Controls.Add(badge);
         toolbar.Controls.Add(reload);
@@ -105,7 +134,7 @@ internal sealed partial class BrowserForm : Form
         back.Click += (_, _) => CurrentCore()?.GoBack();
         forward.Click += (_, _) => CurrentCore()?.GoForward();
         reload.Click += (_, _) => ReloadCurrent();
-        tabs.AddRequested += (_, _) => _ = AddTabAsync(session.HomeUrl);
+        tabs.AddRequested += (_, _) => _ = AddTabAsync("about:blank");
         tabs.CloseRequested += (_, tab) => CloseTab(tab);
         addressBar.Box.KeyDown += (_, e) =>
         {
@@ -114,11 +143,28 @@ internal sealed partial class BrowserForm : Form
                 e.SuppressKeyPress = true;
                 if (tabs.Selected is BrowserTab tab)
                 {
+                    addressBar.Box.Modified = false;
                     Go(tab, NormalizeUrl(addressBar.Box.Text));
+                    SyncAddress();
                 }
             }
         };
-        tabs.SelectedChanged += (_, _) => SyncAddress();
+        // 首次显示时系统会自动聚焦输入框。仅保护本标签尚未提交的编辑。
+        void ResetAddress()
+        {
+            addressBar.Box.Modified = false;
+            SyncAddress();
+        }
+        tabs.SelectedChanged += (_, _) => ResetAddress();
+        addressBar.Box.Leave += (_, _) => ResetAddress();
+        addressBar.Box.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                e.SuppressKeyPress = true;
+                ResetAddress();
+            }
+        };
         poll.Tick += (_, _) => _ = PollAsync();
         Shown += async (_, _) => await StartAsync();
         FormClosed += (_, _) =>
@@ -138,7 +184,7 @@ internal sealed partial class BrowserForm : Form
     {
         if (keyData == (Keys.Control | Keys.T))
         {
-            _ = AddTabAsync(session.HomeUrl);
+            _ = AddTabAsync("about:blank");
             return true;
         }
 
@@ -158,6 +204,8 @@ internal sealed partial class BrowserForm : Form
         pageHost.BackColor = Chrome.Tok("Bg");
         toolbar.BackColor = Chrome.Bar;
         toolbarLine.BackColor = Chrome.Line;
+        checkPage.ForeColor = Chrome.Ink;
+        checkPage.FlatAppearance.MouseOverBackColor = Chrome.Hover;
         addressBar.ApplyTheme();
         foreach (Control control in toolbar.Controls)
         {
@@ -337,7 +385,7 @@ internal sealed partial class BrowserForm : Form
 
         poll.Start();
         _ = PollAsync();
-        await AddTabAsync(session.HomeUrl);
+        await AddTabAsync(session.HomeUrl == "about:blank" && !hidden ? "https://claude.ai/" : session.HomeUrl);
         if (session.TestUrls is not null)
         {
             _ = RunTestHookAsync();
@@ -410,6 +458,11 @@ internal sealed partial class BrowserForm : Form
         ConfigureCore(tab, core);
         await InstallTimezoneAsync(core);
         ApplyToTab(tab);
+        if (url == "about:blank" && state.IsOpen && !hidden && tabs.Selected == tab && !addressBar.Box.Modified)
+        {
+            ActiveControl = addressBar.Box;
+            addressBar.Box.SelectAll();
+        }
         return tab;
     }
 
@@ -588,12 +641,28 @@ internal sealed partial class BrowserForm : Form
             && a.Scheme == b.Scheme && string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>导航结束：测试钩子需要用。</summary>
+    /// <summary>导航完成时只处理当前已放行的页面；后台检测和迟到的旧导航不应抢焦点。</summary>
     /// <param name="tab">标签。</param>
     /// <param name="e">事件参数。</param>
     private void OnNavigationCompleted(BrowserTab tab, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (e.IsSuccess && !hidden && state.IsOpen && tab.View.CoreWebView2?.Source is string source
+            && !source.StartsWith("data:", StringComparison.Ordinal) && source != "about:blank")
+        {
+            FocusLoadedPage(tab);
+        }
         NavigationDone?.Invoke(tab, e);
+    }
+
+    /// <summary>只改变当前窗体内的活动控件，不激活窗口，也不打断用户正在输入的新地址。</summary>
+    /// <param name="tab">完成导航的标签。</param>
+    private void FocusLoadedPage(BrowserTab tab)
+    {
+        if (tabs.Selected == tab && !tab.ShowingLock && !tab.ShowingCheck && !tab.IsDisposed
+            && !addressBar.Box.Modified && tab.RealUrl != "about:blank")
+        {
+            ActiveControl = tab.View;
+        }
     }
 
     /// <summary>地址栏输入的导航：锁定期间只显示锁定页。</summary>
@@ -669,7 +738,7 @@ internal sealed partial class BrowserForm : Form
         if (tabs.Selected is BrowserTab tab)
         {
             addressBar.Glyph = tab.RealUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ? "\uE72E" : "\uE774";
-            if (!addressBar.Box.Focused)
+            if (!addressBar.Box.Focused || !addressBar.Box.Modified)
             {
                 addressBar.Box.Text = tab.RealUrl;
             }
@@ -781,8 +850,9 @@ internal sealed partial class BrowserForm : Form
                 return;
             }
 
-            if (next.State == "Checking" && state.State != "Checking")
+            if (next.State == "Checking" && (state.State != "Checking" || checkRejected))
             {
+                checkRejected = false;
                 checkSent = false;
                 lastReadings = string.Empty;
                 checkSince = DateTime.Now;
@@ -865,6 +935,16 @@ internal sealed partial class BrowserForm : Form
             JsonObject response = await Task.Run(() => guard.Call(request)); // 响应
             LogEvent("claudeVerdict", tab, response.ToJsonString());
             JsonNode? verdict = response["data"] ?? response; // 判定
+            // 临时检测的最终回执就是关窗通知，不再多等一次状态查询。重测回执不含 closed。
+            if (hidden && verdict["closed"]?.GetValue<bool>() == true)
+            {
+                poll.Stop();
+                Close();
+                return;
+            }
+            // 时区重试由下方立即导航一次，不能再被下一次状态更新当成拒绝而重复刷新。
+            checkRejected = verdict["accepted"]?.GetValue<bool>() == true && verdict["retry"]?.GetValue<bool>() != true
+                && verdict["passed"]?.GetValue<bool>() != true;
             if (verdict["retry"]?.GetValue<bool>() == true && verdict["timezone"]?.GetValue<string>() is { Length: > 0 } zone)
             {
                 await ChangeTimezoneAsync(zone); // 时区对齐到 Claude 出口后重新加载检测页再测
@@ -885,6 +965,7 @@ internal sealed partial class BrowserForm : Form
     private void UpdateBadge()
     {
         string exit = string.Join(" · ", new[] { state.ExitCountry, state.ExitIp }.Where(part => !string.IsNullOrEmpty(part))); // 出口
+        checkPage.Enabled = state.IsOpen;
         exitBadge.Set("\uE774", exit, "Neutral");
         if (state.IsOpen)
         {
