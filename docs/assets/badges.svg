@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="430" height="28" viewBox="0 0 430 28" role="img" aria-label="Windows 10 / 11 x64 · .NET 10 · GPL-3.0">
+  <g font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" text-anchor="middle">
+    <rect width="167" height="28" rx="7" fill="#e1efff"/><text x="83.5" y="19" fill="#164f9d">Windows 10 / 11 · x64</text>
+    <rect x="177" width="99" height="28" rx="7" fill="#ece7ff"/><text x="226.5" y="19" fill="#5138a6">.NET 10</text>
+    <rect x="286" width="144" height="28" rx="7" fill="#dbf7ef"/><text x="358" y="19" fill="#135c4d">GPL-3.0 License</text>
+  </g>
+</svg>

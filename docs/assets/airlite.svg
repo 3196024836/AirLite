@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="342" viewBox="0 0 1280 342" role="img" aria-labelledby="title desc">
+  <title id="title">AirLite · Windows 隔离浏览器</title>
+  <desc id="desc">各自独立的蓝紫色线路经过分层的透明盾牌。盾牌中央是一道绿色的门。</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".45">
+      <stop stop-color="#0b142e"/><stop offset=".56" stop-color="#12265d"/><stop offset="1" stop-color="#261948"/>
+    </linearGradient>
+    <radialGradient id="pool">
+      <stop stop-color="#457dff" stop-opacity=".77"/><stop offset="1" stop-color="#4148da" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ice" x1=".1" y1="0" x2=".9" y2="1">
+      <stop stop-color="#e0faff"/><stop offset=".22" stop-color="#85c7ff"/><stop offset=".62" stop-color="#4878ff"/><stop offset="1" stop-color="#7250f6"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1=".2" x2=".9" y2=".7">
+      <stop stop-color="#97e8ff"/><stop offset=".54" stop-color="#538dff"/><stop offset="1" stop-color="#bf98ff"/>
+    </linearGradient>
+    <linearGradient id="deck" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#1b56ce"/><stop offset=".52" stop-color="#314ed6"/><stop offset="1" stop-color="#7747f8"/>
+    </linearGradient>
+    <linearGradient id="rim"><stop stop-color="#7fcfff"/><stop offset=".46" stop-color="#2142ad"/><stop offset="1" stop-color="#9166fd"/></linearGradient>
+    <linearGradient id="type"><stop stop-color="#fff"/><stop offset="1" stop-color="#dbeaff"/></linearGradient>
+    <pattern id="dots" width="27" height="27" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.1" fill="#8bb2ff" opacity=".22"/></pattern>
+    <clipPath id="frame"><rect width="1280" height="342" rx="24"/></clipPath>
+    <g id="layer" stroke-linejoin="round">
+      <path d="M-157 0v11q0 7 12 12L-17 78q17 7 34 0l128-55q12-5 12-12V0Z" fill="url(#rim)" stroke="#8faaff"/>
+      <path d="M-146-10-17-64q17-7 34 0l129 54q22 10 0 20L17 65q-17 7-34 0l-129-55q-22-10 0-20Z" fill="url(#deck)" stroke="url(#edge)" stroke-width="2.5"/>
+      <path d="M-126-5-10-53q10-4 20 0L126-5q12 5 0 10L10 54q-10 4-20 0L-126 5q-12-5 0-10Z" fill="none" stroke="#badbff" stroke-opacity=".43"/>
+      <path d="m-118 28 31 13m-23-10 7 3" stroke="#c2f1ff" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="122" cy="26" r="2.6" fill="#afffec"/><circle cx="132" cy="22" r="2.6" fill="white"/>
+    </g>
+    <g id="pin"><circle r="11" fill="currentColor" opacity=".16"/><circle r="4.5" fill="#122859" stroke="currentColor" stroke-width="2.5"/></g>
+    <path id="star" d="M0-9Q1-1 9 0 1 1 0 9-1 1-9 0-1-1 0-9" fill="#eefaff"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="342" fill="url(#night)"/>
+    <ellipse cx="945" cy="179" rx="477" ry="332" fill="url(#pool)"/>
+    <path fill="url(#dots)" d="M502 0h778v342H502z"/>
+    <g fill="none" stroke="url(#edge)" stroke-width="1.65">
+      <path d="M472 360 736 245h103M574 360 793 264h86M550 166h108L927 49h147l175-76M511 184h162L944 67h152l178-78M1152 342l-143-63h-85M1290 275h-95l-150-65M1290 254h-77l-160-70" opacity=".25"/>
+      <path d="M548 81h104l158 69h102M647 277l169-74h119M1000 160h97l155-68h49M982 222h83l124 55h98" opacity=".86"/>
+      <path d="M637 321l157-69h139m111-65h62l146-64h58" stroke-dasharray="5 8" opacity=".65"/>
+      <ellipse cx="940" cy="184" rx="285" ry="113" transform="rotate(-15 940 184)" opacity=".32"/>
+    </g>
+    <g color="#79dcff"><use xlink:href="#pin" x="650" y="81"/><use xlink:href="#pin" x="690" y="258"/><use xlink:href="#pin" x="550" y="81"/></g>
+    <g color="#caaaff"><use xlink:href="#pin" x="1170" y="128"/><use xlink:href="#pin" x="1188" y="277"/></g>
+    <g transform="translate(937 0)">
+      <use xlink:href="#layer" y="228" opacity=".7"/><use xlink:href="#layer" y="200" opacity=".92"/><use xlink:href="#layer" y="172"/>
+      <ellipse cy="176" rx="76" ry="21" fill="#9beaff" opacity=".2"/>
+      <path d="M-75 59 0 32l75 27v42q0 60-75 102-75-42-75-102Z" fill="#314bcb" stroke="#a4bbff" stroke-width="2"/>
+      <path d="M-75 52 0 25l75 27v42q0 60-75 102-75-42-75-102Z" fill="url(#ice)" stroke="#d2f0ff" stroke-width="3"/>
+      <path d="M-65 60 0 36l65 24v34q0 55-65 91-65-36-65-91Z" fill="#183ea8" fill-opacity=".33" stroke="#e3f4ff" stroke-opacity=".6"/>
+      <path d="M-6 68h-28q-8 0-8 8v27q0 32 36 53Z" fill="white"/>
+      <path d="M6 68h28q8 0 8 8v27q0 32-36 53Z" fill="#c8eaff"/>
+      <rect x="-3" y="82" width="6" height="58" rx="3" fill="#66ffc2"/>
+    </g>
+    <use xlink:href="#star" x="1044" y="49"/><use xlink:href="#star" x="796" y="91"/><use xlink:href="#star" x="1104" y="260"/>
+    <g font-family="Segoe UI, Arial, sans-serif">
+      <g transform="translate(78 69)" fill="#99caff">
+        <path d="M0 2 9 1v9H0zm11-1 11-1v10H11zM0 12h9v9l-9-1zm11 0h11v10l-11-1z"/>
+        <text x="38" y="18" font-weight="600" letter-spacing="3.4" font-size="18">WINDOWS  /  DESKTOP</text>
+      </g>
+      <text x="70" y="201" fill="url(#type)" font-weight="700" letter-spacing="-5" font-size="118">AirLite</text>
+      <text x="79" y="262" fill="#ccdeff" font-size="30" letter-spacing="2" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">每个账号，各走各的线路。</text>
+    </g>
+  </g>
+</svg>
