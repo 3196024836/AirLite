@@ -15,13 +15,13 @@
     <sys:Double x:Key="FsSub">13</sys:Double>
     <sys:Double x:Key="FsBody">14</sys:Double>
     <sys:Double x:Key="FsLead">16</sys:Double>
-    <sys:Double x:Key="FsTitle">20</sys:Double>
+    <sys:Double x:Key="FsTitle">27</sys:Double>
     <sys:Double x:Key="FsHero">28</sys:Double>
 
     <!-- 圆角 -->
     <CornerRadius x:Key="RadiusSm">6</CornerRadius>
     <CornerRadius x:Key="RadiusMd">10</CornerRadius>
-    <CornerRadius x:Key="RadiusLg">14</CornerRadius>
+    <CornerRadius x:Key="RadiusLg">18</CornerRadius>
 
     <!-- 外壳尺寸：左栏宽 / 顶栏高 / 状态栏高 / 控件高 -->
     <GridLength x:Key="RailWidth">196</GridLength>

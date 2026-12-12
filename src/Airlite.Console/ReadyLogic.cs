@@ -193,7 +193,7 @@ internal static class ReadyLogic
     }
 
     /// <summary>
-    /// 首页逐项清单，顺序恒为：本机防护（每项一行）→ 订阅有合格节点 → Claude 检测（每项一行，按账号汇总）→ 反代总开关。
+    /// 首页逐项清单，顺序恒为：本机防护（每项一行）→ 订阅有合格节点 → Claude 检测（每项一行，按账号汇总）。反代不在清单里，是顶上的大开关（见 <see cref="RelayRow"/>）。
     /// 灯和没过与否都照 Guard 给的字段，不重算规则。
     /// </summary>
     /// <param name="relay">relay.status（内含 ready）；没连上为 null，返回空。</param>
@@ -251,34 +251,108 @@ internal static class ReadyLogic
             }
         }
 
+        return rows;
+    }
+
+    /// <summary>反代大开关下面那句话和下一步（灯、说明、按钮、去向）。没连上返回 null。</summary>
+    /// <param name="relay">relay.status（内含 ready）。</param>
+    /// <returns>一行；没连上为 null。</returns>
+    public static HomeRow? RelayRow(JsonObject? relay)
+    {
+        if (relay.O("ready") is not { } ready)
+        {
+            return null;
+        }
+
         bool canOpen = MasterCanOpen(ready); // 本机防护过了
         bool on = relay.B("enabled"); // 总开关开着
         int enabled = ready.I("enabledCount"); // 可用账号数
         if (!canOpen)
         {
-            rows.Add(new HomeRow("relay", "ready_relay", "反代总开关", Red, "本机防护没通过 · 反代锁住", "", "看防护项", new Route("env"), []));
-        }
-        else if (!on)
-        {
-            rows.Add(new HomeRow("relay", "ready_relay", "反代总开关", Yellow, MasterOffHint(ready), "", "打开反代", new Route("toggle"), []));
-        }
-        else if (enabled == 0)
-        {
-            Route go = NextRoute(ready); // 去添加或处理账号
-            rows.Add(new HomeRow("relay", "ready_relay", "反代总开关", Yellow, "已开 · 还没有可用账号", "",
-                NextButton(ready) is { Length: > 0 } text && go.Kind != "none" ? text : "去账号页", go.Kind == "none" ? new Route("accounts") : go, []));
-        }
-        else if (!relay.B("running"))
-        {
-            rows.Add(new HomeRow("relay", "ready_relay", "反代总开关", Yellow, "已开 · 等线路连上", "", "重新检测", new Route("recheck"), []));
-        }
-        else
-        {
-            rows.Add(new HomeRow("relay", "ready_relay", "反代总开关", Green, $"运行中 · 端口 {relay.I("port")}", "", "", new Route("none"), []));
+            return new HomeRow("relay", "ready_relay", "反代总开关", Red, "环境防护没通过 · 反代锁住", "", "看防护项", new Route("env"), []);
         }
 
-        return rows;
+        if (!on)
+        {
+            return new HomeRow("relay", "ready_relay", "反代总开关", Yellow, MasterOffHint(ready), "", "打开反代", new Route("toggle"), []);
+        }
+
+        if (enabled == 0)
+        {
+            Route go = NextRoute(ready); // 去添加或处理账号
+            return new HomeRow("relay", "ready_relay", "反代总开关", Yellow, "已开 · 还没有可用账号", "",
+                NextButton(ready) is { Length: > 0 } text && go.Kind != "none" ? text : "去账号页", go.Kind == "none" ? new Route("accounts") : go, []);
+        }
+
+        if (!relay.B("running"))
+        {
+            return new HomeRow("relay", "ready_relay", "反代总开关", Yellow, "已开 · 等线路连上", "", "重新检测", new Route("recheck"), []);
+        }
+
+        return new HomeRow("relay", "ready_relay", "反代总开关", Green, $"运行中 · 端口 {relay.I("port")}", "", "", new Route("none"), []);
     }
+
+    /// <summary>环境防护算不算开着：用户打开了开关，并且 Guard 裁决本机防护全部通过。</summary>
+    /// <param name="intent">用户打开了环境防护开关。</param>
+    /// <param name="ready">ready 对象。</param>
+    /// <returns>开着返回 true。</returns>
+    public static bool ProtectionOn(bool intent, JsonObject? ready) => intent && MasterCanOpen(ready);
+
+    /// <summary>反代开关锁住时说的原因；不锁返回空串。开着的反代随时能关，所以开着不锁。</summary>
+    /// <param name="intent">用户打开了环境防护开关。</param>
+    /// <param name="relay">relay.status（内含 ready）。</param>
+    /// <returns>原因；不锁为空串。</returns>
+    public static string RelayLockReason(bool intent, JsonObject? relay) =>
+        relay is null ? "还没连上 Guard"
+        : relay.B("enabled") ? ""
+        : !intent ? "先打开左边的「环境防护」，全部通过后才能开反代"
+        : !MasterCanOpen(relay.O("ready")) ? "环境防护还没全部通过，等它自动修好（或看下面标红的项）"
+        : "";
+
+    /// <summary>自动检测修复的步骤：check 本机检测、repair 修规则并重测、lines 检测订阅节点、claude Claude 检测；done 做完、stuck 修不动了。</summary>
+    internal static readonly string[] AutoSteps = ["check", "repair", "lines", "claude"];
+
+    /// <summary>
+    /// 打开环境防护后自动做的下一步。每步一轮只做一次（<paramref name="tried"/> 里有的不再做），所以最多四步必停。
+    /// 顺序：先本机检测；本机防护没过只能修规则（别的项要人处理）；本机过了再补订阅节点和 Claude 检测（这两步不挡防护）。
+    /// </summary>
+    /// <param name="ready">Guard 的 ready；没连上为 null。</param>
+    /// <param name="tried">这一轮已经做过的步骤。</param>
+    /// <returns>check / repair / lines / claude / done / stuck。</returns>
+    public static string AutoStep(JsonObject? ready, IReadOnlySet<string> tried)
+    {
+        if (!tried.Contains("check"))
+        {
+            return "check";
+        }
+
+        if (!MasterCanOpen(ready))
+        {
+            bool rulesBad = ready.Arr("protection").Any(p => p.S("name") == "防护规则" && p.S("state") == "fail"); // 规则缺了能补
+            return rulesBad && !tried.Contains("repair") ? "repair" : "stuck";
+        }
+
+        bool subOk = ready.Arr("steps").FirstOrDefault(s => s.S("key") == "subscription")?.B("ok") ?? true; // 订阅有合格节点
+        if (!subOk && !tried.Contains("lines"))
+        {
+            return "lines";
+        }
+
+        bool claudeOk = ready.Arr("claudeItems").All(i => i.S("state") == "ok" && i.Arr("accounts").All(a => a.S("state") == "ok")); // Claude 检测全过
+        return !claudeOk && !tried.Contains("claude") ? "claude" : "done";
+    }
+
+    /// <summary>自动步骤正在做时的说明。</summary>
+    /// <param name="step">步骤。</param>
+    /// <returns>一句话。</returns>
+    public static string AutoStepText(string step) => step switch
+    {
+        "check" => "正在检测本机环境…",
+        "repair" => "防护规则不全，正在自动补齐并重新检测…",
+        "lines" => "订阅还没有合格节点，正在检测全部节点…",
+        "claude" => "正在给每个账号做 Claude 检测…",
+        _ => "",
+    };
 
     /// <summary>清单顶上的一句：几项要处理；全绿就说全部通过。</summary>
     /// <param name="rows">清单。</param>
@@ -290,4 +364,63 @@ internal static class ReadyLogic
     /// <param name="rows">清单。</param>
     /// <returns>行编号。</returns>
     public static string? FirstEnvProblem(IReadOnlyList<HomeRow> rows) => rows.FirstOrDefault(r => r.Group == "env" && r.Light != Green)?.Id;
+
+    /// <summary>卡片的灯：环境防护没开或没通过时不亮绿（账号此刻用不了），红照旧（账号自己的问题不藏）。</summary>
+    /// <param name="verdict">Guard 裁决。</param>
+    /// <param name="protectedOk">环境防护开着且通过。</param>
+    /// <returns>灯。</returns>
+    public static string CardLight(JsonObject? verdict, bool protectedOk) =>
+        !protectedOk && LightOf(verdict) == Green ? Yellow : LightOf(verdict);
+
+    /// <summary>卡片底部一句现状：防护没好时统一说等首页，不在每张卡上重复环境问题。</summary>
+    /// <param name="verdict">Guard 裁决。</param>
+    /// <param name="light">灯。</param>
+    /// <param name="protectedOk">环境防护开着且通过。</param>
+    /// <param name="open">浏览器开着。</param>
+    /// <returns>一句话。</returns>
+    public static string CardState(JsonObject? verdict, string light, bool protectedOk, bool open)
+    {
+        if (!protectedOk || ReadyLogic.AccountKey(verdict) == "protection")
+        {
+            return "等首页「环境防护」通过";
+        }
+
+        if (light == ReadyLogic.Green)
+        {
+            return open ? "在供额度 · 浏览器开着" : "在供额度";
+        }
+
+        string next = verdict.O("next").S("text"); // Guard 说的下一步
+        return next.Length > 0 ? next : open ? "浏览器开着" : "进详情看";
+    }
+
+    /// <summary>启用开关为什么开不了（空 = 能开，交给 Guard 裁决）。开着时永远能关，锁只在关着时生效。</summary>
+    /// <param name="verdict">Guard 裁决。</param>
+    /// <param name="protectedOk">环境防护开着且通过。</param>
+    /// <param name="fused">账号锁死待确认。</param>
+    /// <returns>原因。</returns>
+    public static string EnableLock(JsonObject? verdict, bool protectedOk, bool fused)
+    {
+        if (verdict is null)
+        {
+            return "还没连上 Guard";
+        }
+
+        if (verdict.B("enabled"))
+        {
+            return "";
+        }
+
+        if (!protectedOk)
+        {
+            return "先在首页打开「环境防护」，全部通过后才能启用账号";
+        }
+
+        if (fused)
+        {
+            return "出口变了：先进详情确认";
+        }
+
+        return verdict.S("blocker") is { Length: > 0 } blocker ? blocker : "";
+    }
 }

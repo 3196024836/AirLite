@@ -457,7 +457,7 @@ internal sealed class RelayPage : UserControl, IPage
         {
             "tailscale" => "两台设备都装 Tailscale 并登录同一个账号，别的设备用 Tailscale 地址连。AirLite 不替你安装，只检测。",
             "domain" => "把域名解析到本机、路由器转发反代端口，Windows 防火墙放行该端口。保存后点「检测」测连通。",
-            "cloudflare" => "点下面的「启动隧道」，AirLite 会下载 cloudflared（校验 SHA-256）并启动；地址每次启动都会变，复制后填进「自定义地址」。",
+            "cloudflare" => "先保存并确认外网访问，再点「启动隧道」。AirLite 会下载 cloudflared（校验 SHA-256）并启动；地址每次启动都会变，复制后填进「自定义地址」。",
             _ => "只有这台电脑上的程序能用。要给别的设备用，选一种外网方式；任何外网方式都必须带 key。",
         };
         txtDomain.IsEnabled = mode == "domain";
@@ -470,6 +470,12 @@ internal sealed class RelayPage : UserControl, IPage
     private async Task SaveAccessAsync()
     {
         string mode = Modes[Math.Max(0, cmbAccess.SelectedIndex)].Mode; // 方式
+        if (mode != "local" && MessageBox.Show("允许其他设备访问本机反代？请只在可信网络中使用。停止防护或反代时会自动恢复为仅本机。", "确认外网访问",
+            MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+        {
+            return;
+        }
+
         if (await CallKeysAsync(new JsonObject
         {
             ["cmd"] = "relay.optionsSet", ["access"] = mode,

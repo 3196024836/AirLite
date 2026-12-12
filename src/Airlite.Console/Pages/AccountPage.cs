@@ -9,7 +9,8 @@ using Microsoft.Win32;
 namespace AirLite.Gui.Pages;
 
 /// <summary>
-/// 账号详情（从账号卡点进来）：头部（名字、节点、浏览器状态、要处理的事）→ 开始使用两步（① 登录 Claude、② 开反代）+ 打开浏览器
+/// 账号详情（从账号卡点进来）：头部（名字、节点、浏览器状态、要处理的事）→ 浏览器条（打开 / 展开 / 收起 / 关闭）→ 网络检测
+/// → 开始使用三步（① 登录 Claude、② 授权反代、③ 启用）
 /// → 额度（每个 Claude 账号的 5 小时 / 7 天、移除、导入、停用线）→ 设置（节点、续费日、放弃账号）。
 /// 反代的 key、地址、SDK 接法不在这里，统一放「反代」页。
 /// </summary>
@@ -43,6 +44,8 @@ internal sealed class AccountPage : UserControl, IPage
     private bool loggingIn; // 登录中
 
     /// <summary>上次画的账号（换账号时整页错峰进场）。</summary>
+    private readonly Expander diagnostics = new() { Header = "账号网络检测", Margin = new Thickness(0, 0, 0, 16) };
+    private readonly Expander options = new() { Header = "节点与账号设置", Margin = new Thickness(0, 0, 0, 16) };
     private string shownId = ""; // 上次的账号
 
     /// <summary>建页面。</summary>
@@ -55,6 +58,8 @@ internal sealed class AccountPage : UserControl, IPage
                 discardButton.Content = Kit.Label("\ue74d", text ?? "放弃这个账号");
             }
         });
+        diagnostics.Paint(Control.ForegroundProperty, "InkBrush");
+        options.Paint(Control.ForegroundProperty, "InkBrush");
         Content = Blocks.Page(page);
         usageTimer.Tick += async (_, _) => await RefreshUsageAsync();
         Loaded += (_, _) => usageTimer.Start();
@@ -136,14 +141,23 @@ internal sealed class AccountPage : UserControl, IPage
         List<string> problems = ready.Texts("problems"); // 要处理的事
         problems.AddRange(Expiry.Collect([config], MainWindow.Current.RenewWarnDays).Select(e => e.Text));
 
-        page.Children.Add(Header(config, session, problems, ready, GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused));
-        page.Children.Add(netCheck.Update(config, ready, session));
+        bool fused = GateLogic.Decide(snapshot.Status, id, true) == Gate.Fused;
+        page.Children.Add(Tabs(false, Snapshot.HasBrowser(session), Protected && !fused));
+        page.Children.Add(Header(config, session, problems, ready, fused));
         page.Children.Add(Steps(config, ready, session, bound));
         page.Children.Add(QuotaCard(config, bound));
-        page.Children.Add(Settings(config, session));
-        page.Children.Add(Danger(config, session, bound));
+        diagnostics.Content = netCheck.Update(config, ready, session);
+        page.Children.Add(diagnostics);
+        Button import = Kit.Button("\ue8b5", "导入授权文件", "btnImport_" + id, async (_, _) => await ImportAsync(id), "GhostButton"); // 登录的另一条路
+        import.HorizontalAlignment = HorizontalAlignment.Left;
+        import.Margin = new Thickness(0, 8, 0, 12);
+        import.ToolTip = "手上已有 CPA 授权文件（.json）时，不用在浏览器里登录，直接导进来";
+        options.Content = new StackPanel { Children = { import, Settings(config, session), Danger(config, session, bound) } };
+        page.Children.Add(options);
         if (shownId != id)
         {
+            diagnostics.IsExpanded = fused;
+            options.IsExpanded = false;
             shownId = id;
             Blocks.Stagger(page, 1);
         }
@@ -185,7 +199,7 @@ internal sealed class AccountPage : UserControl, IPage
         Ui.Ids(name, "txtAccountName", config.S("name"));
         words.Children.Add(name);
         string node = config.S("nodeId"); // 节点
-        JsonObject? exit = session.O("exit") ?? config.O("boundExit"); // 出口
+        JsonObject? exit = session.O("exit") ?? config.O("expectedExit"); // 出口
         string sub = (node.Length > 0 ? "节点 " + MainWindow.Current.NodeName(node) : "还没选节点")
             + (exit.S("ip").Length > 0 ? $" · 出口 {exit.S("ip")} {exit.S("country")}" : ""); // 节点 + 出口
         TextBlock subLine = Ui.Text(sub, 13, Tone.Muted); // 副标题
@@ -231,11 +245,11 @@ internal sealed class AccountPage : UserControl, IPage
         bool loggedIn = ready?.B("loggedIn") ?? bound.Count > 0; // ① 完成
         bool relayOn = config.O("relay").B("enabled"); // ② 完成
         bool enabled = ready.B("enabled"); // ③ 完成（账号开关开着）
-        bool passed = MainWindow.Current.EnvPassed; // 环境通过
+        bool passed = Protected; // 首页环境防护开着且通过
         int focus = ReadyLogic.HighlightStep(ReadyLogic.AccountKey(ready)); // 现在该做第几步
         StackPanel body = new(); // 内容
-        body.Children.Add(Blocks.Head("开始使用", "三步做完，这个账号就能给反代供额度。高亮的是现在该做的那一步。"));
-        string guidance = ReadyLogic.Guidance(ready); // 修法
+        body.Children.Add(Blocks.Head("开始使用", "登录和授权需要你本人确认。"));
+        string guidance = ReadyLogic.AccountKey(ready) is "protection" or "login" or "authorize" ? "" : ReadyLogic.Guidance(ready); // 修法（环境问题只在首页说，这里不重复）
         if (guidance.Length > 0)
         {
             bool red = ReadyLogic.LightOf(ready) == ReadyLogic.Red; // 红灯
@@ -246,61 +260,67 @@ internal sealed class AccountPage : UserControl, IPage
             body.Children.Add(note.Paint(Border.BackgroundProperty, red ? Tone.Bad.Soft : Tone.Warn.Soft));
         }
 
+        Button login = Kit.Button("\ue77b", loggedIn ? "再登录一个" : loggingIn ? "正在准备…" : "登录账号", "btnLogin_" + id,
+            async (_, _) => await LoginAsync(id), focus == 1 ? "PrimaryButton" : "GhostButton"); // 登录
+        login.IsEnabled = passed && !loggingIn && GateLogic.Decide(MainWindow.Current.Latest?.Status, id, true) != Gate.Fused;
+        login.ToolTip = passed ? null : "首页「环境防护」打开并全部通过后才能登录";
+        Button relay = Kit.Button("\ue71b", relayOn ? "取消授权" : "授权反代", "btnAccountRelay_" + id,
+            async (_, _) => await SetAccountRelayAsync(id, !relayOn), focus == 2 ? "PrimaryButton" : relayOn ? "GhostButton" : null); // 授权反代
+        relay.IsEnabled = relayOn || loggedIn && passed;
         string who = string.Join("、", bound.Select(a => a.S("email").Length > 0 ? a.S("email") : a.S("name"))); // 已登录的
-        Button import = Kit.Button("\ue8b5", "导入授权文件", "btnImport_" + id, async (_, _) => await ImportAsync(id), "GhostButton"); // 登录的另一条路
-        import.HorizontalAlignment = HorizontalAlignment.Left;
-        import.Margin = new Thickness(0, 8, 0, 0);
-        import.ToolTip = "手上已有 CPA 授权文件（.json）时，不用在浏览器里登录，直接导进来";
         string loginText = loggedIn ? "已登录：" + who
-            : "还没登录。点下面的「登录」：检测网络 → 打开浏览器 → 在授权页登录并点授权。已有授权文件也可以直接导入。"; // 说明
-        body.Children.Add(StepLine(1, "登录 Claude", loginText, loggedIn ? "done" : focus == 1 ? "active" : "todo", import, "step_login"));
+            : "在内置浏览器中完成登录。"; // 说明
+        body.Children.Add(StepLine(1, "登录 Claude", loginText, loggedIn ? "done" : focus == 1 ? "active" : "todo", login, "step_login"));
         string relayText = relayOn
-            ? "已授权：这个账号的额度可以被反代使用。总开关在首页，key 和接法见「反代」页。"
-            : "还没授权：授权后，反代才能用这个账号的额度。"; // 说明
-        body.Children.Add(StepLine(2, "授权反代", relayText, relayOn ? "done" : focus == 2 ? "active" : "todo", null, "step_relay"));
+            ? "已允许反代使用这个账号的额度。"
+            : "确认后，反代才能使用这个账号的额度。"; // 说明
+        body.Children.Add(StepLine(2, "授权反代", relayText, relayOn ? "done" : focus == 2 ? "active" : "todo", relay, "step_relay"));
 
-        ActionSwitch enable = new() { IsChecked = enabled, Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left }; // 启用开关（读屏切换也走 Click 和锁）
+        ActionSwitch enable = new() { IsChecked = enabled }; // 启用开关（读屏切换也走 Click 和锁）
         enable.Style = (Style)FindResource("SwitchCheck");
         enable.Click += async (_, _) => await SetEnabledAsync(id, enable);
         Ui.Ids(enable, "swEnable_" + id, "启用开关");
+        string enableLock = ReadyLogic.EnableLock(ready, passed, MainWindow.Current.Latest is Snapshot s && GateLogic.Decide(s.Status, id, true) == Gate.Fused); // 开不了的原因
+        Interact.SetLocked(enable, enableLock.Length > 0);
+        Interact.SetLockedReason(enable, enableLock);
         string enableText = enabled ? "已启用：反代会用这个账号的额度。"
             : ready.B("claudeChecking") ? "正在检测网络和 Claude 检测项，通过后自动启用。"
-            : "打开开关后由 Guard 判断能不能启用；要先检测的会显示「正在检测」，没通过会说明原因。"; // 说明
+            : "完成登录和授权后，打开开关即可使用。"; // 说明
         body.Children.Add(StepLine(3, "启用账号", enableText, enabled ? "done" : focus == 3 ? "active" : "todo", enable, "step_enable"));
 
-        // 并排主操作：登录、授权反代、打开浏览器（开着时换成回到 / 关闭）；实心主按钮只给 Guard 说的这一步
-        Button login = Kit.Button("\ue77b", loggedIn ? "再登录一个" : loggingIn ? "正在准备…" : "登录", "btnLogin_" + id,
-            async (_, _) => await LoginAsync(id), focus == 1 ? "PrimaryButton" : "GhostButton"); // 登录
-        login.IsEnabled = passed && !loggingIn;
-        login.ToolTip = passed ? null : "首页环境检测通过后才能登录";
-        Button relay = Kit.Button("\ue71b", relayOn ? "取消授权" : "授权反代", "btnAccountRelay_" + id,
-            async (_, _) => await SetAccountRelayAsync(id, !relayOn), focus == 2 ? "PrimaryButton" : relayOn ? "GhostButton" : null); // 授权反代
-        bool open = Snapshot.HasBrowser(session); // 浏览器开着
-        WrapPanel actions = new() { Margin = new Thickness(0, 16, 0, 0) }; // 主操作
-        Ui.Ids(actions, "panelAccountActions", "登录、授权反代、打开浏览器");
-        actions.Children.Add(Spaced(login));
-        actions.Children.Add(Spaced(relay));
-        if (open)
-        {
-            actions.Children.Add(Spaced(Kit.Button("\ue774", "回到浏览器", "btnShow_" + id, (_, _) => MainWindow.Current.ShowBrowser(id))));
-            actions.Children.Add(Spaced(Kit.Button("\ue711", "关闭浏览器", "btnClose_" + id, async (_, _) => await MainWindow.Current.CloseBrowserAsync(id), "DangerButton")));
-        }
-        else
-        {
-            Button enter = Kit.Button("\ue774", "打开浏览器", "btnOpen_" + id, async (_, _) => await MainWindow.Current.EnterAsync(id)); // 打开
-            enter.IsEnabled = passed;
-            enter.ToolTip = passed ? "先检测这个账号的网络和环境，全部通过才放行" : "首页环境检测通过后才能打开";
-            actions.Children.Add(Spaced(enter));
-        }
-
-        body.Children.Add(actions);
-        TextBlock tip = Ui.Text(open ? "用完记得关掉浏览器。" : "浏览器走这个账号自己的专属线路，用完记得关掉。", 12, Tone.Faint); // 提示
-        tip.Margin = new Thickness(0, 8, 0, 0);
-        body.Children.Add(tip);
         return Blocks.Card(body, "cardSteps", "开始使用");
     }
 
-    /// <summary>一步：序号圈 + 名字 + 说明，说明下面可挂一个这一步的次要操作；步与步之间一条细线。</summary>
+    /// <summary>首页环境防护开着且全部通过（登录、打开浏览器、启用账号都要它）。</summary>
+    private static bool Protected => ReadyLogic.ProtectionOn(UiPrefs.Protection, MainWindow.Current.Latest?.Relay.O("ready"));
+
+    /// <summary>两个视图共用同一组标签，切走时只隐藏嵌入画面，不关闭会话。</summary>
+    internal static Border Tabs(bool browser, bool open, bool allowed)
+    {
+        StackPanel tabs = new() { Orientation = Orientation.Horizontal };
+        Button account = Kit.Button("", "账号", "tabAccount", (_, _) => MainWindow.Current.Navigate("account"), "GhostButton");
+        Button view = Kit.Button("", open && !browser ? "浏览器 · 已打开" : "浏览器", browser ? "tabBrowser" : (open ? "btnShow_" : "btnOpen_") + MainWindow.Current.SelectedId, async (_, _) =>
+        {
+            if (browser) return;
+            string id = MainWindow.Current.SelectedId;
+            if (Snapshot.HasBrowser(MainWindow.Current.Latest?.Session(id))) MainWindow.Current.ShowBrowser(id);
+            else await MainWindow.Current.EnterAsync(id);
+        }, "GhostButton");
+        view.IsEnabled = allowed;
+        ToolTipService.SetShowOnDisabled(view, true);
+        view.ToolTip = allowed ? "在本窗口中浏览" : "请先开启环境防护并处理账号锁定";
+        foreach (Button tab in new[] { account, view })
+        {
+            bool selected = (tab == view) == browser;
+            tabs.Children.Add(new Border { Child = tab, Margin = new Thickness(0, 0, 12, 0),
+                BorderThickness = new Thickness(0, 0, 0, selected ? 3 : 0) }.Paint(Border.BorderBrushProperty, "AccentBrush"));
+        }
+
+        return new Border { Child = tabs, BorderThickness = new Thickness(0, 0, 0, 1),
+            Margin = browser ? new Thickness(16, 8, 16, 0) : new Thickness(0, 0, 0, 16) }.Paint(Border.BorderBrushProperty, "LineBrush");
+    }
+
+    /// <summary>一步：序号圈 + 名字 + 说明，右侧是这一步的操作；步与步之间一条细线。</summary>
     /// <param name="number">序号。</param>
     /// <param name="title">名字。</param>
     /// <param name="detail">说明。</param>
@@ -324,7 +344,8 @@ internal sealed class AccountPage : UserControl, IPage
         words.Children.Add(sub);
         if (extra is not null)
         {
-            words.Children.Add(extra);
+            DockPanel.SetDock(extra, Dock.Right);
+            row.Children.Add(extra);
         }
 
         row.Children.Add(words);
@@ -333,7 +354,7 @@ internal sealed class AccountPage : UserControl, IPage
         return box.Paint(Border.BorderBrushProperty, "LineBrush");
     }
 
-    /// <summary>额度卡：每个 Claude 账号的用量，自动停用线（导入在「开始使用」第 1 步，移除在「危险操作」）。</summary>
+    /// <summary>额度卡：每个 Claude 账号的用量，自动停用线（导入在「节点与账号设置」，移除在「危险操作」）。</summary>
     /// <param name="config">账号配置。</param>
     /// <param name="bound">绑定的 Claude 账号。</param>
     /// <returns>卡片。</returns>
@@ -341,11 +362,12 @@ internal sealed class AccountPage : UserControl, IPage
     {
         string id = config.S("id"); // 账号 id
         StackPanel body = new(); // 内容
-        body.Children.Add(Blocks.Head("额度", "5 小时和 7 天两个窗口的用量。到了下面设的线，这个账号自动停止供额度，重置后自动恢复。"));
         if (bound.Count == 0)
         {
-            body.Children.Add(Ui.Text("还没有 Claude 账号。先在上面登录，或导入 CPA 授权文件。", 13, Tone.Faint));
+            return Blocks.Card(Ui.Text("登录后，这里会显示 5 小时和 7 天的额度用量。", 13, Tone.Muted), "cardQuota", "额度");
         }
+
+        body.Children.Add(Blocks.Head("额度", "达到停用线后暂停供给，额度重置后自动恢复。"));
 
         foreach (JsonObject account in bound)
         {
@@ -713,14 +735,5 @@ internal sealed class AccountPage : UserControl, IPage
         TextBox box = new() { Text = value.ToString(System.Globalization.CultureInfo.InvariantCulture), Width = 56 }; // 输入框
         Ui.Ids(box, id);
         return box;
-    }
-
-    /// <summary>按钮加右边距。</summary>
-    /// <param name="button">按钮。</param>
-    /// <returns>同一个按钮。</returns>
-    private static Button Spaced(Button button)
-    {
-        button.Margin = new Thickness(0, 0, 8, 0);
-        return button;
     }
 }

@@ -9,8 +9,8 @@ namespace AirLite.Gui.Pages;
 
 /// <summary>
 /// 打开浏览器前的检测页，常驻在内容区（浏览器容器挂在 <see cref="Frame"/> 里）。
-/// 流程：点账号的「打开浏览器」→ Guard 逐项检测（规则、网卡、线路、出口、Claude）→ 全部通过后「进入浏览器」才能点 →
-/// 点了才露出浏览器画面。没过显示原因和「去修复」。任何时候状态离开已放行，画面立刻藏起（同步，先于界面其它变化）。
+/// 点击浏览器标签即表示要进入。Guard 全部放行后自动复核并显示，不再二次确认。
+/// 切页、换账号或失去放行时，先撤销未完成的复核并同步隐藏画面。
 /// </summary>
 internal sealed class EnterView : UserControl, IPage
 {
@@ -20,7 +20,7 @@ internal sealed class EnterView : UserControl, IPage
     /// <summary>五步：id、名字。</summary>
     private static readonly (string Id, string Title)[] Steps = CheckRow.BaseSteps; // 五步
 
-    private readonly EnterGate enterGate = new(); // 放行开关（点过进入才显示画面）
+    private readonly EnterGate enterGate = new(); // 放行开关（复核后才显示画面）
     private readonly Grid checkLayer = new(); // 检测卡那一层
     private readonly DockPanel browserLayer = new() { Visibility = Visibility.Hidden }; // 浏览器那一层
     private readonly TextBlock title = new() { FontSize = 20, FontWeight = FontWeights.SemiBold }; // 标题
@@ -35,7 +35,7 @@ internal sealed class EnterView : UserControl, IPage
     private readonly TextBlock barName = new() { FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }; // 浏览器顶条：账号
     private readonly TextBlock barExit = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：出口
     private readonly TextBlock barRelay = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) }; // 浏览器顶条：这个账号的反代
-    private readonly Button btnEnter; // 进入浏览器
+    private string? scanning; // 正在复核的账号
     private readonly Button btnStart; // 开始检测
     private readonly Button btnBusy; // 检测中
     private readonly Button btnReverify; // 重新检测
@@ -59,13 +59,12 @@ internal sealed class EnterView : UserControl, IPage
     /// <summary>扫描光线（含拖尾）的高度。</summary>
     private const double ScanBeam = 24;
 
-    /// <summary>浏览器框：容器挂在这里；只在放行且点过进入时显示。</summary>
+    /// <summary>浏览器框：容器挂在这里；仅当前标签放行且复核后显示。</summary>
     public Grid Frame { get; } = new() { Visibility = Visibility.Hidden };
 
     /// <summary>建页面。</summary>
     public EnterView()
     {
-        btnEnter = Kit.Button("\ue8a7", "进入浏览器", "btnEnter", (_, _) => Reveal(), "LargePrimaryButton");
         btnStart = Kit.Button("\ue768", "开始检测", "btnStartCheck", async (_, _) => await MainWindow.Current.EnterAsync(MainWindow.Current.SelectedId), "LargePrimaryButton");
         btnBusy = Kit.Button("\ue895", "检测中…", "btnBusy", (_, _) => { }, "LargeButton");
         btnReverify = Kit.Button("\ue72c", "重新检测", "btnReverify", async (_, _) => await Reverify(), "LargePrimaryButton");
@@ -107,8 +106,10 @@ internal sealed class EnterView : UserControl, IPage
         DockPanel bar = new() { Margin = new Thickness(16, 8, 16, 8) }; // 顶条
         StackPanel right = new() { Orientation = Orientation.Horizontal }; // 右侧按钮
         DockPanel.SetDock(right, Dock.Right);
-        right.Children.Add(Kit.Button("\ue72b", "回到账号详情", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("account")));
-        Button close = Kit.Button("\ue711", "用完了，关闭浏览器", "btnBrowserClose", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "DangerButton"); // 关闭
+        Button fold = Kit.Button("\ue70e", "隐藏浏览器", "btnBrowserBack", (_, _) => MainWindow.Current.Navigate("account")); // 收起：回账号详情，浏览器在后台继续开着
+        fold.ToolTip = "回到账号详情，浏览器在后台继续开着（专属线路和隔离不变）；点「浏览器」标签即可返回";
+        right.Children.Add(fold);
+        Button close = Kit.Button("\ue711", "关闭浏览器", "btnBrowserClose", async (_, _) => await MainWindow.Current.CloseBrowserAsync(MainWindow.Current.SelectedId), "DangerButton"); // 关闭
         close.Margin = new Thickness(8, 0, 0, 0);
         right.Children.Add(close);
         bar.Children.Add(right);
@@ -130,7 +131,9 @@ internal sealed class EnterView : UserControl, IPage
         Grid root = new(); // 两层叠放
         root.Children.Add(checkLayer);
         root.Children.Add(browserLayer);
-        Content = root;
+        Border tabs = AccountPage.Tabs(true, true, true);
+        DockPanel.SetDock(tabs, Dock.Top);
+        Content = new DockPanel { Children = { tabs, root } };
         Render(new Snapshot(new JsonObject(), []));
     }
 
@@ -171,7 +174,7 @@ internal sealed class EnterView : UserControl, IPage
     }
 
     /// <summary>
-    /// 点「进入浏览器」：先放一遍复核过场——一道光线从上往下扫过五项，扫到哪项哪项亮一下、图标弹一下，
+    /// 自动进入前先放一遍复核过场——一道光线从上往下扫过五项，扫到哪项哪项亮一下、图标弹一下，
     /// 扫完再看一次闸门，仍是放行才真的显示浏览器（扫描途中状态变了就不放）。减少动效时不扫，直接按闸门放行。
     /// </summary>
     private void Reveal()
@@ -185,7 +188,7 @@ internal sealed class EnterView : UserControl, IPage
         }
 
         UiLog.Write($"放行前复核扫描 开始 账号={id}");
-        btnEnter.IsEnabled = false;
+        scanning = id;
         double travel = Math.Max(stepList.ActualHeight, ScanBeam); // 光线要走的距离
         int total = ScanStep * rows.Length; // 扫完要多久
         for (int i = 0; i < rows.Length; i++)
@@ -201,8 +204,8 @@ internal sealed class EnterView : UserControl, IPage
                 return; // 又点了一次或换了账号：这次作废
             }
 
-            btnEnter.IsEnabled = true;
-            bool still = MainWindow.Current.SelectedId == id && CurrentGate() == Gate.Open; // 扫完仍是放行
+            scanning = null;
+            bool still = shown && MainWindow.Current.EnvPassed && last?.Alert is null && MainWindow.Current.SelectedId == id && CurrentGate() == Gate.Open; // 扫完仍是放行
             UiLog.Write($"放行前复核扫描 结束 账号={id} 仍放行={still}");
             if (still)
             {
@@ -248,7 +251,14 @@ internal sealed class EnterView : UserControl, IPage
         string id = MainWindow.Current.SelectedId; // 当前账号
         JsonObject? config = snapshot.Config(id); // 配置
         Gate gate = GateLogic.Decide(snapshot.Status, id, config is not null); // 闸门状态
-        bool visible = enterGate.Update(id, gate, shown); // 画面该不该显示
+        bool allowed = MainWindow.Current.EnvPassed && snapshot.Alert is null && gate == Gate.Open;
+        if (scanning is not null && (!allowed || !shown || scanning != id))
+        {
+            scanTurn++;
+            scanning = null;
+        }
+
+        bool visible = enterGate.Update(id, allowed ? Gate.Open : Gate.Locked, shown); // 离开放行立即撤画面
         if (!visible && Frame.Visibility == Visibility.Visible)
         {
             Frame.Visibility = Visibility.Hidden;
@@ -267,6 +277,12 @@ internal sealed class EnterView : UserControl, IPage
         cardRelay.Text = "反代：" + RelayLine(snapshot, id, config, session);
         cardRelay.Visibility = config is null ? Visibility.Collapsed : Visibility.Visible;
         FillCard(snapshot, gate, id, config, session, stop);
+
+        if (allowed && shown && !visible && scanning is null)
+        {
+            Reveal();
+            return;
+        }
 
         if (visible && Frame.Visibility != Visibility.Visible)
         {
@@ -309,7 +325,7 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Locked => ($"{name}：还没检测", "打开浏览器前会先检测网络和环境，全部通过才能进入"),
             Gate.Checking => ($"{name}：正在检测", "任何一项不过都不放行"),
             Gate.Claude => ($"{name}：Claude 环境检测中", "最后一项：在专属线路里跑 Claude 环境检测"),
-            Gate.Open => ($"{name}：全部通过", "可以进入浏览器了。用完记得关掉"),
+            Gate.Open => ($"{name}：全部通过", "正在进入浏览器…"),
             Gate.Line => ($"{name}：只开着反代线路", "没开浏览器，反代经这个账号的专属线路照常服务。要用浏览器点「检测并打开浏览器」"),
             Gate.Fail when claudeFail => ($"{name}：Claude 环境检测没过", $"已通过 {ok}/{Math.Max(items.Count, 7)}，网络保持断开"),
             Gate.Fail => ($"{name}：没通过", session.S("reason").Length > 0 ? session.S("reason") : "网络保持断开"),
@@ -392,7 +408,7 @@ internal sealed class EnterView : UserControl, IPage
             Gate.Empty => [btnBack],
             Gate.Locked => [btnStart, btnBack],
             Gate.Checking or Gate.Claude => [btnBusy, btnClose],
-            Gate.Open => [btnEnter, btnClose],
+            Gate.Open => [btnClose],
             Gate.Line => [btnStart, btnBack],
             Gate.Fail when session.B("lineOnly") => [btnStart, btnRepair, btnBack], // 只开线路没过：走浏览器模式重新检测
             Gate.Fail => [btnReverify, btnRepair, btnClose],

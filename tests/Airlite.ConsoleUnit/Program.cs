@@ -105,7 +105,7 @@ Check("托盘：单个工作区逐项映射",
 }
 
 // ---------- 3. 进入页放行开关：随机序列下的不变量 ----------
-// 规律：画面显示着 ⇔ 已放行 ∧ 在眼前 ∧ 自从“换账号或离开放行”以来、在放行状态下对当前账号点过进入。
+// 规律：画面显示着 ⇔ 已放行 ∧ 在眼前 ∧ 自从“换账号或离开放行”以来、在放行状态下对当前账号完成放行复核。
 {
     Random random = new(20261210); // 固定种子，可复现
     string[] ids = ["w1", "w2"]; // 账号
@@ -156,7 +156,7 @@ Check("托盘：单个工作区逐项映射",
         }
     }
 
-    Check("放行开关：随机 3000 条序列，画面只在本次放行点过进入后显示", violations == 0, $"{violations} 条违规，第一条：{firstViolation}");
+    Check("放行开关：随机 3000 条序列，画面只在本次放行完成放行复核后显示", violations == 0, $"{violations} 条违规，第一条：{firstViolation}");
 }
 
 // ---------- 3b. 首页结论：没全部就绪绝不说“正常/就绪”，总开关没就绪不能开 ----------
@@ -382,15 +382,15 @@ string all = string.Join("\n", sources.Select(File.ReadAllText)); // 全部源�
 string[] requiredIds =
 [
     "winMain", "browserFrame", "btnStopAll", "btnAckAlert", "btnDismissError", "dotConnection",
-    "txtAlert", "txtConnection", "txtError", "txtInfo", "btnEnter", "btnReverify", "btnAckStop", "btnBusy",
+    "txtAlert", "txtConnection", "txtError", "txtInfo", "tabBrowser", "btnCloseBrowser", "swProtect", "btnCheckAccountNetwork", "btnReverify", "btnAckStop", "btnBusy",
     "txtClaudeCount", "alertBanner", "gateCard", "btnTheme", "chkReduceMotion",
     "pillEnv", "txtEnvTop", "txtStatusEnv", "txtStatusRelay", "txtStatusBrowsers", // v3 外壳：环境状态常驻
     "txtEnvState", "btnRecheck", "noteEnvLocked", "swRelayMaster", "btnAddAccount", // v3 环境门（v4：横幅撤掉，反代开关并进首页总开关）
     "btnBackAccounts", "btnBrowserBack", "txtBarRelay", "txtCardRelay", "btnBackAccount", "btnCopyAddress", "btnCopyFreshKey", "btnSaveQuota", // v4 账号详情、浏览器顶条、反代页
     "btnTestAll", "chkAutostart", "btnCheckUpdate", "btnOpenBackup", "chkAutoEnable", // v3 订阅、设置
-]; // 12.1 必须保留的编号
+]; // 浏览器通过后直接显示，进入按钮改为浏览器标签
 List<string> lost = requiredIds.Where(id => !all.Contains($"\"{id}\"", StringComparison.Ordinal)).ToList(); // 丢了的
-Check("12.1 自动化编号全部还在", lost.Count == 0, string.Join(", ", lost));
+Check("0.7 主要操作和状态的自动化编号齐全", lost.Count == 0, string.Join(", ", lost));
 Check("导航编号前缀还在", all.Contains("\"nav_\" +", StringComparison.Ordinal));
 // 同一时刻在屏幕上的不能重名：外壳（MainWindow）和任一页面之间、同一个文件之内。不同页面之间可以同名（一次只显示一页）。
 HashSet<string> IdsIn(string file) => Regex.Matches(File.ReadAllText(file), @"AutomationId=""(\w+)""").Select(m => m.Groups[1].Value).ToHashSet();

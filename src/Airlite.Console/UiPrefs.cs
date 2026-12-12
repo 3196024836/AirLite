@@ -27,6 +27,9 @@ internal static class UiPrefs
     /// <summary>是否已经按默认打开过一次开机自启（之后用户关了就不再自动打开）。</summary>
     public static bool AutostartSeeded { get; private set; }
 
+    /// <summary>用户打开了首页的「环境防护」（打开后自动检测修复；关掉会停掉浏览器和反代）。新装默认关，第一次由用户自己打开。</summary>
+    public static bool Protection { get; private set; }
+
     /// <summary>偏好变了（主题或减少动效）。</summary>
     public static event Action? Changed;
 
@@ -79,7 +82,9 @@ internal static class UiPrefs
         Save();
     }
 
-    /// <summary>写文件并通知。</summary>
+    /// <summary>只显示服务端已确认的开关，不能从旧的 UI 偏好恢复放行。</summary>
+    public static void SyncProtection(bool on) => Protection = on;
+
     private static void Save()
     {
         try

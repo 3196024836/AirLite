@@ -2,7 +2,6 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:gui="clr-namespace:AirLite.Gui">
-    <!-- 原型 16/17：三步横向向导（起名配色 → 线路与出口 → 创建并验收），每步只做一件事 -->
     <UserControl.Resources>
         <!-- 表单行左边的字段名 -->
         <Style x:Key="RowLabel" TargetType="TextBlock" BasedOn="{StaticResource FieldLabel}">
@@ -12,39 +11,24 @@
         </Style>
         <!-- 表单一行 -->
         <Style x:Key="FormRow" TargetType="DockPanel">
-            <Setter Property="Margin" Value="0,0,0,14" />
+            <Setter Property="Margin" Value="0,0,0,16" />
         </Style>
     </UserControl.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24,32,32">
-        <!-- 外层和其他页同宽，向导表单窄一些靠左：切页时左边缘不跳 -->
-        <Grid MaxWidth="{StaticResource PageWidth}">
-        <StackPanel MaxWidth="760" HorizontalAlignment="Left">
-            <!-- 标题 + 右上角迁移入口 -->
-            <DockPanel Margin="0,0,0,24" LastChildFill="False">
-                <Border DockPanel.Dock="Right" VerticalAlignment="Center"
-                        AutomationProperties.AutomationId="cardAirLock" AutomationProperties.Name="旧版迁移">
-                    <Button Style="{StaticResource GhostButton}" Margin="0" Click="OnOpenMigrate"
-                            ToolTip="已有旧版：预览后把订阅、节点、账号搬过来，旧版本身不动"
-                            AutomationProperties.AutomationId="btnOpenMigrate" AutomationProperties.Name="打开迁移向导">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="&#xE8AB;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                            <TextBlock Text="从旧版迁移" />
-                        </StackPanel>
-                    </Button>
-                </Border>
-            </DockPanel>
-
-            <!-- 步骤条：代码画（圆圈 + 名字 + 连线） -->
-            <Grid x:Name="Stepper" Margin="0,0,0,16" AutomationProperties.AutomationId="startStepper" AutomationProperties.Name="新建步骤" />
-
-            <Border Style="{StaticResource Card}" Margin="0" Padding="24,24">
-                <Grid>
-                    <!-- 第 1 步：起名配色 -->
-                    <StackPanel x:Name="Page1">
-                        <DockPanel Style="{StaticResource FormRow}">
-                            <TextBlock Style="{StaticResource RowLabel}" Text="名字" />
-                            <TextBox x:Name="TxtName" AutomationProperties.AutomationId="txtNewName" AutomationProperties.Name="账号名称" />
-                        </DockPanel>
+        <Border Style="{StaticResource Card}" MaxWidth="{StaticResource PageWidth}" Width="474" Padding="24" HorizontalAlignment="Center" VerticalAlignment="Top">
+            <StackPanel>
+                <TextBlock Text="创建独立账号" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource InkBrush}" />
+                <TextBlock Style="{StaticResource FieldLabel}" Text="账号昵称" Margin="0,24,0,8" />
+                <TextBox x:Name="TxtName" MaxLength="40" AutomationProperties.AutomationId="txtNewName" AutomationProperties.Name="账号名称" />
+                <TextBlock Style="{StaticResource FieldLabel}" Text="专属节点" Margin="0,16,0,8" />
+                <ListBox x:Name="CmbNode" Style="{StaticResource ChoiceList}" MaxHeight="162"
+                         AutomationProperties.AutomationId="cmbNewNode" AutomationProperties.Name="节点" />
+                <TextBlock x:Name="TxtNoNode" Style="{StaticResource Hint}" TextWrapping="Wrap" Visibility="Collapsed"
+                           Text="暂无合格节点。请到订阅页查看检测结果。" />
+                <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,12,0,16"
+                           Text="已为你选好通过检测的节点。按所选策略核对出口，异常时暂停连接，不自动换线。" />
+                <Expander Foreground="{DynamicResource InkBrush}" Header="更多选项" Margin="0,0,0,16">
+                    <StackPanel Margin="0,16,0,0">
                         <DockPanel Style="{StaticResource FormRow}">
                             <TextBlock Style="{StaticResource RowLabel}" Text="颜色" />
                             <TextBox x:Name="TxtColor" DockPanel.Dock="Right" Width="110" Text="#4F8EF7" TextChanged="OnColorTyped"
@@ -61,63 +45,18 @@
                             <TextBox x:Name="TxtNote" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="56" gui:Field.Hint="可不填"
                                      AutomationProperties.AutomationId="txtNewNote" AutomationProperties.Name="备注" />
                         </DockPanel>
-                    </StackPanel>
-
-                    <!-- 第 2 步：线路与出口 -->
-                    <StackPanel x:Name="Page2" Visibility="Collapsed">
-                        <TextBlock Style="{StaticResource FieldLabel}" Text="选节点" Margin="0,0,0,8" />
-                        <ListBox x:Name="CmbNode" Style="{StaticResource ChoiceList}" Margin="0,0,-8,8"
-                                 AutomationProperties.AutomationId="cmbNewNode" AutomationProperties.Name="节点" />
-                        <TextBlock x:Name="TxtNoNode" Style="{StaticResource Hint}" Visibility="Collapsed" Margin="0,0,0,16"
-                                   Text="还没有合格的节点。先到“线路”页导入订阅，再点“完整检测”；只有检测通过的固定节点才能给账号用" />
-                        <TextBlock Style="{StaticResource FieldLabel}" Text="出口策略" Margin="0,4,0,8" />
-                        <ListBox x:Name="CmbPolicy" Style="{StaticResource ChoiceList}" Margin="0,0,-8,-8"
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="出口策略" Margin="0,16,0,8" />
+                        <ListBox x:Name="CmbPolicy" Style="{StaticResource ChoiceList}"
                                  AutomationProperties.AutomationId="cmbNewPolicy" AutomationProperties.Name="出口策略" />
                     </StackPanel>
-
-                    <!-- 第 3 步：创建并验收 -->
-                    <StackPanel x:Name="Page3" Visibility="Collapsed">
-                        <DockPanel Margin="0,0,0,16">
-                            <ContentControl x:Name="SummaryAvatar" Margin="0,0,16,0" VerticalAlignment="Center" />
-                            <StackPanel VerticalAlignment="Center">
-                                <TextBlock x:Name="TxtSummaryName" FontSize="{DynamicResource FsLead}" FontWeight="SemiBold" Foreground="{DynamicResource InkBrush}" />
-                                <TextBlock x:Name="TxtSummary" Style="{StaticResource Hint}" Margin="0,4,0,0" />
-                            </StackPanel>
-                        </DockPanel>
-                        <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,0,0,16" />
-                        <TextBlock Style="{StaticResource Hint}" TextWrapping="Wrap"
-                                   Text="创建后会跳到这个账号的详情页，自动做一次网络检测；不会弹窗，也不会自己打开浏览器。检测通过后出口自动记住，浏览器由你在详情页打开。" />
-                        <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
-                            <Button x:Name="BtnCreate" Style="{StaticResource PrimaryButton}" Margin="0" Click="OnCreate"
-                                    AutomationProperties.AutomationId="btnCreateOpen" AutomationProperties.Name="创建并检测">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE768;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                                    <TextBlock Text="创建并检测" />
-                                </StackPanel>
-                            </Button>
-                        </StackPanel>
-                    </StackPanel>
-                </Grid>
-            </Border>
-
-            <!-- 上一步 / 下一步 -->
-            <DockPanel Margin="0,16,0,0">
-                <Button x:Name="BtnPrev" Style="{StaticResource PlainButton}" Margin="0" Click="OnPrev"
-                        AutomationProperties.AutomationId="btnStartPrev" AutomationProperties.Name="上一步">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE72B;" Style="{StaticResource Icon}" FontSize="13" Margin="0,0,8,0" />
-                        <TextBlock Text="上一步" />
-                    </StackPanel>
-                </Button>
-                <Button x:Name="BtnNext" Style="{StaticResource PrimaryButton}" Margin="0" HorizontalAlignment="Right" Click="OnNext"
-                        AutomationProperties.AutomationId="btnStartNext" AutomationProperties.Name="下一步">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="下一步" />
-                        <TextBlock Text="&#xE72A;" Style="{StaticResource Icon}" FontSize="13" Margin="8,0,0,0" />
-                    </StackPanel>
-                </Button>
-            </DockPanel>
-        </StackPanel>
-        </Grid>
+                </Expander>
+                <DockPanel>
+                    <Button x:Name="BtnCreate" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Click="OnCreate" Content="创建账号"
+                            AutomationProperties.AutomationId="btnCreateOpen" AutomationProperties.Name="创建账号" />
+                    <Button Style="{StaticResource GhostButton}" HorizontalAlignment="Left" Click="OnOpenMigrate" Content="从旧版迁移"
+                            AutomationProperties.AutomationId="btnOpenMigrate" />
+                </DockPanel>
+            </StackPanel>
+        </Border>
     </ScrollViewer>
 </UserControl>

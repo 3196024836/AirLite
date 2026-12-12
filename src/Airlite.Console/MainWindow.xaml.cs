@@ -254,6 +254,13 @@ public partial class MainWindow : Window
     /// <param name="key">页面键：env/accounts/subs/relay/settings，隐藏页 account/enter/new/migrate。</param>
     internal void Navigate(string key)
     {
+        if (key == "new" && (Health != Health.Running || !UiPrefs.Protection))
+        {
+            Navigate("env");
+            Info("添加账号前，请先开启环境防护和反代。");
+            return;
+        }
+
         SecretView.MaskAll();
         bool changed = key != currentKey; // 换页了
         if (ToastLogic.ShouldClear(InfoBar.Visibility == Visibility.Visible, infoOwner, key))
@@ -292,7 +299,7 @@ public partial class MainWindow : Window
             if (changed)
             {
                 Motion.To(PageHost, OpacityProperty, 1, Motion.Page, Motion.Out, 0);
-                Motion.To(PageMove, TranslateTransform.YProperty, 0, Motion.Page, Motion.Out, 6);
+                Motion.To(PageMove, TranslateTransform.YProperty, 0, Motion.Page, Motion.Out, 5);
             }
         }
 
@@ -484,7 +491,7 @@ public partial class MainWindow : Window
     {
         foreach ((string id, BrowserContainer box) in containers)
         {
-            box.Visibility = id == SelectedId ? Visibility.Visible : Visibility.Hidden;
+            box.Visibility = EnvPassed && id == SelectedId ? Visibility.Visible : Visibility.Hidden;
         }
     }
 
@@ -499,6 +506,7 @@ public partial class MainWindow : Window
         StatusEnvDot.Paint(Shape.FillProperty, envTone.Ink);
         if (latest is null)
         {
+            tray.SetRelay(false, false);
             StatusRelay.Text = "反代 —";
             StatusBrowsers.Text = "浏览器 —";
             tray.Show(TrayState.Idle, "AirLite · 正在连接 Guard");
@@ -526,7 +534,7 @@ public partial class MainWindow : Window
         {
             wave.Wanted = open > 0;
         }
-        tray.SetRelay(relay?.B("enabled") == true, HealthLogic.IsReady(Health) || relay?.B("enabled") == true);
+        tray.SetRelay(relay?.B("enabled") == true, (UiPrefs.Protection && HealthLogic.IsReady(Health)) || relay?.B("enabled") == true); // 环境防护关着不能从托盘开反代
         UpdateTray(configs, envText);
     }
 
@@ -535,6 +543,16 @@ public partial class MainWindow : Window
     internal (string Text, Tone Tone) HealthSummary()
     {
         Health health = Health; // 结论
+        if (!UiPrefs.Protection && health is Health.Ready or Health.NotReady or Health.Checking)
+        {
+            return ("内部网络已锁定", Tone.Idle); // 防护关着时不说“反代能开”
+        }
+
+        if (!UiPrefs.Protection && health == Health.Running)
+        {
+            return ("环境防护关着 · 反代仍在运行", Tone.Warn); // 反代是从别处（命令行、旧版本）开的：照实说，不说“已通过”
+        }
+
         string text = HealthLogic.Headline(health, HealthLogic.Missing(latest?.Relay)); // 文字
         return (text, ToneOf(health));
     }
@@ -640,6 +658,13 @@ public partial class MainWindow : Window
     private async Task ToggleRelayAsync()
     {
         bool on = latest?.Relay?.B("enabled") != true; // 要开还是关
+        if (on && !UiPrefs.Protection)
+        {
+            Navigate("env");
+            Info("先在首页打开「环境防护」，全部通过后才能开反代");
+            return;
+        }
+
         if (await CallAsync(new JsonObject { ["cmd"] = "relay.set", ["enabled"] = on }) is not null)
         {
             Info(on ? "反代已开启" : "反代已关闭");
@@ -649,13 +674,10 @@ public partial class MainWindow : Window
     /// <summary>顶栏环境胶囊：去环境检测页。</summary>
     private void OnEnvPill(object sender, RoutedEventArgs e) => Navigate("env");
 
-    /// <summary>顶栏“全部停止”：立刻关掉所有浏览器和专属线路。</summary>
+    /// <summary>顶栏和托盘的全部停止也要关防护，避免反代自动恢复。</summary>
     private async void OnStopAll(object sender, RoutedEventArgs e)
     {
-        if (await CallAsync(new JsonObject { ["cmd"] = "lock-all" }) is not null)
-        {
-            Info("已全部停止");
-        }
+        await ((EnvPage)pages.First(p => p.Key == "env").Page).StopProtectionAsync();
     }
 
     /// <summary>关窗：设置为“缩到托盘”时只藏窗口（后台照常运行），否则走退出（先锁定全部）。</summary>
@@ -773,21 +795,43 @@ public partial class MainWindow : Window
         infoTimer.Start();
     }
 
-    /// <summary>后台轮询循环：每秒取 status、workspace.list、relay.status。</summary>
+    /// <summary>后台状态循环：Guard 状态一变（events.wait 长等返回）就取一份新快照，没变化最多 20 秒才回一次。
+    /// 老版本 Guard 不认 events.wait 时退回每秒取 status、workspace.list、relay.status。</summary>
     /// <param name="token">取消令牌。</param>
     /// <returns>异步任务。</returns>
     private async Task PollLoopAsync(CancellationToken token)
     {
+        long since = 0; // 上次看到的状态序号（0 = 还没看过，Guard 立刻返回）
+        bool legacy = false; // Guard 不认 events.wait
         while (!token.IsCancellationRequested)
         {
             Snapshot? snapshot = null; // 本轮快照
             string? error = null; // 本轮错误
             try
             {
-                JsonNode? status = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "status" }, 8000, token); // 状态
-                JsonNode? list = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "workspace.list" }, 8000, token); // 账号列表
-                JsonNode? relay = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "relay.status" }, 8000, token); // 反代
-                snapshot = new Snapshot(status as JsonObject ?? new JsonObject(), list.Arr("items"), relay as JsonObject);
+                if (!legacy)
+                {
+                    try
+                    {
+                        JsonNode? pushed = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "events.wait", ["since"] = since, ["waitMs"] = EventWaitMs },
+                            EventWaitMs + 10_000, token); // 有变化才返回的状态
+                        since = pushed?["seq"]?.GetValue<long>() ?? 0;
+                        snapshot = new Snapshot(pushed.O("status") ?? new JsonObject(), pushed.Arr("items"), pushed.O("relay"));
+                    }
+                    catch (GuardException e) when (e.Message.StartsWith("未知命令", StringComparison.Ordinal))
+                    {
+                        legacy = true;
+                        UiLog.Write("Guard 不认 events.wait（老版本），退回每秒轮询");
+                    }
+                }
+
+                if (legacy)
+                {
+                    JsonNode? status = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "status" }, 8000, token); // 状态
+                    JsonNode? list = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "workspace.list" }, 8000, token); // 账号列表
+                    JsonNode? relay = await GuardClient.CallAsync(new JsonObject { ["cmd"] = "relay.status" }, 8000, token); // 反代
+                    snapshot = new Snapshot(status as JsonObject ?? new JsonObject(), list.Arr("items"), relay as JsonObject);
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -796,12 +840,16 @@ public partial class MainWindow : Window
             catch (Exception e)
             {
                 error = $"连不上 Guard：{e.Message}";
+                since = 0; // 重连后先拿一份完整状态
             }
 
             try
             {
                 await Dispatcher.InvokeAsync(() => ApplyPoll(snapshot, error));
-                await Task.Delay(1000, token);
+                if (legacy || error is not null)
+                {
+                    await Task.Delay(1000, token); // 老 Guard 每秒取；连不上时每秒重试
+                }
             }
             catch (OperationCanceledException)
             {
@@ -809,6 +857,9 @@ public partial class MainWindow : Window
             }
         }
     }
+
+    /// <summary>events.wait 单次最长等多久（毫秒）：没变化时也隔这么久刷新一次，让界面上的相对时间不至于太旧。</summary>
+    private const int EventWaitMs = 20_000;
 
     /// <summary>在界面线程应用一轮轮询结果。</summary>
     /// <param name="snapshot">快照；失败为 null。</param>
@@ -819,6 +870,7 @@ public partial class MainWindow : Window
         if (snapshot is not null)
         {
             latest = snapshot;
+            UiPrefs.SyncProtection(snapshot.Status.O("env").B("enabled"));
             notifier.OnSnapshot(snapshot);
             UpdateChrome();
             UpdateContainers();
@@ -845,6 +897,16 @@ public partial class MainWindow : Window
                 envKicked = true;
                 _ = CallAsync(new JsonObject { ["cmd"] = "check.run" }); // 打开软件自动检测一次环境
             }
+        }
+
+        if (snapshot is null && latest is not null)
+        {
+            latest = null;
+            lastKey = "";
+            UiPrefs.SyncProtection(false);
+            UpdateContainers();
+            UpdateChrome();
+            Navigate("env"); // 不再显示上次成功的放行结果
         }
 
         TxtConnection.Text = error is null ? "Guard 已连接" : "Guard 未连接";

@@ -5,20 +5,11 @@ using System.Windows.Media;
 
 namespace AirLite.Gui.Pages;
 
-/// <summary>
-/// 开始使用页（原型 16/17）：三步横向向导。第 1 步起名配色，第 2 步选节点和出口策略（卡片单选），
-/// 第 3 步核对摘要、创建：建好就跳到账号详情页自动做网络检测（不弹窗、不开浏览器）。
-/// </summary>
+/// <summary>单页创建：只需确认昵称和已通过检测的节点。</summary>
 public partial class StartPage : UserControl, IPage
 {
-    /// <summary>向导三步的名字。</summary>
-    private static readonly string[] WizardNames = ["起名配色", "线路与出口", "创建并验收"]; // 向导步骤
-
     /// <summary>可选的工作区颜色（用户数据，不随主题变；第一个是默认蓝）。</summary>
     private static readonly string[] Palette = ["#4F8EF7", "#A855F7", "#F97316", "#10B981", "#EC4899", "#EAB308"]; // 色板
-
-    /// <summary>向导当前在第几步（0 起）。</summary>
-    private int wizard; // 向导位置
 
     /// <summary>是否正在创建中，避免重复点击。</summary>
     private bool busy; // 忙碌标记
@@ -31,11 +22,22 @@ public partial class StartPage : UserControl, IPage
     {
         InitializeComponent();
         BuildSwatches();
-        ShowWizard(0, false);
+        BtnCreate.IsEnabled = false;
     }
 
     /// <summary>页面显示时读节点列表和默认出口策略。</summary>
-    public void OnShown() => _ = LoadFormAsync();
+    public void OnShown()
+    {
+        if (TxtName.Text.Length == 0)
+        {
+            HashSet<string> existing = MainWindow.Current.Latest?.Configs.Select(c => c.S("name")).ToHashSet() ?? [];
+            int n = 1;
+            while (existing.Contains($"我的账号 {n}")) n++;
+            TxtName.Text = $"我的账号 {n}";
+        }
+
+        _ = LoadFormAsync();
+    }
 
     /// <summary>这页不跟快照（创建完就离开）。</summary>
     /// <param name="snapshot">快照。</param>
@@ -63,6 +65,7 @@ public partial class StartPage : UserControl, IPage
     /// <returns>异步任务。</returns>
     private async Task LoadFormAsync()
     {
+        BtnCreate.IsEnabled = false;
         string keepNode = Selected(CmbNode); // 保留已选节点
         string keepPolicy = Selected(CmbPolicy); // 保留已选策略
         List<JsonObject>? nodes = await NodeChoices.LoadAsync(); // 节点
@@ -84,6 +87,7 @@ public partial class StartPage : UserControl, IPage
             Pick(CmbPolicy, keepPolicy.Length > 0 ? keepPolicy : settings.S("defaultExitPolicy"));
         }
 
+        BtnCreate.IsEnabled = measure && settings is not null && !busy;
         if (measure)
         {
             Dictionary<string, string> latency = await NodeChoices.LatencyAsync(nodes!); // 测到的延迟
@@ -188,84 +192,6 @@ public partial class StartPage : UserControl, IPage
         syncingColor = false;
     }
 
-    /// <summary>切到向导第几步：换面板（淡入 + 轻微上移）、重画步骤条、更新上一步/下一步。</summary>
-    /// <param name="index">0–2。</param>
-    /// <param name="animate">要不要动画。</param>
-    private void ShowWizard(int index, bool animate)
-    {
-        wizard = index;
-        FrameworkElement[] pages = [Page1, Page2, Page3]; // 三个面板
-        for (int i = 0; i < pages.Length; i++)
-        {
-            pages[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        FrameworkElement page = pages[index]; // 当前面板
-        if (page.RenderTransform is not TranslateTransform move)
-        {
-            move = new TranslateTransform();
-            page.RenderTransform = move;
-        }
-
-        Motion.To(page, OpacityProperty, 1, animate ? Motion.Base : 0, Motion.Out, 0);
-        Motion.To(move, TranslateTransform.YProperty, 0, animate ? Motion.Base : 0, Motion.Out, 8);
-        Kit.Stepper(Stepper, WizardNames, index, false, "wizard_");
-
-        BtnPrev.IsEnabled = index > 0;
-        BtnNext.Visibility = index < WizardNames.Length - 1 ? Visibility.Visible : Visibility.Hidden;
-        if (index == 2)
-        {
-            RenderSummary();
-        }
-    }
-
-    /// <summary>第 3 步顶部的摘要：头像、名字、节点 · 策略 · 邮箱。</summary>
-    private void RenderSummary()
-    {
-        string name = TxtName.Text.Trim(); // 名字
-        SummaryAvatar.Content = Kit.Avatar(name, TxtColor.Text.Trim(), 44);
-        TxtSummaryName.Text = name;
-        string node = (CmbNode.SelectedItem as ListBoxItem)?.ToolTip as string ?? "未选节点"; // 节点名
-        string policy = Ui.PolicyName(Selected(CmbPolicy)); // 策略名
-        string email = TxtEmail.Text.Trim(); // 邮箱
-        TxtSummary.Text = $"{node} · {policy}" + (email.Length > 0 ? $" · {email}" : "");
-    }
-
-    /// <summary>上一步。</summary>
-    /// <param name="sender">按钮。</param>
-    /// <param name="e">事件。</param>
-    private void OnPrev(object sender, RoutedEventArgs e)
-    {
-        if (wizard > 0)
-        {
-            ShowWizard(wizard - 1, true);
-        }
-    }
-
-    /// <summary>下一步：第 1 步要名字，第 2 步要节点。</summary>
-    /// <param name="sender">按钮。</param>
-    /// <param name="e">事件。</param>
-    private void OnNext(object sender, RoutedEventArgs e)
-    {
-        if (wizard == 0 && NameProblem() is string problem)
-        {
-            MainWindow.Current.ReportError(problem);
-            TxtName.Focus();
-            return;
-        }
-
-        if (wizard == 1 && Selected(CmbNode).Length == 0)
-        {
-            MainWindow.Current.ReportError("请先选一个节点（没有的话到“线路”页导入）。");
-            return;
-        }
-
-        if (wizard < WizardNames.Length - 1)
-        {
-            ShowWizard(wizard + 1, true);
-        }
-    }
-
     /// <summary>名字不合格的原因。</summary>
     /// <returns>原因；合格返回 null。</returns>
     private string? NameProblem()
@@ -284,10 +210,17 @@ public partial class StartPage : UserControl, IPage
             return;
         }
 
+        if (MainWindow.Current.Health != Health.Running)
+        {
+            MainWindow.Current.Navigate("env");
+            MainWindow.Current.Info("请先开启环境防护和反代。");
+            return;
+        }
+
         if (NameProblem() is string problem)
         {
             MainWindow.Current.ReportError(problem);
-            ShowWizard(0, true);
+            TxtName.Focus();
             return;
         }
 
@@ -296,7 +229,7 @@ public partial class StartPage : UserControl, IPage
         if (nodeId.Length == 0)
         {
             MainWindow.Current.ReportError("请先选一个节点（没有的话到“线路”页导入）。");
-            ShowWizard(1, true);
+            CmbNode.Focus();
             return;
         }
 
@@ -321,9 +254,16 @@ public partial class StartPage : UserControl, IPage
 
             string id = created.S("id"); // 新账号
             await MainWindow.Current.WaitSnapshotAsync(s => s.Config(id) is not null, TimeSpan.FromSeconds(5)); // 等快照里有它，详情页才画得出来
+            TxtName.Clear();
+            TxtNote.Clear();
+            TxtEmail.Clear();
             MainWindow.Current.OpenAccount(id);
-            await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id }); // 不开浏览器：后台做一次网络检测
-            MainWindow.Current.Info($"已创建 {name}，正在做网络检测；通过后点“打开浏览器”。");
+            JsonNode? result = await MainWindow.Current.CallAsync(new JsonObject { ["cmd"] = "claude.recheck", ["id"] = id });
+            if (result is JsonObject response)
+            {
+                string why = response.Arr("skipped").FirstOrDefault().S("why");
+                MainWindow.Current.Info(why.Length == 0 ? $"已创建 {name}，正在核对账号出口。" : $"已创建 {name}，未开始检测：{why}");
+            }
         }
         finally
         {

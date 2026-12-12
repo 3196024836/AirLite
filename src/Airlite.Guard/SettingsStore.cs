@@ -37,6 +37,7 @@ internal sealed class SettingsStore
             settings["claudeCheckUrl"] ??= ClaudeCheck.DefaultUrl;
             settings["claudeMinScore"] ??= ClaudeCheck.DefaultMinScore;
             settings["relayEnabled"] ??= false;
+            settings["protectionEnabled"] ??= settings["relayEnabled"]!.GetValue<bool>(); // 旧版仅沿用已开的反代；新安装默认关
             settings["autoEnableAccounts"] ??= true; // 环境符合要求时自动开启账号（默认开）
             settings["relayPort"] ??= ports.RelayPort;
             settings["notify"] ??= true;
@@ -71,7 +72,7 @@ internal sealed class SettingsStore
                     : throw new InvalidDataException("Claude 检测页地址要是 http(s) 网址");
             }
 
-            foreach (string key in new[] { "relayEnabled", "notify", "scheduleEnabled", "autoBackup", "autoEnableAccounts" })
+            foreach (string key in new[] { "protectionEnabled", "relayEnabled", "notify", "scheduleEnabled", "autoBackup", "autoEnableAccounts" })
             {
                 if (changes[key] is { } flag)
                 {

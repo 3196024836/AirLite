@@ -31,6 +31,13 @@ internal sealed record RelayRoute(string WorkspaceId, string? WorkspaceName, ush
 /// <summary>GuardCore 交给反代的回调（反代不直接碰会话表）。</summary>
 internal interface IRelayHost
 {
+    /// <summary>环境防护通过且没有安全警报。</summary>
+    bool RelayAllowed { get; }
+
+    /// <summary>由 Guard 检查防护并保存反代开关。</summary>
+    /// <param name="enabled">是否启用。</param>
+    void SetRelayEnabled(bool enabled);
+
     /// <summary>当前可用的反代入口（只含 Open 且开了反代的工作区）。</summary>
     /// <returns>入口列表。</returns>
     List<RelayRoute> RelayRoutes();
@@ -93,6 +100,8 @@ internal sealed partial class RelayHost : IDisposable
     private WfpPermits? listenPermit; // P5
     private readonly Dictionary<string, string?> applied = []; // 各账号当前生效的上游（null = 停用）
     private string? lastError; // 最近一次启动失败或异常退出的原因
+    private int startFailures; // 连续启动失败次数（成功或不再需要时清零）
+    private long retryAtTick; // 启动失败后下次自动重试的时刻（Environment.TickCount64；0 = 不用重试）
     private Login? login; // 进行中的授权登录
     private DateTime? scheduleNextAt; // 下一次定时刷新时刻（null = 没开）
     private string scheduleSignature = ""; // 算 nextAt 时用的设置（变了就重算）
@@ -209,15 +218,15 @@ internal sealed partial class RelayHost : IDisposable
     /// <returns>状态。</returns>
     public JsonObject Status()
     {
-        List<RelayRoute> routes = host.RelayRoutes(); // 当前入口
         lock (gate)
         {
+            List<RelayRoute> routes = host.RelayRoutes(); // 当前入口
             JsonObject current = settings.Get(); // 设置
             return new JsonObject
             {
                 ["configured"] = Configured,
                 ["missing"] = MissingReason,
-                ["enabled"] = current["relayEnabled"]?.GetValue<bool>() ?? false,
+                ["enabled"] = host.RelayAllowed && current["relayEnabled"]?.GetValue<bool>() == true,
                 ["running"] = job is not null,
                 ["port"] = current["relayPort"]!.GetValue<int>(),
                 ["pid"] = job is null ? null : cpaPid,
@@ -432,12 +441,7 @@ internal sealed partial class RelayHost : IDisposable
     /// <returns>状态。</returns>
     public JsonObject SetEnabled(bool enabled)
     {
-        if (enabled && !Configured)
-        {
-            throw new InvalidOperationException(MissingReason);
-        }
-
-        settings.Set(new JsonObject { ["relayEnabled"] = enabled });
+        host.SetRelayEnabled(enabled);
         if (enabled)
         {
             EnsureClientKey();
@@ -939,7 +943,7 @@ internal sealed partial class RelayHost : IDisposable
                 polling = login is not null && login.Status is "starting" or "waiting" or "forwarded";
             }
 
-            WaitHandle.WaitAny([wake, stop.Token.WaitHandle], polling ? 500 : ScheduleWaitMs());
+            WaitHandle.WaitAny([wake, stop.Token.WaitHandle], RelayLogic.WaitMs(polling ? 500 : ScheduleWaitMs(), Volatile.Read(ref retryAtTick), Environment.TickCount64));
             if (stop.IsCancellationRequested)
             {
                 return;
@@ -959,15 +963,50 @@ internal sealed partial class RelayHost : IDisposable
             {
                 Log.Write($"反代同步出错：{Log.Redact(error.Message)}");
             }
+
+            PublishIfChanged();
+        }
+    }
+
+    private string publishedStamp = ""; // 上次通知界面时的状态指纹（只在同步线程读写）
+
+    /// <summary>反代的内存状态（进程、错误、授权进度、已应用账号）变了就通知界面（<see cref="ChangeFeed"/>）。</summary>
+    private void PublishIfChanged()
+    {
+        string stamp; // 当前指纹
+        lock (gate)
+        {
+            stamp = $"{job is not null}|{cpaPid}|{lastError}|{login?.Status}|{login?.Detail}|{login?.Url is not null}|{string.Join(",", applied.Select(a => a.Key + "=" + (a.Value is null ? "-" : "+")))}";
+        }
+
+        if (stamp != publishedStamp)
+        {
+            publishedStamp = stamp;
+            ChangeFeed.Bump();
         }
     }
 
     /// <summary>对齐：该停就停，该起就起，起着就改各账号上游/停用。</summary>
-    private void SyncNow()
+    internal void SyncNow()
     {
-        List<RelayRoute> routes = host.RelayRoutes(); // 当前入口（先取，取的时候不持 gate 以外的锁）
         lock (gate)
         {
+            // 只在拿到 gate 之后取快照。防护掉线时直接撤监听，不等管理接口逐个停用。
+            if (!host.RelayAllowed)
+            {
+                startFailures = 0;
+                retryAtTick = 0;
+                StopLoginLocked("环境防护未开启或未通过");
+                if (job is not null)
+                {
+                    StopCpaLocked("环境防护未开启或未通过");
+                }
+
+                ResetExternalLocked();
+                return;
+            }
+
+            List<RelayRoute> routes = host.RelayRoutes(); // 锁顺序 gate → sync
             // 授权登录跟着工作区走：工作区退出/熔断了，登录实例和 P6 一起撤，不留到 10 分钟超时。
             if (login is { Status: "starting" or "waiting" or "forwarded" } pending && routes.All(r => r.WorkspaceId != pending.WorkspaceId))
             {
@@ -980,12 +1019,15 @@ internal sealed partial class RelayHost : IDisposable
             bool wanted = enabled && Configured && accounts.Any(a => routes.Any(r => r.WorkspaceId == a.WorkspaceId)); // 要不要跑
             if (!wanted)
             {
+                startFailures = 0;
+                retryAtTick = 0;
                 if (job is not null)
                 {
-                    ApplyLocked(routes); // 先停用全部账号（管理接口），再停进程
+                    if (enabled) ApplyLocked(routes); // 用户关反代时不等管理接口
                     StopCpaLocked(enabled ? "没有已进入、绑了账号的工作区" : "反代已关");
                 }
 
+                if (!enabled) ResetExternalLocked();
                 return;
             }
 
@@ -1050,12 +1092,17 @@ internal sealed partial class RelayHost : IDisposable
             WaitForListener(cpaPort, 8000);
             StartFrontLocked(publicPort);
             lastError = null;
+            startFailures = 0;
+            retryAtTick = 0;
             Log.Write($"反代：CPA 已启动 pid={cpaPid} 内部端口 127.0.0.1:{cpaPort}，前门 {frontShape}，账号 {accounts.Count} 个，生效 {applied.Values.Count(v => v is not null)} 个（P5 已开）");
         }
         catch (Exception error)
         {
             lastError = Log.Redact(error.Message);
-            Log.Write($"反代：CPA 启动失败：{lastError}");
+            startFailures++;
+            int delay = RelayLogic.RetryDelayMs(startFailures); // 退避：机器忙时一次没起来不算永久失败
+            retryAtTick = Environment.TickCount64 + delay;
+            Log.Write($"反代：CPA 启动失败（第 {startFailures} 次，{delay / 1000} 秒后自动重试）：{lastError}");
             StopCpaLocked("启动失败");
         }
     }
@@ -1095,6 +1142,7 @@ internal sealed partial class RelayHost : IDisposable
     /// <param name="why">原因。</param>
     private void StopCpaLocked(string why)
     {
+        StopFrontLocked();
         if (job is not null)
         {
             JobHost stopping = job; // 要停的 Job
@@ -1104,7 +1152,6 @@ internal sealed partial class RelayHost : IDisposable
             Log.Write($"反代：CPA 已停止（{why}）");
         }
 
-        StopFrontLocked();
         listenPermit?.Dispose();
         listenPermit = null;
         if (Directory.Exists(runDir))
@@ -1137,6 +1184,8 @@ internal sealed partial class RelayHost : IDisposable
                 Log.Write($"反代：{lastError}");
                 StopCpaLocked("进程退出");
             }
+
+            ChangeFeed.Bump(); // 界面看到“CPA 自己退出了”
         });
     }
 

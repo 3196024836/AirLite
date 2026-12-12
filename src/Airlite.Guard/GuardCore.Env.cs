@@ -15,16 +15,78 @@ internal sealed partial class GuardCore
     private Timer? envTimer; // 自动重检定时器（单次）
     private long envDueTicks; // 下次自动重检的时刻；0 = 没排
 
-    /// <summary>环境闸门没通过就拒绝（打开工作区、开反代前调用）。</summary>
-    public void RequireEnvironment()
+    /// <summary>反代实际可用性。仅持有反代锁的一方可以再取 sync，反过来不行。</summary>
+    public bool RelayAllowed
     {
-        lock (sync)
+        get
         {
-            RequireEnvironmentLocked();
+            lock (sync)
+            {
+                return env.Passed && alertReason is null && (watch is null || watch.LastReport?.Intact == true);
+            }
         }
     }
 
-    /// <summary>同上，调用方持有 sync。</summary>
+    /// <summary>切换环境防护。手动关闭先撤销放行，重新打开只在新检测通过后才允许反代运行。</summary>
+    /// <param name="enabled">是否开启。</param>
+    /// <returns>环境快照。</returns>
+    public JsonObject SetProtection(bool enabled)
+    {
+        try
+        {
+            lock (sync)
+            {
+                if (!enabled || !env.Enabled)
+                {
+                    if (enabled && !Lines.List()["nodes"]!.AsArray().OfType<JsonObject>().Any(IsQualifiedNode))
+                    {
+                        throw new InvalidOperationException("请先导入订阅，等至少一个节点检测通过再开启环境防护");
+                    }
+
+                    if (!enabled)
+                    {
+                        env.SetEnabled(false);
+                        env.Invalidate(env.Reason, DateTime.Now);
+                        ScheduleRecheck(null);
+                        StopEnvironmentLocked("user", env.Reason);
+                    }
+
+                    // 只记用户意图，实际放行仍看本轮检测。重复开启不能覆盖用户单独关掉的反代。
+                    Settings.Set(new JsonObject { ["protectionEnabled"] = enabled, ["relayEnabled"] = enabled && Relay.Configured });
+                    env.SetEnabled(enabled);
+                    version++;
+                    ChangeFeed.Bump();
+                }
+            }
+        }
+        finally
+        {
+            if (!enabled)
+            {
+                Relay.SyncNow(); // 不持 sync，关停完成才给控制台回执
+            }
+        }
+
+        return enabled ? RunChecks() : new JsonObject { ["env"] = EnvironmentJson() };
+    }
+
+    /// <summary>撤销排队任务，关闭所有在途会话；浏览器收尾回调不能再拉起下一批。</summary>
+    /// <param name="kind">关闭代号。</param>
+    /// <param name="why">停机原因。</param>
+    private void StopEnvironmentLocked(string kind, string why)
+    {
+        if (nodeQueue.Count > 0 || nodeActive.Count > 0)
+        {
+            nodeAborted = why;
+            nodeQueue.Clear();
+            nodeRetry?.Dispose();
+            nodeRetry = null;
+        }
+
+        LockAll(LockClass.Environment, kind, why);
+    }
+
+    /// <summary>拒绝在环境未通过时打开工作区或反代。调用方持有 sync。</summary>
     private void RequireEnvironmentLocked()
     {
         if (!env.Passed)
@@ -45,23 +107,35 @@ internal sealed partial class GuardCore
                 started = env.Begin();
             }
 
-            JsonArray items = CollectChecks(); // 检测项
+            JsonArray items; // 检测项
+            try
+            {
+                items = CollectChecks();
+            }
+            catch (Exception error)
+            {
+                items = [new JsonObject
+                {
+                    ["name"] = "本机环境检测", ["blocking"] = true, ["ok"] = false, ["detail"] = Log.Redact(error.Message),
+                }];
+            }
             JsonObject? bad = items.OfType<JsonObject>()
                 .FirstOrDefault(i => i["blocking"]?.GetValue<bool>() == true && i["ok"]?.GetValue<bool>() != true); // 第一个没过的阻断项
             string why = bad is null ? "" : $"{bad["name"]}：{bad["detail"]}"; // 原因
             int? recheck; // 多久后重检
+            bool passed; // 本轮裁决
             lock (sync)
             {
                 bool wasPassed = env.Passed; // 之前通过
                 (bool lockNow, recheck) = env.Report(started, bad is null, why, DateTime.Now);
                 envItems = (JsonArray)items.DeepClone();
                 version++;
+                ChangeFeed.Bump();
+                passed = env.Passed;
+                ScheduleRecheck(recheck);
                 if (lockNow)
                 {
-                    foreach (Session session in sessions.Values.ToList())
-                    {
-                        KillLocked(session, LockClass.Environment, "env", $"环境检测没通过：{why}");
-                    }
+                    StopEnvironmentLocked("env", $"环境检测没通过：{why}");
                 }
 
                 if (wasPassed != env.Passed)
@@ -70,13 +144,11 @@ internal sealed partial class GuardCore
                 }
             }
 
-            if (!env.Passed)
+            if (!passed)
             {
-                Relay.Changed(); // 反代跟着停（入口已撤）
+                Relay.SyncNow();
             }
-
-            ScheduleRecheck(recheck);
-            if (env.Passed)
+            else
             {
                 SyncRelayLines("环境检测通过"); // 反代自动恢复：该开的专属线路开起来（幂等）
             }
@@ -105,17 +177,20 @@ internal sealed partial class GuardCore
         int recheck; // 多久后重检
         lock (sync)
         {
-            (_, recheck) = env.Invalidate(why, DateTime.Now);
-            version++;
-            foreach (Session session in sessions.Values.ToList())
+            (bool active, recheck) = env.Invalidate(why, DateTime.Now);
+            if (!env.Enabled && !active)
             {
-                KillLocked(session, LockClass.Environment, kind, why);
+                return;
             }
+
+            version++;
+            ChangeFeed.Bump();
+            ScheduleRecheck(recheck);
+            StopEnvironmentLocked(kind, why);
         }
 
-        Log.Write($"环境变化，已锁死，{recheck} ms 后自动重检：{why}");
-        Relay.Changed();
-        ScheduleRecheck(recheck);
+        Relay.SyncNow();
+        Log.Write($"环境变化，已阻断：{why}");
     }
 
     /// <summary>排下一次自动重检（已有更早的就保留更早的）。</summary>
@@ -124,7 +199,7 @@ internal sealed partial class GuardCore
     {
         lock (sync)
         {
-            if (ms is null || envTimer is null)
+            if (!env.Enabled || ms is null || envTimer is null)
             {
                 envDueTicks = 0;
                 envTimer?.Change(Timeout.Infinite, Timeout.Infinite);
@@ -169,6 +244,7 @@ internal sealed partial class GuardCore
         {
             return new JsonObject
             {
+                ["enabled"] = env.Enabled,
                 ["state"] = env.State,
                 ["reason"] = env.Reason,
                 ["at"] = env.At.ToString("O"),

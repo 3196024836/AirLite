@@ -38,6 +38,10 @@ public partial class LinesPage : UserControl, IPage
     private readonly ContentControl pillSlot = new() { VerticalAlignment = VerticalAlignment.Center, Focusable = false }; // 状态胶囊
     private readonly WrapPanel chips = new() { Margin = new Thickness(0, 12, 0, 0) }; // 计数小块
     private readonly Border progressCard; // 进度卡
+    private readonly Border accountCard;
+    private readonly Button checkAccounts;
+    private readonly TextBlock accountSummary = Ui.Text("", 12, Tone.Muted);
+    private readonly ScaleTransform accountFill = new(0, 1);
     private List<JsonObject> nodes = []; // 最近读到的节点
     private JsonNode? status; // 最近读到的检测进度
     private int sourceCount; // 已有来源个数（给没填名字的新来源起名用）
@@ -71,7 +75,7 @@ public partial class LinesPage : UserControl, IPage
         DockPanel.SetDock(tile, Dock.Left);
         head.Children.Add(tile);
         StackPanel words = new() { VerticalAlignment = VerticalAlignment.Center }; // 标题 + 说明
-        words.Children.Add(Ui.Text("完整检测", 16, Tone.Ink_, true));
+        words.Children.Add(Ui.Text("订阅节点", 16, Tone.Ink_, true));
         progressSub.Margin = new Thickness(0, 4, 0, 0);
         progressSub.TextWrapping = TextWrapping.Wrap;
         Ui.Ids(progressSub, "txtCheckSub", "");
@@ -91,7 +95,19 @@ public partial class LinesPage : UserControl, IPage
         body.Children.Add(chips);
         progressCard = Blocks.Card(body, "cardCheckProgress", "完整检测进度");
         progressCard.Margin = new Thickness(0);
-        ProgressSlot.Content = progressCard;
+        // 账号进度来自 Guard 的账号快照，不跟随订阅轮询，也不共用按钮忙碌状态。
+        checkAccounts = Kit.Button("", "检测账号网络", "btnCheckAccountNetwork", async (_, _) => await MainWindow.Current.ClaudeRecheckAsync());
+        DockPanel accountHead = Blocks.Head("账号网络", "", checkAccounts);
+        accountSummary.TextWrapping = TextWrapping.Wrap;
+        accountSummary.Margin = new Thickness(0, 0, 0, 12);
+        Grid accountTrack = new();
+        accountTrack.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3) }.Paint(Border.BackgroundProperty, "LineBrush"));
+        accountTrack.Children.Add(new Border { Height = 6, CornerRadius = new CornerRadius(3), RenderTransform = accountFill }
+            .Paint(Border.BackgroundProperty, "BarAccentBrush"));
+        accountCard = Blocks.Card(new StackPanel { Children = { accountHead, accountSummary, accountTrack } }, "cardAccountNetwork", "账号网络进度");
+        accountCard.Margin = new Thickness(0, 12, 0, 0);
+        accountCard.Visibility = Visibility.Collapsed;
+        ProgressSlot.Content = new StackPanel { Children = { progressCard, accountCard } };
     }
 
     /// <summary>窄窗口（右栏放不下）时把「导入」和节点清单叠成上下一栏，宽了再并排。</summary>
@@ -122,10 +138,24 @@ public partial class LinesPage : UserControl, IPage
         }
     }
 
-    /// <summary>订阅页不看快照，合格状态来自 lines.list 的 check 字段。</summary>
-    /// <param name="snapshot">快照。</param>
+    /// <summary>单列账号网络的当前结果，未检测不能算通过，重检时不重复计算旧结果。</summary>
+    /// <param name="snapshot">服务快照。</param>
     void IPage.OnSnapshot(Snapshot snapshot)
     {
+        List<JsonObject> accounts = snapshot.Relay.O("ready").Arr("accounts");
+        accountCard.Visibility = accounts.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (accounts.Count == 0) return;
+
+        int active = accounts.Count(a => a.B("claudeChecking"));
+        int passed = accounts.Count(a => !a.B("claudeChecking") && a.B("claudePassed"));
+        int failed = accounts.Count(a => !a.B("claudeChecking") && !a.B("claudePassed") && a.O("claudeLast")?["passed"]?.GetValue<bool>() == false);
+        bool allowed = MainWindow.Current.EnvPassed && snapshot.Alert is null;
+        checkAccounts.IsEnabled = allowed && active == 0;
+        accountSummary.Text = allowed
+            ? $"通过 {passed}   ·   未通过 {failed}   ·   检测中 {active}   ·   待检测 {accounts.Count - passed - failed - active}"
+            : "请先在首页开启环境防护。账号网络检测不需要等待订阅节点全部测完。";
+        Ui.Ids(accountSummary, "txtAccountNetworkProgress", accountSummary.Text);
+        Motion.To(accountFill, ScaleTransform.ScaleXProperty, allowed ? (passed + failed) / (double)accounts.Count : 0, Motion.State, Motion.Out);
     }
 
     /// <summary>读 lines.list 和 vault.list 并重画来源与节点。</summary>
@@ -339,9 +369,9 @@ public partial class LinesPage : UserControl, IPage
         string sub = sum.Running && current.Count == 0 && waiting.Length > 0
             ? $"排队中，还没开始：{waiting}（空出来就自动接着测）"
             : sum.Running
-            ? $"正在测第 {Math.Min(sum.Done + 1, Math.Max(sum.Total, 1))} 个，共 {sum.Total} 个" + (current.Count > 0 ? " · " + string.Join("、", current.Take(2)) : "")
+            ? $"共 {sum.Total} 个，已完成 {sum.Done} 个，正在同时检测 {sum.Active} 个" + (current.Count > 0 ? " · " + string.Join("、", current.Take(2)) : "")
             : aborted.Length > 0 && sum.Untested > 0 ? $"上一轮检测中断，{sum.Untested} 个没测：{aborted}"
-            : sum.Untested == all ? "点右上「完整检测」：每个节点跑五步检测和 Claude 七项，大约每个 30 秒"
+            : sum.Untested == all ? "点右上「完整检测」：自动并行检测节点，期间也可以检测账号网络"
             : $"共 {all} 个节点：{sum.Passed} 个通过，{sum.Failed} 个没过" + (sum.Untested > 0 ? $"，{sum.Untested} 个还没测" : ""); // 说明
         progressSub.Text = sub;
         Ui.Ids(progressSub, "txtCheckSub", sub);

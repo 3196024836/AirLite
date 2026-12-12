@@ -102,6 +102,7 @@ internal static class SecureStore
                 }
 
                 File.Move(temp, path, overwrite: true);
+                ChangeFeed.Bump(); // 落盘的状态变了（账号、节点检测结果、设置、反代账号……）
                 return;
             }
             catch (Exception e) when (attempt < AtomicAttempts && e is UnauthorizedAccessException or IOException and not FileNotFoundException and not DirectoryNotFoundException)

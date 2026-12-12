@@ -38,18 +38,18 @@ internal sealed partial class GuardCore
         HashSet<string> probing; // 正在做 Claude 检测的账号
         lock (sync)
         {
-            envPassed = env.Passed;
+            envPassed = RelayAllowed;
             envState = env.State;
-            envDetail = env.State switch
+            envDetail = alertReason ?? (env.State switch
             {
                 "pass" => "Guard、防护规则、本机网络、程序文件都通过",
                 "checking" => "正在检测本机环境…",
                 _ => env.Reason ?? "本机环境没通过",
-            };
+            });
             envList = (JsonArray)envItems.DeepClone();
             stops = lastStops.Where(kv => kv.Value["needsAck"]?.GetValue<bool>() == true).ToDictionary(kv => kv.Key, kv => kv.Value);
             lineStates = sessions.Values.Where(s => s.LineOnly && !s.Probe).ToDictionary(s => s.Id, s => s.State.ToString());
-            probing = sessions.Values.Where(s => s.Probe || s.State == GuardState.Checking).Select(s => s.Id).ToHashSet();
+            probing = sessions.Values.Where(s => !s.NodeCheck && (s.Probe || s.State == GuardState.Checking)).Select(s => s.Id).ToHashSet();
         }
 
         // 本机防护：环境检测里的阻断项逐项列出（开发模式没开 WFP 的“防护规则”照实显示为未启用，不阻断），再加反代程序。
@@ -97,7 +97,8 @@ internal sealed partial class GuardCore
             }
 
             List<string> problems = []; // 这个账号的问题（卡片上的红色标记）
-            if (blocker is not null)
+            // 登录、授权是新账号的正常待办，不当作故障重复标红。启用条件仍由 blocker 裁决。
+            if (blocker is not null && !blocker.StartsWith("第 ① 步") && !blocker.StartsWith("第 ② 步"))
             {
                 problems.Add(blocker);
             }
@@ -283,13 +284,22 @@ internal sealed partial class GuardCore
         };
     }
 
-    /// <summary>开反代前的裁决：只看本机防护（环境闸门 + 反代程序）；没有账号通过也能开。</summary>
-    public void RequireRelayReady()
+    /// <summary>在检查放行条件的同一把锁里保存开关，避免关防护后旧请求又打开反代。</summary>
+    /// <param name="enabled">是否开反代。</param>
+    public void SetRelayEnabled(bool enabled)
     {
-        RequireEnvironment();
-        if (!Relay.Configured)
+        lock (sync)
         {
-            throw new InvalidOperationException($"还不能开反代：反代程序——{Relay.MissingReason}");
+            if (enabled)
+            {
+                RequireOpenable();
+                if (!Relay.Configured)
+                {
+                    throw new InvalidOperationException($"还不能开反代：反代程序——{Relay.MissingReason}");
+                }
+            }
+
+            Settings.Set(new JsonObject { ["relayEnabled"] = enabled });
         }
     }
 }

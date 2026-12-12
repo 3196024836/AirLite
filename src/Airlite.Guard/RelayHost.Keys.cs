@@ -109,6 +109,7 @@ internal sealed partial class RelayHost
     private RelayKeyStore? keyStore; // 多 key 库（用到才建）
     private RelayOptions? relayOptions; // 外网访问选项（用到才建）
     private readonly object lazyLock = new(); // 保护 keyStore / relayOptions 的懒创建（否则会建出两个库抢写同一个文件）
+    private Cloudflared? tunnel; // 只记录显式启动过的隧道，关闭时不创建或下载组件
     private RelayFront? front; // 前门（跟 CPA 一起起停）
     private string frontShape = ""; // 前门当前的“端口/绑定”，变了就重起
 
@@ -182,7 +183,12 @@ internal sealed partial class RelayHost
     /// <returns>key 列表。</returns>
     public JsonObject KeySetDisabled(string id, bool disabled)
     {
-        Keys.SetDisabled(id, disabled);
+        lock (gate)
+        {
+            Keys.SetDisabled(id, disabled);
+            if (disabled) CloseIfNoKeysLocked();
+        }
+
         Log.Write($"反代：key {id} 已{(disabled ? "停用" : "启用")}");
         return KeyListJson();
     }
@@ -202,7 +208,12 @@ internal sealed partial class RelayHost
     /// <returns>key 列表。</returns>
     public JsonObject KeyDelete(string id)
     {
-        Keys.Delete(id);
+        lock (gate)
+        {
+            Keys.Delete(id);
+            CloseIfNoKeysLocked();
+        }
+
         Log.Write($"反代：key {id} 已删除");
         return KeyListJson();
     }
@@ -235,15 +246,76 @@ internal sealed partial class RelayHost
     public JsonObject OptionsSet(string access, string baseUrl, string domain)
     {
         RelayOptions.Validate(access, baseUrl, domain);
-        if (RelayAccess.AllowsExternal(access) && !Keys.List().OfType<JsonObject>().Any(k => !(k["disabled"]?.GetValue<bool>() ?? false)))
+        lock (gate)
+        {
+            if (RelayAccess.AllowsExternal(access))
+            {
+                RequireExternalLocked();
+            }
+
+            if (access != RelayAccess.Cloudflare) StopTunnelLocked();
+            Options.Set(access, baseUrl, domain);
+            Log.Write($"反代：外网访问方式改为 {access}");
+            SyncNow();
+            return KeyListJson();
+        }
+    }
+
+    private bool HasActiveKey() => Keys.List().OfType<JsonObject>().Any(k => k["disabled"]?.GetValue<bool>() != true);
+
+    private void RequireExternalLocked()
+    {
+        if (!host.RelayAllowed || settings.Get()["relayEnabled"]?.GetValue<bool>() != true)
+        {
+            throw new InvalidOperationException("请先在首页开启环境防护和反代，再确认外网访问");
+        }
+
+        if (!HasActiveKey())
         {
             throw new InvalidOperationException("开外网访问前，先生成一把 key（外网访问必须带 key）");
         }
+    }
 
-        Options.Set(access, baseUrl, domain);
-        Log.Write($"反代：外网访问方式改为 {access}");
-        SyncNow();
-        return KeyListJson();
+    /// <summary>和关停串行，禁止在防护关闭后异步拉起隧道。</summary>
+    internal JsonObject StartTunnel(Cloudflared instance)
+    {
+        lock (gate)
+        {
+            RequireExternalLocked();
+            if (Options.Access != RelayAccess.Cloudflare)
+            {
+                throw new InvalidOperationException("请先选择并保存 Cloudflare 访问方式");
+            }
+
+            tunnel = instance;
+            return instance.Start(settings.Get()["relayPort"]!.GetValue<int>());
+        }
+    }
+
+    private void StopTunnelLocked()
+    {
+        tunnel?.Stop();
+        tunnel = null;
+    }
+
+    private void ResetExternalLocked()
+    {
+        StopTunnelLocked();
+        if (RelayAccess.AllowsExternal(Options.Access))
+        {
+            Options.Set(RelayAccess.Local, "", "");
+            ChangeFeed.Bump();
+        }
+    }
+
+    private void CloseIfNoKeysLocked()
+    {
+        if (RelayAccess.AllowsExternal(Options.Access) && !HasActiveKey())
+        {
+            StopFrontLocked();
+            ResetExternalLocked();
+            SyncNow();
+        }
     }
 
     /// <summary>客户端该用的地址：自定义地址优先，其次按方式推算。</summary>

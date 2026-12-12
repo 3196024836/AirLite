@@ -156,7 +156,55 @@ internal static class Kit
             .Paint(TextBlock.ForegroundProperty, "MutedBrush"));
         box.Children.Add(top);
 
-        Grid track = new() { Height = 6, Margin = new Thickness(0, 4, 0, 4) }; // 底槽 + 填充
+        Grid track = Track(value, bar, key); // 用量条
+        track.Margin = new Thickness(0, 4, 0, 4);
+        box.Children.Add(track);
+        box.Children.Add(new TextBlock { Text = note, FontSize = 12 }.Paint(TextBlock.ForegroundProperty, "FaintBrush"));
+        return box;
+    }
+
+    /// <summary>
+    /// 紧凑用量行（账号卡用）：一行里左标签、中间细条、右百分比；重置时间放悬停提示。颜色规则同 <see cref="Usage"/>。
+    /// </summary>
+    /// <param name="label">标签，如“5 小时”。</param>
+    /// <param name="percent">0–100；null = 没有数据。</param>
+    /// <param name="note">悬停提示（重置时间）；空白不提示。</param>
+    /// <param name="key">这条用量的稳定键（账号名/窗口）。</param>
+    /// <returns>一行。</returns>
+    public static DockPanel UsageLine(string label, double? percent, string note, string key)
+    {
+        double value = Math.Clamp(percent ?? 0, 0, 100); // 用量
+        (string ink, string bar) = value >= 90 ? (Tone.Bad.Ink, "BarBadBrush") : value >= 70 ? (Tone.Warn.Ink, "BarWarnBrush") : ("InkBrush", "BarAccentBrush"); // 字色、条色
+        DockPanel row = new() { Margin = new Thickness(0, 4, 0, 4) }; // 一行
+        TextBlock name = new TextBlock { Text = label, FontSize = 12, Width = 48, VerticalAlignment = VerticalAlignment.Center }
+            .Paint(TextBlock.ForegroundProperty, "MutedBrush"); // 标签
+        DockPanel.SetDock(name, Dock.Left);
+        row.Children.Add(name);
+        TextBlock figure = new TextBlock { Text = percent is null ? "—" : $"{value:0}%", FontSize = 13, FontWeight = FontWeights.SemiBold, Width = 40, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center }
+            .Paint(TextBlock.ForegroundProperty, percent is null ? "FaintBrush" : ink); // 百分比
+        DockPanel.SetDock(figure, Dock.Right);
+        row.Children.Add(figure);
+        Grid track = Track(value, bar, key); // 用量条
+        track.VerticalAlignment = VerticalAlignment.Center;
+        track.Margin = new Thickness(0, 0, 8, 0);
+        row.Children.Add(track);
+        if (!string.IsNullOrWhiteSpace(note))
+        {
+            row.ToolTip = $"{label}：{note}";
+        }
+
+        Ui.Ids(row, "usage_" + key, $"{label} {figure.Text}");
+        return row;
+    }
+
+    /// <summary>一条用量槽：底槽 + 填充，填充用 ScaleX 从上次读数长到这次。</summary>
+    /// <param name="value">0–100。</param>
+    /// <param name="bar">填充画刷资源名。</param>
+    /// <param name="key">稳定键（判断读数变没变）。</param>
+    /// <returns>用量槽。</returns>
+    private static Grid Track(double value, string bar, string key)
+    {
+        Grid track = new() { Height = 6 }; // 底槽 + 填充
         track.Children.Add(new Border { CornerRadius = new CornerRadius(3) }.Paint(Border.BackgroundProperty, "SoftBrush"));
         ScaleTransform grow = new(UsageShown.GetValueOrDefault(key) / 100, 1); // 横向伸长
         Border fill = new Border { CornerRadius = new CornerRadius(3), RenderTransformOrigin = new Point(0, 0.5), RenderTransform = grow }
@@ -168,9 +216,7 @@ internal static class Kit
             UsageShown[key] = value;
         }
 
-        box.Children.Add(track);
-        box.Children.Add(new TextBlock { Text = note, FontSize = 12 }.Paint(TextBlock.ForegroundProperty, "FaintBrush"));
-        return box;
+        return track;
     }
 
     /// <summary>分区小标题：淡色图标 + 文字（如“已放弃的工作区 · 1”）。</summary>

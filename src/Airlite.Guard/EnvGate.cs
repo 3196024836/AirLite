@@ -20,9 +20,36 @@ internal sealed class EnvGate
     public const int MinBackoffMs = 5000;
 
     private long generation; // 环境版本：每次变化加一
+    /// <summary>等待预检的请求用它识别期间发生的关闭、切换或网络变化。</summary>
+    public long Generation => generation;
+
     private long runningGeneration = -1; // 正在跑的那轮检测开始时的版本；-1 = 没在跑
 
-    /// <summary>状态：checking（还没有结论）、pass、fail。</summary>
+    /// <summary>用户是否要求开启防护。关闭后普通检测不能解锁。</summary>
+    public bool Enabled { get; private set; } = true;
+
+    /// <summary>仅供无账号的订阅预检使用，不能放行浏览器、更新或反代。</summary>
+    public bool DiagnosticsPassed { get; private set; }
+
+    /// <summary>切换防护意图，废弃旧检测；重新打开必须从 checking 开始。</summary>
+    /// <param name="enabled">是否开启。</param>
+    public void SetEnabled(bool enabled)
+    {
+        if (Enabled == enabled)
+        {
+            return;
+        }
+
+        Enabled = enabled;
+        DiagnosticsPassed = false;
+        generation++;
+        State = enabled ? "checking" : "off";
+        Reason = enabled ? "正在检测环境" : "环境防护已关闭";
+        Failures = 0;
+        At = DateTime.Now;
+    }
+
+    /// <summary>状态：off、checking（还没有结论）、pass、fail。</summary>
     public string State { get; private set; } = "checking";
 
     /// <summary>没通过的原因（通过时为空）。</summary>
@@ -60,8 +87,14 @@ internal sealed class EnvGate
     /// <returns>(是否要立刻锁死全部会话, 多久后重检)。</returns>
     public (bool LockNow, int RecheckMs) Invalidate(string why, DateTime now)
     {
-        bool wasPass = Passed; // 之前是通过的
+        bool wasPass = DiagnosticsPassed;
+        DiagnosticsPassed = false;
         generation++;
+        if (!Enabled)
+        {
+            return (wasPass, SettleMs);
+        }
+
         State = "fail";
         Reason = why;
         At = now;
@@ -79,11 +112,16 @@ internal sealed class EnvGate
         runningGeneration = -1;
         if (startedGeneration != generation)
         {
-            // 检测途中环境又变了：这轮作废，状态维持 Invalidate 时的不通过，防抖后再测
-            return (false, SettleMs);
+            return (false, Enabled ? SettleMs : null);
         }
 
-        bool wasPass = Passed; // 之前是通过的
+        bool wasPass = DiagnosticsPassed;
+        DiagnosticsPassed = ok;
+        if (!Enabled)
+        {
+            return (wasPass && !ok, null);
+        }
+
         At = now;
         if (ok)
         {

@@ -91,4 +91,7 @@
     <sys:Double x:Key="ShadowOpacity">0.12</sys:Double>
     <!-- 是否深色（主题切换后代码读它决定标题栏颜色） -->
     <sys:Boolean x:Key="IsDarkTheme">False</sys:Boolean>
+    <LinearGradientBrush x:Key="GuardOffBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#E6F0FF" /><GradientStop Offset="1" Color="#B3D4FF" /></LinearGradientBrush>
+    <LinearGradientBrush x:Key="GuardOnBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#2254D7" /><GradientStop Offset="1" Color="#629BFF" /></LinearGradientBrush>
+    <LinearGradientBrush x:Key="RelayTileBrush" StartPoint="0,0" EndPoint="1,0.6"><GradientStop Offset="0" Color="#F2EFFF" /><GradientStop Offset="1" Color="#D6D1FF" /></LinearGradientBrush>
 </ResourceDictionary>

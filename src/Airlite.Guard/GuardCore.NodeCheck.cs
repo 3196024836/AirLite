@@ -12,11 +12,22 @@ namespace Airlite.Guard;
 /// </summary>
 internal sealed partial class GuardCore
 {
-    /// <summary>同时检测的节点数上限（每个要占一个视图槽位、一个 Mihomo 和一个浏览器内核）。</summary>
-    internal const int NodeCheckParallelMax = 2;
+    /// <summary>同时检测的节点数上限（每个要一个 Mihomo 和一个后台浏览器内核，约 400 MB 内存）。</summary>
+    internal const int NodeCheckParallelMax = 6;
 
-    /// <summary>实际同时检测的节点数：不超过本机能开的工作区数（只有 1 个视图槽位时一次只测 1 个，免得第二个反复开不了）。</summary>
-    private int NodeCheckParallel => Math.Min(NodeCheckParallelMax, MaxParallel);
+    /// <summary>实际同时检测的节点数：按本机核数和内存算，跟账号视图槽位无关（节点检测走公共路径槽位 0）。</summary>
+    private static int NodeCheckParallel { get; } = NodeCheckParallelFor(Environment.ProcessorCount, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+
+    /// <summary>按机器配置算节点检测并发数：每 2 个逻辑核、每 2 GB 内存各够 1 个，取小的，夹在 [2, NodeCheckParallelMax]。</summary>
+    /// <param name="cores">逻辑核数。</param>
+    /// <param name="memoryBytes">物理内存字节数（读不到为 0 或负数）。</param>
+    /// <returns>并发数。</returns>
+    internal static int NodeCheckParallelFor(int cores, long memoryBytes)
+    {
+        long byMemory = memoryBytes > 0 ? memoryBytes / (2L << 30) : 2; // 内存够几个
+        long count = Math.Min(cores / 2, byMemory); // 核数和内存取小
+        return (int)Math.Clamp(count, 2, NodeCheckParallelMax);
+    }
 
     /// <summary>槽位被占满时多久再试（毫秒）。</summary>
     private const int NodeCheckRetryMs = 10_000;
@@ -56,9 +67,27 @@ internal sealed partial class GuardCore
     /// <returns>{ total }。</returns>
     public JsonObject StartNodeCheck(string? source)
     {
+        bool preflight;
+        long generation;
         lock (sync)
         {
-            RequireOpenable();
+            generation = env.Generation;
+            preflight = !env.Enabled && !env.DiagnosticsPassed;
+        }
+
+        if (preflight)
+        {
+            RunChecks(); // 只做隔离节点预检；不修改防护开关
+        }
+
+        lock (sync)
+        {
+            if (generation != env.Generation)
+            {
+                throw new InvalidOperationException("预检期间环境已变化，本轮已取消，请重新检测");
+            }
+
+            RequireOpenable(nodeDiagnostic: true);
             if (nodeQueue.Count > 0 || nodeActive.Count > 0)
             {
                 throw new InvalidOperationException("正在检测节点，等这一轮测完再点");
@@ -258,7 +287,7 @@ internal sealed partial class GuardCore
 
         try
         {
-            RequireOpenable();
+            RequireOpenable(nodeDiagnostic: true);
         }
         catch (InvalidOperationException error)
         {
@@ -346,7 +375,7 @@ internal sealed partial class GuardCore
         record["steps"] = StepsJson(session);
         int attempt = session.Config["attempt"]?.GetValue<int>() ?? 1; // 第几次测
         string nodeId = session.Config["nodeId"]!.GetValue<string>(); // 节点
-        if (record["state"]!.GetValue<string>() != "passed" && attempt < NodeCheckAttempts && Transient(recordKind, claudePassed))
+        if (nodeAborted is null && record["state"]!.GetValue<string>() != "passed" && attempt < NodeCheckAttempts && Transient(recordKind, claudePassed))
         {
             // 一时的网络问题（握手失败、超时、读不到检测页）不算节点不合格：排到队首重测，最多测 NodeCheckAttempts 次
             nodeQueue.Insert(0, (nodeId, session.Config["name"]!.GetValue<string>()["节点检测：".Length..],
@@ -470,6 +499,7 @@ internal sealed partial class GuardCore
         if (!session.NodeCheck)
         {
             Workspaces.AppendEvent(session.Id, level, text);
+            ChangeFeed.Bump();
         }
     }
 
@@ -482,6 +512,7 @@ internal sealed partial class GuardCore
         if (!session.NodeCheck)
         {
             Workspaces.AppendHistory(session.Id, exit, note);
+            ChangeFeed.Bump();
         }
     }
 

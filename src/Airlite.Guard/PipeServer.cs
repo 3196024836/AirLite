@@ -122,7 +122,12 @@ internal sealed class PipeServer : IDisposable
             }
 
             response["role"] = role.ToString();
-            bool quiet = command is "status" or "browser.state" or "update.status" or "lines.checkStatus" or "cloudflared.status" && response["ok"]?.GetValue<bool>() == true; // 高频轮询不记成功
+            if (!IsReadOnly(command))
+            {
+                ChangeFeed.Bump(); // 改状态的命令做完了：叫醒等 events.wait 的界面（落盘写也会叫，这里兜住只改内存的命令）
+            }
+
+            bool quiet = command is "status" or "browser.state" or "update.status" or "lines.checkStatus" or "cloudflared.status" or "events.wait" && response["ok"]?.GetValue<bool>() == true; // 高频轮询不记成功
             if (!quiet)
             {
                 Log.Write($"管道请求：pid={clientPid} 角色={role} 命令={command} 结果={(response["ok"]?.GetValue<bool>() == true ? "成功" : response["error"])}");
@@ -185,6 +190,18 @@ internal sealed class PipeServer : IDisposable
         {
             case "status":
                 return Ok(core.Status());
+            case "events.wait": // 长等：状态序号离开 since 才返回（最多 waitMs），一次带回首页、账号、反代三份状态，界面不用每秒轮询
+                long seq = ChangeFeed.Wait(request["since"]?.GetValue<long>() ?? 0,
+                    TimeSpan.FromMilliseconds(Math.Clamp(request["waitMs"]?.GetValue<int>() ?? 0, 0, 25_000))); // 先取序号再读状态：读的过程中再变，下次立刻返回
+                JsonObject relayNow = core.Relay.Status(); // 反代状态
+                relayNow["ready"] = core.Readiness();
+                return Ok(new JsonObject
+                {
+                    ["seq"] = seq,
+                    ["status"] = core.Status(),
+                    ["items"] = core.Workspaces.List(),
+                    ["relay"] = relayNow,
+                });
             case "console.attach":
                 return Ok(core.AttachConsole(clientPid)); // 只登记发请求的进程本身
             case "lock-all":
@@ -224,7 +241,7 @@ internal sealed class PipeServer : IDisposable
             case "update.cancel": // 取消下载并删掉 .part
                 return Ok(UpdateFetcher.For(policy.DataDir, devMode, core).Cancel());
             case "cloudflared.start": // 一键：没有就下载并校验 cloudflared，再起免费随机域名隧道（已在跑则重启，地址会变）
-                return Ok(Cloudflared.For(policy.DataDir, devMode).Start(core.Settings.Get()["relayPort"]!.GetValue<int>()));
+                return Ok(core.Relay.StartTunnel(Cloudflared.For(policy.DataDir, devMode)));
             case "cloudflared.status": // 状态；带 since 和 waitMs 时等到状态变化（或超时）才返回，界面不用定时轮询
                 return Ok(Cloudflared.For(policy.DataDir, devMode).WaitChange(request["since"]?.GetValue<long>() ?? -1,
                     TimeSpan.FromMilliseconds(Math.Clamp(request["waitMs"]?.GetValue<int>() ?? 0, 0, 25_000))));
@@ -273,6 +290,8 @@ internal sealed class PipeServer : IDisposable
                 string acked = core.AckWorkspace(Str(request, "id")); // 确认结果
                 core.SyncRelayLines("确认了安全事件"); // 人确认过了，开着反代的账号恢复线路
                 return Ok(new JsonObject { ["message"] = acked });
+            case "protection.set":
+                return Ok(core.SetProtection(request["enabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 enabled")));
             case "check.run":
                 return Ok(core.RunChecks());
             case "claude.recheck":
@@ -282,7 +301,13 @@ internal sealed class PipeServer : IDisposable
             case "settings.get":
                 return Ok(core.Settings.Get());
             case "settings.set":
-                JsonObject saved = core.Settings.Set(request["changes"]?.AsObject() ?? throw new InvalidDataException("缺少 changes")); // 新设置
+                JsonObject settingChanges = request["changes"]?.AsObject() ?? throw new InvalidDataException("缺少 changes"); // 设置变更
+                if (settingChanges.ContainsKey("relayEnabled") || settingChanges.ContainsKey("protectionEnabled"))
+                {
+                    throw new InvalidDataException("请用环境防护或反代开关，不能通过普通设置修改");
+                }
+
+                JsonObject saved = core.Settings.Set(settingChanges); // 新设置
                 core.Relay.Changed(); // 反代开关、端口可能变了
                 core.SyncRelayLines("改了设置");
                 return Ok(saved);
@@ -292,11 +317,6 @@ internal sealed class PipeServer : IDisposable
                 return Ok(relayStatus);
             case "relay.set":
                 bool relayOn = request["enabled"]?.GetValue<bool>() ?? throw new InvalidDataException("缺少 enabled"); // 要开还是关
-                if (relayOn)
-                {
-                    core.RequireRelayReady(); // 只看本机防护（环境闸门、反代程序）；没有账号通过也能开，只是暂时没账号可用（关总是允许）
-                }
-
                 JsonObject relayState = core.Relay.SetEnabled(relayOn); // 反代状态
                 core.SyncRelayLines(relayOn ? "打开反代" : "关闭反代"); // 开：自动开专属线路；关：收掉只开线路的会话
                 return Ok(relayState);
@@ -561,6 +581,13 @@ internal sealed class PipeServer : IDisposable
     /// <param name="data">数据。</param>
     /// <returns>响应。</returns>
     private static JsonObject Ok(JsonObject data) => new() { ["ok"] = true, ["data"] = data };
+
+    /// <summary>只读命令：做完不算状态变化（不叫醒 events.wait，免得界面自己读状态又把自己叫醒）。</summary>
+    /// <param name="command">命令。</param>
+    /// <returns>只读返回 true。</returns>
+    internal static bool IsReadOnly(string? command) => command is null or "status" or "events.wait" or "workspace.list" or "relay.status"
+        or "lines.list" or "lines.checkStatus" or "log.tail" or "audit.tail" or "settings.get" or "vault.list" or "workspace.events"
+        or "browser.state" or "update.status" or "cloudflared.status" or "update.fetch";
 
     /// <summary>失败响应。</summary>
     /// <param name="error">原因。</param>

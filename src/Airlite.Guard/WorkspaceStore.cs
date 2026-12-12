@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -550,9 +550,45 @@ internal sealed class WorkspaceStore
             "same-asn" => exit.Asn,
             _ => exit.Country,
         }; // 实际值
-        return want is not null && string.Equals(want, got, StringComparison.OrdinalIgnoreCase)
-            ? null
-            : $"出口不符合策略 {policy}：期望 {want ?? "未知"}，实际 {got ?? "未知"}（IP {exit.Ip}）";
+        if (!string.IsNullOrWhiteSpace(want) && string.Equals(want, got, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        // 节点检测只验证本次线路；账号还必须匹配原绑定。
+        string field = policy switch { "fixed-ip" => "固定 IP", "same-asn" => "运营商 ASN", _ => "国家或地区" };
+        string actual = string.IsNullOrWhiteSpace(got) ? "未知" : got; // 本次结果
+        string bound = string.IsNullOrWhiteSpace(want) ? "未知" : want; // 已绑定值
+        string ip = policy == "fixed-ip" ? "" : $"（IP {exit.Ip}）"; // 非 IP 策略补充本次 IP
+        return $"节点可连通，但账号要求的{field}不匹配：绑定 {bound}，实际 {actual}{ip}。已停止，未改绑。";
+    }
+
+    /// <summary>进入时出口核对的结论。</summary>
+    internal enum ExitVerdict
+    {
+        /// <summary>还没绑定出口：Claude 检测通过后绑定。</summary>
+        FirstBind,
+
+        /// <summary>符合绑定。</summary>
+        Pass,
+
+        /// <summary>与原策略不符：锁定并保留原绑定。</summary>
+        Lock,
+    }
+
+    /// <summary>首次检测可以建立绑定，已有绑定只能按账号选择的策略核对。</summary>
+    /// <param name="workspace">工作区配置。</param>
+    /// <param name="exit">这次核对到的出口。</param>
+    /// <returns>结论和说明（Pass / FirstBind 说明为 null）。</returns>
+    internal static (ExitVerdict Verdict, string? Note) DecideExit(JsonObject workspace, ExitInfo exit)
+    {
+        if (workspace["expectedExit"] is not JsonObject expected)
+        {
+            return (ExitVerdict.FirstBind, null);
+        }
+
+        string? mismatch = CheckPolicy(workspace, exit); // 按原策略比
+        return mismatch is null ? (ExitVerdict.Pass, null) : (ExitVerdict.Lock, mismatch);
     }
 
     /// <summary>旧版（阶段 2）配置补齐阶段 3 字段。</summary>

@@ -46,8 +46,9 @@ internal static class Quota
     /// <param name="account">relay.status 里的 Claude 账号。</param>
     /// <param name="q">额度；没有为 null。</param>
     /// <param name="named">显示邮箱和供额度状态（详情页、反代页，或一张卡上绑了多个 Claude 账号时）；账号卡片只显示用量和重置时间，问题交给红色「!」。</param>
+    /// <param name="compact">紧凑（账号卡）：每个窗口一行细条，重置时间放悬停提示。</param>
     /// <returns>一块。</returns>
-    public static StackPanel Block(JsonObject account, JsonObject? q, bool named)
+    public static StackPanel Block(JsonObject account, JsonObject? q, bool named, bool compact = false)
     {
         StackPanel box = new(); // 一块
         string email = account.S("email").Length > 0 ? account.S("email") : account.S("name"); // 邮箱
@@ -73,7 +74,7 @@ internal static class Quota
         System.Windows.Controls.Primitives.UniformGrid bars = new() { Columns = 1, Margin = new Thickness(-UsageGap / 2, 0, -UsageGap / 2, 0) }; // 用量条
         bars.SizeChanged += (_, e) =>
         {
-            if (e.WidthChanged)
+            if (e.WidthChanged && !compact)
             {
                 bars.Columns = Math.Clamp((int)(e.NewSize.Width / (UsageMin + UsageGap)), 1, Windows.Length); // 每格 = 条宽 + 两侧各半个空隙
             }
@@ -82,10 +83,12 @@ internal static class Quota
         {
             JsonObject? window = q.O(key); // 这一窗口
             double? percent = window?["percent"] is JsonValue v && v.TryGetValue(out double p) ? p : null; // 百分比
-            string reset = window.S("resetsAt"); // 重置时间
-            FrameworkElement bar = Kit.Usage(label, percent, reset.Length > 0 ? UsageWords.Reset(reset) : " ", $"{account.S("name")}/{key}"); // 没有重置时间也占一行，卡片等高
+            string reset = window.S("resetsAt").Length > 0 ? UsageWords.Reset(window.S("resetsAt")) : " "; // 重置时间（没有也占一行，卡片等高）
+            string slot = $"{account.S("name")}/{key}"; // 稳定键
+            FrameworkElement bar = compact ? Kit.UsageLine(label, percent, reset, slot) : Kit.Usage(label, percent, reset, slot); // 一条
             bar.Margin = new Thickness(UsageGap / 2, bar.Margin.Top, UsageGap / 2, bar.Margin.Bottom);
             bars.Children.Add(bar);
+            if (compact) break; // 账号卡仅显示 5 小时，两个窗口的详情都在账号页
         }
 
         box.Children.Add(bars);

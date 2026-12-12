@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -50,6 +50,8 @@ Check("检测站 IP ≠ 通用出口：通过并注明另一个落地", p == tru
     && items.First(i => i!["id"]!.GetValue<string>() == "ip")!["evidence"]!.GetValue<string>().Contains("198.51.100.1"));
 
 ZoneTests.Run(Check);
+LeaseTests.Run(Check);
+RelayRetryTests.Run(Check);
 
 // 每个坏值都单独判不通过
 foreach ((string key, string bad) in new[] { ("region", "restricted"), ("dns", "leak"), ("webrtc", "leak"), ("claude", "blocked"), ("timezone", "bad") })
@@ -684,6 +686,20 @@ using (DohResolver loose = new([], allowLocal: true))
     bool monotonic = Enumerable.Range(1, 200).All(n => EnvGate.Backoff(n) <= EnvGate.Backoff(n + 1)
         && EnvGate.Backoff(n) >= EnvGate.MinBackoffMs && EnvGate.Backoff(n) <= EnvGate.MaxBackoffMs); // 退避单调且有界
     Check("环境闸门：退避 5s 起、单调不减、60s 封顶", monotonic && EnvGate.Backoff(1) == 5000 && EnvGate.Backoff(3) == 20000 && EnvGate.Backoff(int.MaxValue) == 60000);
+    // 任意时点关闭，旧结果、普通重检、网络变化都不能再放行；重新打开要求新一轮通过。
+    EnvGate switched = new(); // 防护状态机
+    long stale = switched.Begin(); // 旧一轮检测
+    switched.SetEnabled(false);
+    switched.Invalidate("换网", DateTime.Now);
+    bool gateBlocked = switched.Report(stale, true, "", DateTime.Now).RecheckMs is null && !switched.Passed;
+    long diagnostic = switched.Begin(); // 关着时普通检测
+    switched.Report(diagnostic, true, "", DateTime.Now);
+    gateBlocked &= switched.State == "off";
+    switched.SetEnabled(true);
+    switched.Report(diagnostic, true, "", DateTime.Now);
+    gateBlocked &= !switched.Passed;
+    switched.Report(switched.Begin(), true, "", DateTime.Now);
+    Check("防护开关：关闭、换网、过期回包和重新开启，只有新检测可解锁", gateBlocked && switched.Passed);
     EnvGate fresh = new(); // 刚启动
     Check("环境闸门：刚启动是 checking，不算通过", fresh.State == "checking" && !fresh.Passed);
 }
@@ -1237,7 +1253,8 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
         catch (Exception error)
         {
             string text = GuardCore.ProbeErrorText(error); // 白话原因
-            if (text != $"出口查询返回 {code}")
+            string hint = code is 502 or 503 or 504 ? "，暂时无法核对出口，请用原线路重试" : ""; // 临时网关错误要给出重试建议
+            if (text != $"出口查询返回 {code}{hint}")
             {
                 wrong.Add($"{code}：{text}");
             }
@@ -1246,7 +1263,7 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
 
     proxy.Stop();
     serving.Wait(2000);
-    Check($"出口端点回 4xx/5xx：原因写“出口查询返回 N”，不说成线路中断（{string.Join("；", wrong)}）", wrong.Count == 0);
+    Check($"出口端点回 4xx/5xx：明确状态码，502/503/504 提示原线路重试，不说成线路中断（{string.Join("；", wrong)}）", wrong.Count == 0);
 }
 
 // 等 Mihomo 开始监听：电脑忙时它要好几秒才监听，不能 5 秒就判失败；它已经退出了就马上报错，不白等到上限
@@ -1298,6 +1315,94 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
     }
 
     Check($"等 Mihomo 监听：进程已退出就马上报错，不等到上限（{dead}）", dead == "ok");
+}
+
+// 账号出口必须遵守所选策略；同国家也不能覆盖固定 IP 或 ASN。
+{
+    Random rng = new(70); // 固定种子，可复现
+    string[] countries = ["US", "JP", "SG", "DE", "us", ""]; // 含大小写、空
+    string[] policies = ["fixed-ip", "same-asn", "same-country"];
+    int bad = 0; // 反例数
+    string? example = null; // 第一个反例
+    for (int i = 0; i < 5000; i++)
+    {
+        string boundCountry = countries[rng.Next(countries.Length)]; // 绑定的国家
+        string? nowCountry = rng.Next(8) == 0 ? null : countries[rng.Next(countries.Length)]; // 这次的国家（偶尔查不到）
+        string boundIp = $"203.0.113.{rng.Next(1, 4)}", nowIp = $"203.0.113.{rng.Next(1, 4)}"; // IP（经常相同）
+        string boundAsn = $"AS{rng.Next(1, 3)}", nowAsn = $"AS{rng.Next(1, 3)}"; // ASN
+        string policy = policies[rng.Next(policies.Length)]; // 策略
+        JsonObject ws = new()
+        {
+            ["exitPolicy"] = policy,
+            ["expectedExit"] = new JsonObject { ["ip"] = boundIp, ["country"] = boundCountry.Length == 0 ? null : boundCountry, ["asn"] = boundAsn },
+        };
+        ExitInfo exit = new(nowIp, nowCountry, nowAsn, "test"); // 这次出口
+        (WorkspaceStore.ExitVerdict verdict, string? note) = WorkspaceStore.DecideExit(ws, exit);
+        bool sameCountry = boundCountry.Length > 0 && !string.IsNullOrEmpty(nowCountry) && string.Equals(boundCountry, nowCountry, StringComparison.OrdinalIgnoreCase); // 国家没变
+        bool policyOk = policy switch
+        {
+            "fixed-ip" => boundIp == nowIp,
+            "same-asn" => boundAsn == nowAsn,
+            _ => sameCountry,
+        }; // 独立参考模型
+        WorkspaceStore.ExitVerdict want = policyOk ? WorkspaceStore.ExitVerdict.Pass : WorkspaceStore.ExitVerdict.Lock; // 预期
+        bool ok = verdict == want && (policyOk ? note is null : note is not null && note.Contains(nowIp))
+            && ws["expectedExit"]!["ip"]!.GetValue<string>() == boundIp;
+        if (!ok)
+        {
+            bad++;
+            example ??= $"{policy} 绑定 {boundIp}/{boundCountry}/{boundAsn} → 实际 {nowIp}/{nowCountry}/{nowAsn}：得到 {verdict}，应为 {want}";
+        }
+    }
+
+    Check($"出口策略：5000 组随机出口，不符合策略必锁、原绑定不变（反例 {bad}：{example}）", bad == 0);
+    JsonObject fresh = new() { ["exitPolicy"] = "fixed-ip" }; // 没绑定
+    Check("出口轮换：没绑定 = 第一次进入", WorkspaceStore.DecideExit(fresh, new("203.0.113.1", "US", "AS1", "t")).Verdict == WorkspaceStore.ExitVerdict.FirstBind);
+    JsonObject fixedIp = new()
+    {
+        ["exitPolicy"] = "fixed-ip",
+        ["expectedExit"] = new JsonObject { ["ip"] = "203.0.113.1", ["country"] = "US", ["asn"] = "AS1" },
+    }; // 同一国家、同一节点，实际出口变动
+    var changed = WorkspaceStore.DecideExit(fixedIp, new("203.0.113.2", "US", "AS2", "t")); // 实际判定
+    Check("固定出口：节点通不等于账号出口一致，报告两端 IP，拒绝自动改绑",
+        changed.Verdict == WorkspaceStore.ExitVerdict.Lock && changed.Note is { } detail
+        && detail.Contains("203.0.113.1") && detail.Contains("203.0.113.2") && detail.Contains("未改绑"));
+}
+
+// 0.7.0 节点检测并发：按核数、内存算，夹在 [2, 上限]，跟账号视图槽位无关。
+{
+    bool all = true; // 全部成立
+    for (int cores = 1; cores <= 64; cores++)
+    {
+        foreach (long gb in new long[] { 0, 2, 4, 8, 16, 32, 64 })
+        {
+            int n = GuardCore.NodeCheckParallelFor(cores, gb << 30); // 并发数
+            all &= n >= 2 && n <= GuardCore.NodeCheckParallelMax && n <= Math.Max(2, Math.Min(cores / 2, gb == 0 ? 2 : gb / 2));
+        }
+    }
+
+    Check("节点检测并发：始终在 [2, 上限]", all);
+    Check("节点检测并发：16 核 32 GB 同时测 6 个", GuardCore.NodeCheckParallelFor(16, 32L << 30) == 6);
+    Check("节点检测并发：4 核 8 GB 同时测 2 个", GuardCore.NodeCheckParallelFor(4, 8L << 30) == 2);
+    Check($"节点检测并发：本机读得到内存（{GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >> 30} GB）", GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > 1L << 30);
+}
+
+// 0.7：状态变化序号（events.wait）——界面不再每秒轮询，靠它叫醒。
+{
+    long start = ChangeFeed.Seq; // 当前序号
+    Check("变化序号：since 不等于当前序号时立刻返回", ChangeFeed.Wait(start - 1, TimeSpan.FromSeconds(5)) == start);
+    System.Diagnostics.Stopwatch idle = System.Diagnostics.Stopwatch.StartNew(); // 没变化时的等待
+    long same = ChangeFeed.Wait(start, TimeSpan.FromMilliseconds(300)); // 没人改：等满超时
+    Check($"变化序号：没变化时等满超时（{idle.ElapsedMilliseconds} ms）", same == start && idle.ElapsedMilliseconds >= 250);
+    System.Diagnostics.Stopwatch woke = System.Diagnostics.Stopwatch.StartNew(); // 被叫醒的耗时
+    using Timer bump = new(_ => ChangeFeed.Bump(), null, 100, Timeout.Infinite); // 100 ms 后有变化
+    long moved = ChangeFeed.Wait(start, TimeSpan.FromSeconds(10)); // 等变化
+    Check($"变化序号：有变化立刻叫醒（{woke.ElapsedMilliseconds} ms，不等满 10 s）", moved > start && woke.ElapsedMilliseconds < 2000);
+    string[] mutating = ["protection.set", "lock-all", "relay.set", "workspace.enable", "workspace.update", "workspace.create", "workspace.open", "workspace.close",
+        "workspace.lock", "workspace.ack", "check.run", "repair", "claude.recheck", "lines.check", "lines.import", "lines.refresh", "settings.set", "ack",
+        "vault.put", "vault.delete", "residential.import", "cloudflared.start", "update.start"]; // 改状态的命令
+    Check("变化序号：改状态的命令都不算只读（做完会叫醒界面）", mutating.All(c => !PipeServer.IsReadOnly(c)));
+    Check("变化序号：界面读状态的命令是只读（不会自己叫醒自己）", new[] { "events.wait", "status", "workspace.list", "relay.status" }.All(PipeServer.IsReadOnly));
 }
 
 Console.WriteLine($"通过 {passed}，失败 {failed}");

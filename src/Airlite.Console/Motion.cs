@@ -82,7 +82,7 @@ internal static class Motion
     public const int Base = 180;
 
     /// <summary>页面进出 220ms。</summary>
-    public const int Page = 220;
+    public const int Page = 240;
 
     /// <summary>状态变化 320ms。</summary>
     public const int State = 320;
@@ -118,7 +118,7 @@ internal static class Motion
     public const int SpinSmall = 800;
 
     /// <summary>ease-out。</summary>
-    public static readonly Bezier Out = new(.2, .7, .2, 1);
+    public static readonly Bezier Out = new(.2, .8, .2, 1);
 
     /// <summary>ease-io（开门）。</summary>
     public static readonly Bezier InOut = new(.65, 0, .35, 1);
