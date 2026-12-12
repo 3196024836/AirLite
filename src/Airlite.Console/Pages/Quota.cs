@@ -13,6 +13,12 @@ internal static class Quota
     /// <summary>两个额度窗口：键、显示名。</summary>
     private static readonly (string Key, string Label)[] Windows = [("fiveHour", "5 小时"), ("sevenDay", "7 天")]; // 窗口
 
+    /// <summary>一条用量条最窄多宽（卡片里放得下两条才并排）。</summary>
+    private const double UsageMin = 260;
+
+    /// <summary>两条用量条并排时中间的空隙（比卡片间距宽，免得左条的百分比和右条标题挤在一起）。</summary>
+    private const double UsageGap = 32;
+
     /// <summary>工作区 id → 额度条目。</summary>
     private static Dictionary<string, List<JsonObject>> byWorkspace = []; // 缓存
 
@@ -63,13 +69,26 @@ internal static class Quota
             box.Children.Add(title);
         }
 
+        // 两条用量条：卡片宽到放得下两条（每条不窄于 UsageMin）就左右并排，免得宽屏上一条拉满整张卡、右边全是空白
+        System.Windows.Controls.Primitives.UniformGrid bars = new() { Columns = 1, Margin = new Thickness(-UsageGap / 2, 0, -UsageGap / 2, 0) }; // 用量条
+        bars.SizeChanged += (_, e) =>
+        {
+            if (e.WidthChanged)
+            {
+                bars.Columns = Math.Clamp((int)(e.NewSize.Width / (UsageMin + UsageGap)), 1, Windows.Length); // 每格 = 条宽 + 两侧各半个空隙
+            }
+        };
         foreach ((string key, string label) in Windows)
         {
             JsonObject? window = q.O(key); // 这一窗口
             double? percent = window?["percent"] is JsonValue v && v.TryGetValue(out double p) ? p : null; // 百分比
             string reset = window.S("resetsAt"); // 重置时间
-            box.Children.Add(Kit.Usage(label, percent, reset.Length > 0 ? UsageWords.Reset(reset) : " ", $"{account.S("name")}/{key}")); // 没有重置时间也占一行，卡片等高
+            FrameworkElement bar = Kit.Usage(label, percent, reset.Length > 0 ? UsageWords.Reset(reset) : " ", $"{account.S("name")}/{key}"); // 没有重置时间也占一行，卡片等高
+            bar.Margin = new Thickness(UsageGap / 2, bar.Margin.Top, UsageGap / 2, bar.Margin.Bottom);
+            bars.Children.Add(bar);
         }
+
+        box.Children.Add(bars);
 
         if (q.S("error").Length > 0)
         {

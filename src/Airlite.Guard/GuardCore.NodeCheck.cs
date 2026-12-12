@@ -12,8 +12,11 @@ namespace Airlite.Guard;
 /// </summary>
 internal sealed partial class GuardCore
 {
-    /// <summary>同时检测的节点数（每个要占一个视图槽位、一个 Mihomo 和一个浏览器内核）。</summary>
-    internal const int NodeCheckParallel = 2;
+    /// <summary>同时检测的节点数上限（每个要占一个视图槽位、一个 Mihomo 和一个浏览器内核）。</summary>
+    internal const int NodeCheckParallelMax = 2;
+
+    /// <summary>实际同时检测的节点数：不超过本机能开的工作区数（只有 1 个视图槽位时一次只测 1 个，免得第二个反复开不了）。</summary>
+    private int NodeCheckParallel => Math.Min(NodeCheckParallelMax, MaxParallel);
 
     /// <summary>槽位被占满时多久再试（毫秒）。</summary>
     private const int NodeCheckRetryMs = 10_000;
@@ -29,6 +32,9 @@ internal sealed partial class GuardCore
 
     /// <summary>正在测的检测会话 id → 节点 id，受 sync 保护（链式住宅要等前置节点测完才开始）。</summary>
     private readonly Dictionary<string, string> nodeActiveNodes = [];
+
+    /// <summary>已经测完、还在收尾（等浏览器退出、删临时目录）的检测会话 id：它们的目录不算“上次没删干净”。</summary>
+    private readonly HashSet<string> nodeCleaning = [];
 
     /// <summary>本轮节点总数、已测完数、合格数，受 sync 保护。</summary>
     private int nodeTotal, nodeDone, nodePassed;
@@ -408,6 +414,7 @@ internal sealed partial class GuardCore
     {
         nodeActive.Remove(session.Id);
         nodeActiveNodes.Remove(session.Id);
+        nodeCleaning.Add(session.Id);
         ThreadPool.QueueUserWorkItem(_ =>
         {
             Task closing; // 浏览器收尾任务
@@ -424,6 +431,10 @@ internal sealed partial class GuardCore
             }
 
             DeleteDirRetry(SessionDir(session)); // 每个检测会话的目录各不相同，和新开的会话互不干扰
+            lock (sync)
+            {
+                nodeCleaning.Remove(session.Id);
+            }
         });
     }
 
@@ -474,7 +485,8 @@ internal sealed partial class GuardCore
         }
     }
 
-    /// <summary>删掉上次没删干净的检测目录（调用方持有 sync，且没有检测在跑）。</summary>
+    /// <summary>删掉上次没删干净的检测目录（调用方持有 sync，且没有检测在跑）。
+    /// 上一轮最后一个会话可能还在收尾（浏览器内核正在退出、文件还占着）：它的目录由它自己的收尾删，这里跳过，不去抢。</summary>
     private void DeleteStaleNodeDirs()
     {
         if (!Directory.Exists(NodeCheckRoot))
@@ -482,7 +494,7 @@ internal sealed partial class GuardCore
             return;
         }
 
-        foreach (string dir in Directory.GetDirectories(NodeCheckRoot))
+        foreach (string dir in Directory.GetDirectories(NodeCheckRoot).Where(d => !nodeCleaning.Contains(Path.GetFileName(d))))
         {
             DeleteDirRetry(dir, patienceMs: 0);
         }

@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -46,7 +46,7 @@ internal static class Cli
                 "lock" => Call(args, new JsonObject { ["cmd"] = "lock-all" }),
                 "ack" => Call(args, new JsonObject { ["cmd"] = "ack" }),
                 "repair" => Call(args, new JsonObject { ["cmd"] = "repair" }),
-                "raw" => Call(args, JsonNode.Parse(args[1])!.AsObject()),
+                "raw" => Call(args, JsonNode.Parse(args[1] == "-" ? new StreamReader(Console.OpenStandardInput(), System.Text.Encoding.UTF8).ReadToEnd() : args[1])!.AsObject()), // "-"：从标准输入读（带机密的请求不进命令行）
                 "net-selftest" => NetSelfTest(args),
                 _ => throw new ArgumentException($"未知命令：{command}"),
             }; // 结果

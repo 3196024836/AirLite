@@ -47,10 +47,10 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     private const int WatchdogIntervalMs = 250; // 看门线程检查间隔
     private const int RuleFreshMs = 3_000; // 规则核对结果有效期（超过不续租）
     private const int ProbeIntervalMs = 2_000; // 出口快速探测间隔
-    private const int ProbeTimeoutMs = 3_000; // 快速探测超时
     private const int ProbeFailLimit = 2; // 连续失败几次锁定
-    private const int ProbeFailLimitChecking = 4; // Claude 检测中连续失败几次锁定：检测页本身在占这条线路，慢节点 3 秒内常回不来（浏览器仍只能走本线路，不会直连）
+    private const int ProbeFailLimitChecking = 4; // Claude 检测中连续失败几次锁定：检测页本身在占这条线路，探测更容易超时（浏览器仍只能走本线路，不会直连）
     private const int VerifyTimeoutMs = 8_000; // 验收时每个端点的超时
+    internal const int MihomoListenTimeoutMs = 15_000; // 等 Mihomo 开始监听的上限：电脑忙时它要好几秒；真起不来会先退出，不用等满
     private const int GracefulCloseMs = 10_000; // 等浏览器正常退出的上限，超时强杀
     private const int SharedMaxParallel = 8; // 没配路径视图时最多同时打开的工作区数
     private const string RawId = "test"; // 阶段 1 测试入口用的会话 id
@@ -295,6 +295,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         Task previous; // 上一次关闭的收尾
         lock (sync)
         {
+            RequireEnvironmentLocked(); // 先看闸门：环境没过就当场拒绝，不先等上一个浏览器收尾（等完时自动重检可能已经过了，拒绝就变成了放行）
             previous = closingTasks.GetValueOrDefault(id) ?? Task.CompletedTask;
         }
 
@@ -1433,7 +1434,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             VerifyBinary(mihomo);
             string runDir = Path.Combine(SessionDir(session), "mihomo"); // Mihomo 工作目录
             Directory.CreateDirectory(runDir);
-
+            int mihomoPid; // 本次 Mihomo 进程
             lock (sync)
             {
                 if (!IsCurrent(session, generation))
@@ -1459,13 +1460,14 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
                     new Dictionary<string, string> { [MihomoConfig.EnvName] = encoded },
                     Path.Combine(runDir, "mihomo.log")); // Mihomo 自己的告警（拨号失败等）留在工作目录，出口核对失败时可查；口令走环境变量不进日志
                 opened.Processes.Add((ProgramRole.Mihomo, pid));
+                mihomoPid = pid;
                 Log.Write($"启动 Mihomo：{session.Id} pid={pid} {mihomo.Path} 入口 127.0.0.1:{session.Port} 节点 {NodeDef.RedactedSummary(node)} → {address} 网卡 {nic?.Name ?? "（不绑定）"}");
             }
 
-            WaitForListener(session.Port, 5_000);
+            WaitForListener(session.Port, MihomoListenTimeoutMs, mihomoPid);
             if (session.RelayPort != 0)
             {
-                WaitForListener(session.RelayPort, 5_000);
+                WaitForListener(session.RelayPort, MihomoListenTimeoutMs, mihomoPid);
             }
 
             if (!Step("line", "ok", $"节点 {address}"))
@@ -1585,6 +1587,12 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         }
         catch (Exception error)
         {
+            Log.Write($"工作区 {session.Id} 检测出错的原文：{ErrorChain(error)}"); // 给人看的原因是白话归类，原文留在日志里查根因
+            if (MihomoWarnings(session) is { Length: > 0 } warnings)
+            {
+                Log.Write($"工作区 {session.Id} Mihomo 最近的告警：{warnings}"); // 502 之类是 Mihomo 拨号失败的结果，真正原因只在它自己的日志里，下次启动会被覆盖
+            }
+
             lock (sync)
             {
                 if (!IsCurrent(session, generation))
@@ -1688,7 +1696,7 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
             bool failed = false; // 本轮是否失败
             try
             {
-                ExitInfo probe = session.Checker!.Probe(TimeSpan.FromMilliseconds(ProbeTimeoutMs)); // 快速探测
+                ExitInfo probe = session.Checker!.Probe(); // 快速探测（超时按本线路实测延迟定）
                 ExitInfo? full = fullDue && probe.Ip == session.Exit?.Ip
                     ? session.Checker.Full(TimeSpan.FromMilliseconds(VerifyTimeoutMs))
                     : null; // 完整核对
@@ -2318,11 +2326,17 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     /// <summary>等 Mihomo 入口开始监听。</summary>
     /// <param name="port">端口。</param>
     /// <param name="timeoutMs">超时。</param>
-    private static void WaitForListener(ushort port, int timeoutMs)
+    /// <param name="pid">Mihomo 进程 id：它先退出了就不再等。</param>
+    internal static void WaitForListener(ushort port, int timeoutMs, int pid)
     {
         long deadline = Environment.TickCount64 + timeoutMs; // 截止
         while (Environment.TickCount64 < deadline)
         {
+            if (HasExited(pid))
+            {
+                throw new InvalidOperationException($"Mihomo 启动后没开始监听就退出了（入口 {port}）");
+            }
+
             try
             {
                 using TcpClient client = new(); // 试连
@@ -2336,6 +2350,26 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
         }
 
         throw new TimeoutException($"Mihomo 入口 {port} 在 {timeoutMs} ms 内没有开始监听");
+    }
+
+    /// <summary>进程是否已经退出（查不到也算退出；没权限查时当它还在）。</summary>
+    /// <param name="pid">进程 id。</param>
+    /// <returns>是否已退出。</returns>
+    private static bool HasExited(int pid)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(pid); // 进程
+            return process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>挑一个空闲的视图槽位（正在关闭、浏览器还在写盘的会话也占着槽位）。调用方持有 sync。</summary>
@@ -2378,10 +2412,55 @@ internal sealed partial class GuardCore : IDisposable, IRelayHost
     private static string RandomToken(int length) =>
         RandomNumberGenerator.GetString("abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789", length);
 
+    /// <summary>异常链原文（类型 + 打码后的消息，逐层 InnerException），只进日志。</summary>
+    /// <param name="error">异常。</param>
+    /// <returns>一行文字。</returns>
+    private static string ErrorChain(Exception error)
+    {
+        List<string> parts = []; // 每层一段
+        for (Exception? e = error; e is not null && parts.Count < 5; e = e.InnerException)
+        {
+            string extra = e switch
+            {
+                HttpRequestException http => $" [{http.HttpRequestError}]",
+                System.Net.Sockets.SocketException socket => $" [{socket.SocketErrorCode}]",
+                _ => "",
+            }; // 分类码
+            parts.Add($"{e.GetType().Name}{extra}: {Log.Redact(e.Message)}");
+        }
+
+        return string.Join(" ← ", parts);
+    }
+
+    /// <summary>工作区 Mihomo 日志里最近几条告警/错误（脱敏），没有就返回空串。</summary>
+    /// <param name="session">会话。</param>
+    /// <returns>用 " | " 连起来的告警。</returns>
+    private string MihomoWarnings(Session session)
+    {
+        try
+        {
+            string path = Path.Combine(SessionDir(session), "mihomo", "mihomo.log"); // Mihomo 输出
+            using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); // Mihomo 还开着它
+            using StreamReader reader = new(stream);
+            string[] lines = reader.ReadToEnd().Split('\n')
+                .Where(line => line.Contains("level=warning", StringComparison.Ordinal) || line.Contains("level=error", StringComparison.Ordinal))
+                .TakeLast(3).Select(line => Log.Redact(line.Trim())).ToArray(); // 最近几条
+            return string.Join(" | ", lines);
+        }
+        catch (IOException)
+        {
+            return "";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "";
+        }
+    }
+
     /// <summary>出口探测失败的白话原因（锁定原因给人看）。</summary>
     /// <param name="error">探测异常。</param>
     /// <returns>白话原因。</returns>
-    private static string ProbeErrorText(Exception error) => error switch
+    internal static string ProbeErrorText(Exception error) => error switch
     {
         OperationCanceledException or TimeoutException => "超时没有回应",
         HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError } => "连不上",

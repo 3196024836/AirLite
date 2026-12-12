@@ -1,4 +1,5 @@
 ﻿using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -1157,6 +1158,146 @@ MigrateApplyTests.Run(Check); // 从旧版导入：跳过订阅、跳过线路�
     {
         Directory.Delete(atomicDir, recursive: true);
     }
+}
+
+// 属性：探测超时按实测延迟定。根因：每次探测都新建隧道，慢节点（实测 2–3 秒）在固定 3 秒超时下连续超时被误判“节点不通”。
+{
+    Random latencyRandom = new(23); // 固定种子
+    int bad = 0; // 违反次数
+    string? first = null; // 首个反例
+    for (int i = 0; i < 5000; i++)
+    {
+        long slowest = latencyRandom.Next(0, 20_000); // 最慢一次成功查询
+        long slower = slowest + latencyRandom.Next(0, 5_000); // 更慢的线路
+        int timeout = ExitChecker.ProbeTimeoutFor(slowest), timeoutSlower = ExitChecker.ProbeTimeoutFor(slower); // 超时
+        bool ok = timeout >= ExitChecker.ProbeTimeoutMinMs && timeout <= ExitChecker.ProbeTimeoutMaxMs // 有上下限
+            && timeoutSlower >= timeout // 越慢给得越多
+            && (slowest * 2 > ExitChecker.ProbeTimeoutMaxMs || timeout >= slowest * 2); // 能回来的线路至少留 2 倍余量
+        if (!ok)
+        {
+            bad++;
+            first ??= $"最慢 {slowest} ms → 超时 {timeout} ms";
+        }
+    }
+
+    Check($"属性：5000 组随机延迟，探测超时在 3–12 秒内、随延迟不减、对 6 秒内能回来的线路至少留 2 倍余量（违反 {bad}，首个 {first}）", bad == 0);
+}
+
+// 出口端点回非 2xx：原因要说“出口查询返回 N”。根因：抛异常时没带状态码，白话归类认不出，说成了“请求没发出去（节点线路中断）”。
+{
+    System.Net.Sockets.TcpListener proxy = new(System.Net.IPAddress.Loopback, 0); // 假入口：对任何请求回指定状态码
+    proxy.Start();
+    int status = 0; // 本次要回的状态码
+    Task serving = Task.Run(() =>
+    {
+        while (true)
+        {
+            System.Net.Sockets.TcpClient client; // 一个连接
+            try
+            {
+                client = proxy.AcceptTcpClient();
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                return; // 停了
+            }
+
+            using (client)
+            {
+                System.Net.Sockets.NetworkStream stream = client.GetStream(); // 流
+                byte[] buffer = new byte[4096]; // 读请求头
+                int read = 0; // 已读
+                while (read < buffer.Length && !Encoding.ASCII.GetString(buffer, 0, read).Contains("\r\n\r\n"))
+                {
+                    int n = stream.Read(buffer, read, buffer.Length - read); // 本次
+                    if (n == 0)
+                    {
+                        break;
+                    }
+
+                    read += n;
+                }
+
+                byte[] reply = Encoding.ASCII.GetBytes($"HTTP/1.1 {Volatile.Read(ref status)} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); // 应答
+                stream.Write(reply);
+            }
+        }
+    });
+    ushort port = (ushort)((System.Net.IPEndPoint)proxy.LocalEndpoint).Port; // 假入口端口
+    using ExitChecker checker = new(port, "u", "p", [new ExitEndpoint("cf-trace", "http://exit.invalid/cdn-cgi/trace"), new ExitEndpoint("ipinfo", "http://exit.invalid/json")]);
+    List<string> wrong = []; // 说错的
+    foreach (int code in new[] { 400, 403, 404, 429, 500, 502, 503, 504 })
+    {
+        Volatile.Write(ref status, code);
+        try
+        {
+            checker.Probe(TimeSpan.FromSeconds(5));
+            wrong.Add($"{code}：没报错");
+        }
+        catch (Exception error)
+        {
+            string text = GuardCore.ProbeErrorText(error); // 白话原因
+            if (text != $"出口查询返回 {code}")
+            {
+                wrong.Add($"{code}：{text}");
+            }
+        }
+    }
+
+    proxy.Stop();
+    serving.Wait(2000);
+    Check($"出口端点回 4xx/5xx：原因写“出口查询返回 N”，不说成线路中断（{string.Join("；", wrong)}）", wrong.Count == 0);
+}
+
+// 等 Mihomo 开始监听：电脑忙时它要好几秒才监听，不能 5 秒就判失败；它已经退出了就马上报错，不白等到上限
+{
+    static ushort FreePort()
+    {
+        System.Net.Sockets.TcpListener probe = new(System.Net.IPAddress.Loopback, 0); // 借一个空闲端口
+        probe.Start();
+        ushort free = (ushort)((System.Net.IPEndPoint)probe.LocalEndpoint).Port; // 端口
+        probe.Stop();
+        return free;
+    }
+
+    ushort latePort = FreePort(); // 8 秒后才开始监听
+    System.Net.Sockets.TcpListener late = new(System.Net.IPAddress.Loopback, latePort); // 慢启动的“Mihomo”
+    Task opening = Task.Delay(8000).ContinueWith(_ => late.Start());
+    Stopwatch waited = Stopwatch.StartNew(); // 用时
+    string slow; // 结果
+    try
+    {
+        GuardCore.WaitForListener(latePort, GuardCore.MihomoListenTimeoutMs, Environment.ProcessId);
+        slow = $"等到了，{waited.ElapsedMilliseconds} ms";
+    }
+    catch (Exception error)
+    {
+        slow = $"{error.GetType().Name}：{error.Message}";
+    }
+
+    opening.Wait();
+    late.Stop();
+    Check($"等 Mihomo 监听：8 秒后才开始监听也等得到（{slow}）", slow.StartsWith("等到了", StringComparison.Ordinal));
+
+    using Process gone = Process.Start(new ProcessStartInfo("cmd.exe", "/c exit 3") { CreateNoWindow = true, UseShellExecute = false })!; // 已退出的“Mihomo”
+    gone.WaitForExit();
+    waited.Restart();
+    string dead; // 结果
+    try
+    {
+        GuardCore.WaitForListener(FreePort(), GuardCore.MihomoListenTimeoutMs, gone.Id);
+        dead = "没报错";
+    }
+    catch (InvalidOperationException)
+    {
+        dead = waited.ElapsedMilliseconds < 3000 ? "ok" : $"报错但等了 {waited.ElapsedMilliseconds} ms";
+    }
+    catch (Exception error)
+    {
+        dead = $"{error.GetType().Name}，等了 {waited.ElapsedMilliseconds} ms";
+    }
+
+    Check($"等 Mihomo 监听：进程已退出就马上报错，不等到上限（{dead}）", dead == "ok");
 }
 
 Console.WriteLine($"通过 {passed}，失败 {failed}");

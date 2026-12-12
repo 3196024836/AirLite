@@ -79,7 +79,7 @@ internal sealed partial class GuardCore
         });
 
         JsonArray accounts = []; // 每个账号
-        HashSet<string> qualified = []; // 合格节点（有账号在它上面过了 Claude 检测）
+        HashSet<string> qualified = nodes.OfType<JsonObject>().Where(IsQualifiedNode).Select(n => n["id"]!.GetValue<string>()).ToHashSet(); // 合格节点：和订阅页、建账号选节点同一个判据（完整检测通过）
         Dictionary<string, List<JsonObject>> perItem = []; // 检测项 id → 各账号在这一项上的结果
         int enabledCount = 0; // 开着的账号数
         foreach (JsonObject space in spaces)
@@ -90,11 +90,6 @@ internal sealed partial class GuardCore
             bool claudePassed = nodeId is not null && space["claudePassed"] is JsonObject; // 在现在的节点上过了 Claude 检测
             bool enabled = IsEnabled(space); // 账号开关
             enabledCount += enabled ? 1 : 0;
-            if (claudePassed)
-            {
-                qualified.Add(nodeId!);
-            }
-
             string? blocker = EnableBlocker(space, bound, stops.ContainsKey(id)); // 打不开的静态原因
             if (blocker is null && space["nodeId"]?.GetValue<string>() is { Length: > 0 } && nodeId is null)
             {
@@ -201,7 +196,7 @@ internal sealed partial class GuardCore
         int sources = Lines.List()["sources"]!.AsArray().Count; // 订阅来源数
         Step("subscription", "订阅节点", qualified.Count > 0, false,
             nodes.Count > 0 ? $"{sources} 个订阅，{nodes.Count} 个节点，{qualified.Count} 个已合格" : "还没导入订阅，没有可用节点",
-            nodes.Count > 0 ? "给账号选一个节点并通过检测，节点就算合格" : "去「订阅」页粘贴订阅链接或 Clash 配置导入");
+            nodes.Count > 0 ? "去「订阅」页点「完整检测」，通过的节点就算合格" : "去「订阅」页粘贴订阅链接或 Clash 配置导入");
         int failingItems = claudeItems.Count(i => i!["state"]!.GetValue<string>() == "fail"); // 没过的检测项数
         bool anyResult = claudeItems.Any(i => i!["state"]!.GetValue<string>() != "pending"); // 有检测结果
         Step("claude", "账号检测", anyResult && failingItems == 0, false,

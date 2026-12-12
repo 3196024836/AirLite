@@ -24,6 +24,22 @@ internal sealed class ExitChecker : IDisposable
 {
     private readonly IReadOnlyList<ExitEndpoint> endpoints; // 端点
     private readonly HttpClient http; // 走工作区入口的客户端
+    private long slowestMs; // 成功查询里最慢的一次（毫秒）
+
+    /// <summary>快速探测超时下限（毫秒）：快节点 3 秒内一定回得来。</summary>
+    internal const int ProbeTimeoutMinMs = 3_000;
+
+    /// <summary>快速探测超时上限（毫秒）：再慢就当节点不通。</summary>
+    internal const int ProbeTimeoutMaxMs = 12_000;
+
+    /// <summary>按实测延迟定的快速探测超时：最慢一次成功查询的 4 倍，夹在 3–12 秒之间。
+    /// 每次探测都新建隧道（TCP + TLS 握手全走一遍），慢节点在浏览器同时加载检测页时一次要 2–3 秒，固定 3 秒会把好节点判成不通。</summary>
+    public TimeSpan ProbeTimeout => TimeSpan.FromMilliseconds(ProbeTimeoutFor(Interlocked.Read(ref slowestMs)));
+
+    /// <summary>由最慢一次成功查询的用时算探测超时。</summary>
+    /// <param name="slowestMs">最慢一次成功查询（毫秒，0 = 还没有）。</param>
+    /// <returns>超时（毫秒）。</returns>
+    internal static int ProbeTimeoutFor(long slowestMs) => (int)Math.Clamp(slowestMs * 4, ProbeTimeoutMinMs, ProbeTimeoutMaxMs);
 
     /// <summary>创建核对器。</summary>
     /// <param name="port">工作区入口端口。</param>
@@ -51,6 +67,10 @@ internal sealed class ExitChecker : IDisposable
     /// <param name="timeout">超时。</param>
     /// <returns>结果。</returns>
     public ExitInfo Probe(TimeSpan timeout) => Fetch(endpoints[0], timeout);
+
+    /// <summary>快速探测，超时按本线路实测延迟定（见 <see cref="ProbeTimeout"/>）。</summary>
+    /// <returns>结果。</returns>
+    public ExitInfo Probe() => Probe(ProbeTimeout);
 
     /// <summary>完整核对：问前两个端点，IP 必须一致；国家取有的那个，两个都有就要一致。</summary>
     /// <param name="timeout">每个端点的超时。</param>
@@ -81,21 +101,41 @@ internal sealed class ExitChecker : IDisposable
     private ExitInfo Fetch(ExitEndpoint endpoint, TimeSpan timeout)
     {
         using CancellationTokenSource cancel = new(timeout); // 超时
+        long started = Environment.TickCount64; // 开始时刻
         using HttpRequestMessage request = new(HttpMethod.Get, endpoint.Url); // 请求
         request.Headers.ConnectionClose = true;
         using HttpResponseMessage response = http.Send(request, cancel.Token); // 响应
         if (!response.IsSuccessStatusCode)
         {
-            throw new HttpRequestException($"出口端点 HTTP {(int)response.StatusCode}");
+            // 带上状态码：不带的话 ProbeErrorText 认不出，会把“端点回了 502”说成“请求没发出去”
+            throw new HttpRequestException($"出口端点 HTTP {(int)response.StatusCode}", null, response.StatusCode);
         }
 
         string body = response.Content.ReadAsStringAsync(cancel.Token).GetAwaiter().GetResult(); // 内容
+        RecordLatency(Environment.TickCount64 - started);
         return endpoint.Kind switch
         {
             "cf-trace" => ParseTrace(body, endpoint.Url),
             "ipinfo" => ParseIpInfo(body, endpoint.Url),
             _ => throw new InvalidDataException($"未知出口端点格式：{endpoint.Kind}"),
         };
+    }
+
+    /// <summary>记下一次成功查询的用时（只留最慢的）。</summary>
+    /// <param name="ms">用时（毫秒）。</param>
+    private void RecordLatency(long ms)
+    {
+        long seen = Interlocked.Read(ref slowestMs); // 当前最慢
+        while (ms > seen)
+        {
+            long was = Interlocked.CompareExchange(ref slowestMs, ms, seen); // 换之前的值
+            if (was == seen)
+            {
+                return;
+            }
+
+            seen = was;
+        }
     }
 
     /// <summary>解析 cdn-cgi/trace 文本。</summary>
